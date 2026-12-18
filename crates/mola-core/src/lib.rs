@@ -4,6 +4,7 @@
 //! feed the same [`Engine`]. [`Depth`] decides how far it looks, and a
 //! [`Registry`] holds the dissectors it can use.
 
+pub mod bench;
 pub mod decode;
 mod depth;
 mod dissect;

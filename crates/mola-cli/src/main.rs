@@ -1,122 +1,136 @@
 //! `mola`: a thin demo and test tool for the Mola-mola library.
 
-use std::io::{self, BufWriter, Write};
+mod allocations;
+mod bench;
+mod list;
+
+use std::ffi::OsString;
+use std::fmt::Display;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-
-use mola_core::Packet;
-use mola_io::CaptureReader;
+use std::time::Duration;
 
 const USAGE: &str = "\
-Lists the packets in a pcap or pcapng capture.
+Analyzes pcap and pcapng captures.
 
-Usage: mola [--json] <FILE>
+Usage:
+  mola [--json] <FILE>                          List the packets
+  mola bench [--json] [--time <SECONDS>] <FILE>  Measure analysis speed
 
 Options:
-  --json         Print one JSON object per packet
-  -h, --help     Print this help
-  -V, --version  Print the version
+  --json            Print one JSON object per line
+  --time <SECONDS>  How long to measure each mode [default: 1]
+  -h, --help        Print this help
+  -V, --version     Print the version
+
+Benchmark modes:
+  capture     Find the packets in the capture, without analyzing them
+  lazy        Analyze, without reading any field values
+  lazy-read   Analyze, and read every value once
+  eager-read  The same, with values decoded up front
 
 Exit status: 0 on success, 1 if the capture could not be fully read, 2 if the
 arguments are wrong. Errors go to standard error.
 ";
 
+/// Why a command failed.
+enum Failure {
+    /// Writing the results failed.
+    Output(io::Error),
+    /// Anything else, as a message.
+    Other(String),
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::Output(error)
+    }
+}
+
+struct Args {
+    bench: bool,
+    json: bool,
+    time: Duration,
+    file: PathBuf,
+}
+
+enum Parsed {
+    Run(Args),
+    Help,
+    Version,
+}
+
 fn main() -> ExitCode {
-    let mut json = false;
-    let mut file = None;
-    for arg in std::env::args_os().skip(1) {
-        match arg.to_str() {
-            Some("--json") => json = true,
-            Some("-h" | "--help") => return finish(write!(io::stdout(), "{USAGE}")),
-            Some("-V" | "--version") => {
-                return finish(writeln!(io::stdout(), "mola {}", env!("CARGO_PKG_VERSION")));
-            }
-            Some(option) if option.starts_with('-') => {
-                return usage_error(&format!("unknown option {option}"));
-            }
-            _ if file.is_some() => return usage_error("more than one file given"),
-            _ => file = Some(PathBuf::from(arg)),
+    let result = match parse(std::env::args_os().skip(1)) {
+        Ok(Parsed::Help) => write!(io::stdout(), "{USAGE}").map_err(Failure::from),
+        Ok(Parsed::Version) => {
+            writeln!(io::stdout(), "mola {}", env!("CARGO_PKG_VERSION")).map_err(Failure::from)
         }
-    }
-    let Some(file) = file else {
-        return usage_error("no file given");
-    };
-
-    let mut out = BufWriter::new(io::stdout().lock());
-    let mut reader = match CaptureReader::open(&file) {
-        Ok(reader) => reader,
-        Err(error) => return fail(&format!("{}: {error}", file.display())),
-    };
-    let mut number = 0u64;
-    let read_error = loop {
-        match reader.next_packet() {
-            Ok(Some(packet)) => {
-                number += 1;
-                if let Err(error) = print(&mut out, number, &packet, json) {
-                    return finish(Err(error));
-                }
-            }
-            Ok(None) => break None,
-            Err(error) => break Some(error),
+        Ok(Parsed::Run(args)) if args.bench => bench::run(&args.file, args.json, args.time),
+        Ok(Parsed::Run(args)) => list::run(&args.file, args.json),
+        Err(message) => {
+            eprintln!("mola: {message}\n\n{USAGE}");
+            return ExitCode::from(2);
         }
     };
-    let status = finish(out.flush());
-    match read_error {
-        Some(error) => fail(&format!(
-            "{}: after packet {number}: {error}",
-            file.display()
-        )),
-        None => status,
-    }
-}
-
-fn print(out: &mut impl Write, number: u64, packet: &Packet<'_>, json: bool) -> io::Result<()> {
-    let Packet {
-        interface,
-        original_len,
-        ..
-    } = packet;
-    let link_type = packet.link_type.0;
-    let captured_len = packet.data.len();
-    if json {
-        // A string, because a JSON number would lose nanoseconds in most parsers.
-        let timestamp = packet
-            .timestamp
-            .map_or("null".to_owned(), |t| format!("\"{t}\""));
-        writeln!(
-            out,
-            "{{\"packet\":{number},\"timestamp\":{timestamp},\"interface\":{interface},\
-             \"link_type\":{link_type},\"captured_len\":{captured_len},\
-             \"original_len\":{original_len}}}"
-        )
-    } else {
-        let timestamp = packet
-            .timestamp
-            .map_or("no timestamp".to_owned(), |t| t.to_string());
-        writeln!(
-            out,
-            "{number}  {timestamp}  interface {interface}  link type {link_type}  \
-             {captured_len} of {original_len} bytes"
-        )
-    }
-}
-
-/// Treats a closed pipe, as in `mola file | head`, as success.
-fn finish(result: io::Result<()>) -> ExitCode {
-    match result {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
-            fail(&format!("write failed: {error}"))
+    let message = match result {
+        Ok(()) => return ExitCode::SUCCESS,
+        // The reader has seen enough, as in `mola file | head`.
+        Err(Failure::Output(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
+            return ExitCode::SUCCESS;
         }
-        _ => ExitCode::SUCCESS,
-    }
-}
-
-fn fail(message: &str) -> ExitCode {
+        Err(Failure::Output(error)) => format!("write failed: {error}"),
+        Err(Failure::Other(message)) => message,
+    };
     eprintln!("mola: {message}");
     ExitCode::FAILURE
 }
 
-fn usage_error(message: &str) -> ExitCode {
-    eprintln!("mola: {message}\n\n{USAGE}");
-    ExitCode::from(2)
+fn parse(args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
+    let mut args = args.peekable();
+    let bench = args.next_if(|arg| arg == "bench").is_some();
+    let mut json = false;
+    let mut time = None;
+    let mut file = None;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--json") => json = true,
+            Some("--time") if bench => {
+                let seconds = args.next().ok_or("--time needs a number of seconds")?;
+                time = Some(parse_time(&seconds)?);
+            }
+            Some("-h" | "--help") => return Ok(Parsed::Help),
+            Some("-V" | "--version") => return Ok(Parsed::Version),
+            Some(option) if option.starts_with('-') => {
+                return Err(format!("unknown option {option}"));
+            }
+            _ if file.is_some() => return Err("more than one file given".to_owned()),
+            _ => file = Some(PathBuf::from(arg)),
+        }
+    }
+    Ok(Parsed::Run(Args {
+        bench,
+        json,
+        time: time.unwrap_or(Duration::from_secs(1)),
+        file: file.ok_or("no file given")?,
+    }))
+}
+
+fn parse_time(seconds: &OsString) -> Result<Duration, String> {
+    seconds
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        .filter(|time| !time.is_zero())
+        .ok_or_else(|| {
+            format!(
+                "bad number of seconds: {}",
+                PathBuf::from(seconds).display()
+            )
+        })
+}
+
+fn in_file(file: &std::path::Path, error: impl Display) -> Failure {
+    Failure::Other(format!("{}: {error}", file.display()))
 }
