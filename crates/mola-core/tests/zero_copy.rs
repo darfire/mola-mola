@@ -80,6 +80,7 @@ fn values_are_borrowed_and_lazy_and_buffers_reused() {
         // New each time, to show that the engine keeps no hold on a packet.
         let data = b"onlyfourwordhere".to_vec();
         let packet = Packet {
+            number: 7,
             timestamp: None,
             link_type: LinkType::ETHERNET,
             interface: 0,
@@ -124,6 +125,7 @@ fn eager_settings_decode_once_whether_read_or_not() {
             Depth::default().rule(filter, settings.eager(true)),
         );
         let packet = Packet {
+            number: 7,
             timestamp: None,
             link_type: LinkType::ETHERNET,
             interface: 0,

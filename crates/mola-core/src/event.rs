@@ -11,7 +11,7 @@ use crate::{DissectError, FieldId, Level, ProtocolId, Timestamp};
 /// [`into_owned`](Self::into_owned) to keep one for longer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event<'a> {
-    /// Number of the packet, counted from one in the order the engine saw them.
+    /// The packet's [`number`](crate::Packet::number).
     pub packet: u64,
     /// Capture time of the packet, if known.
     pub timestamp: Option<Timestamp>,

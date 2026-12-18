@@ -116,7 +116,10 @@ fn read_slice(bytes: &[u8]) -> (Vec<Row>, Result<(), ReadError>) {
     };
     while let Some(packet) = packets.next() {
         match packet {
-            Ok(packet) => rows.push(row(packet)),
+            Ok(packet) => {
+                assert_eq!(packet.number, rows.len() as u64 + 1);
+                rows.push(row(packet));
+            }
             Err(error) => {
                 assert!(packets.next().is_none(), "errors are final");
                 return (rows, Err(error));
@@ -134,7 +137,10 @@ fn read_stream(source: impl Read) -> (Vec<Row>, Result<(), ReadError>) {
     };
     loop {
         match reader.next_packet() {
-            Ok(Some(packet)) => rows.push(row(packet)),
+            Ok(Some(packet)) => {
+                assert_eq!(packet.number, rows.len() as u64 + 1);
+                rows.push(row(packet));
+            }
             Ok(None) => return (rows, Ok(())),
             Err(error) => {
                 assert!(matches!(reader.next_packet(), Ok(None)), "errors are final");

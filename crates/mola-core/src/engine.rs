@@ -12,7 +12,6 @@ pub const MAX_LAYERS: usize = 32;
 pub struct Engine {
     registry: Registry,
     depth: Depth,
-    packets: u64,
     /// Scratch space, always left empty. Kept to avoid allocating per packet.
     fields: Vec<Field<'static>>,
     keys: Keys<'static>,
@@ -25,7 +24,6 @@ impl Engine {
         Self {
             registry,
             depth,
-            packets: 0,
             fields: Vec::new(),
             selectors: Vec::new(),
             keys: Keys::new(),
@@ -53,11 +51,9 @@ impl Engine {
         keys: &mut Keys<'p>,
         mut sink: impl FnMut(Event<'_>),
     ) {
-        self.packets += 1;
-        let number = self.packets;
         let mut emit = |kind: EventKind<'_>| {
             sink(Event {
-                packet: number,
+                packet: packet.number,
                 timestamp: packet.timestamp,
                 kind,
             });

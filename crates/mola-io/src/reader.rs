@@ -39,7 +39,7 @@ impl<R: Read> CaptureReader<R> {
     /// Nothing more can be read after an error, so later calls return `None`.
     pub fn next_packet(&mut self) -> Result<Option<Packet<'_>>, ReadError> {
         let record = self.parser.next(&mut self.source)?;
-        Ok(record.map(|r| r.packet(self.source.block())))
+        Ok(record.map(|r| r.packet(self.parser.packets, self.source.block())))
     }
 }
 
@@ -71,13 +71,15 @@ impl<'a> Iterator for CaptureSlice<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let record = self.parser.next(&mut self.source).transpose()?;
-        Some(record.map(|r| r.packet(self.source.block)))
+        Some(record.map(|r| r.packet(self.parser.packets, self.source.block)))
     }
 }
 
 #[derive(Debug)]
 struct Parser {
     format: Format,
+    /// How many packets have been read.
+    packets: u64,
     finished: bool,
 }
 
@@ -98,6 +100,7 @@ impl Parser {
         };
         Ok(Self {
             format,
+            packets: 0,
             finished: false,
         })
     }
@@ -110,7 +113,10 @@ impl Parser {
             Format::Pcap(pcap) => pcap.next(source),
             Format::PcapNg(pcapng) => pcapng.next(source),
         };
-        self.finished = !matches!(result, Ok(Some(_)));
+        match result {
+            Ok(Some(_)) => self.packets += 1,
+            _ => self.finished = true,
+        }
         result
     }
 }
@@ -126,8 +132,9 @@ pub(crate) struct Record {
 }
 
 impl Record {
-    fn packet(self, block: &[u8]) -> Packet<'_> {
+    fn packet(self, number: u64, block: &[u8]) -> Packet<'_> {
         Packet {
+            number,
             timestamp: self.timestamp,
             link_type: self.link_type,
             interface: self.interface,

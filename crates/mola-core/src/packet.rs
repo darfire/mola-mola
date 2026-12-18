@@ -44,6 +44,8 @@ impl LinkType {
 /// One captured packet, borrowing its bytes from the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet<'a> {
+    /// Position within the source, counted from one. Events refer to it.
+    pub number: u64,
     /// Capture time, if the source recorded one.
     pub timestamp: Option<Timestamp>,
     /// How to interpret the first byte of `data`.

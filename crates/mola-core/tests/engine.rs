@@ -76,6 +76,7 @@ fn run(depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
         .bind(Selector::Protocol(OUTER, 1), INNER)
         .bind(Selector::Protocol(OUTER, 2), OUTER);
     let packet = Packet {
+        number: 7,
         timestamp: None,
         link_type: LinkType::ETHERNET,
         interface: 0,
@@ -83,7 +84,10 @@ fn run(depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
         data,
     };
     let mut events = Vec::new();
-    Engine::new(registry, depth).process(&packet, |e| events.push(e.into_owned().kind));
+    Engine::new(registry, depth).process(&packet, |e| {
+        assert_eq!(e.packet, 7);
+        events.push(e.into_owned().kind);
+    });
     events
 }
 
