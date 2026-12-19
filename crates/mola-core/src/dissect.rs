@@ -87,24 +87,36 @@ pub trait PacketDissector: Send + Sync {
         Probe::No
     }
 
-    /// Checks the layer at the start of `data`, reports its keys, and finds what
-    /// it carries.
+    /// Every field the protocol can have. Declare them with
+    /// [`fields!`](crate::fields), which makes this table. Those with a fixed
+    /// position come first.
+    fn fields(&self) -> &'static [FieldId];
+
+    /// The fields that tell the protocol's traffic apart, such as addresses or
+    /// ports. [`Depth`](crate::Depth) rules can use them.
     ///
-    /// `data` may include trailing bytes such as link-layer padding. Keys
-    /// reported before an error still count.
+    /// They are located in every packet, so list only what is needed.
+    fn keys(&self) -> &'static [FieldId] {
+        &[]
+    }
+
+    /// Checks the layer at the start of `data`, and finds what it carries.
+    ///
+    /// Also reports any keys that have no fixed position. `data` is never empty,
+    /// and may include trailing bytes such as link-layer padding.
     fn parse_frame(
         &self,
         data: &[u8],
         context: &mut LayerContext<'_, '_>,
     ) -> Result<Next, DissectError>;
 
-    /// Lists the fields of the layer at the start of `data`, in order, keys
-    /// included.
+    /// Finds the fields that have no fixed position, keys included. Protocols
+    /// without such fields can leave this out.
     ///
     /// Also called for layers that [`parse_frame`](Self::parse_frame) rejected, so
-    /// nothing about `data` can be taken for granted. There is no need to check
-    /// ranges, though: fields that do not fit are left out.
-    fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>);
+    /// `data` can be anything but empty. There is no need to check ranges,
+    /// though: fields that do not fit are left out.
+    fn parse_fields(&self, _data: &[u8], _list: &mut FieldList<'_>) {}
 }
 
 /// What a dissector knows about the one layer it is working on, and where it
@@ -117,6 +129,8 @@ pub struct LayerContext<'a, 'p> {
     /// Where `data` starts in the packet.
     pub(crate) offset: usize,
     pub(crate) timestamp: Option<Timestamp>,
+    /// Every key of the protocol, for checking.
+    pub(crate) declared: &'static [FieldId],
     pub(crate) keys: &'a mut Keys<'p>,
     pub(crate) selectors: &'a mut Vec<Selector>,
 }
@@ -132,12 +146,14 @@ impl<'p> LayerContext<'_, 'p> {
         self.keys
     }
 
-    /// Reports where a [key](FieldId::key) is, for [`Depth`](crate::Depth) rules.
+    /// Reports where a [key](PacketDissector::keys) is, for [`Depth`](crate::Depth) rules.
+    /// Only for those without a fixed position, since the engine finds the rest.
     ///
     /// `range` is relative to the bytes given to the dissector. A key that does
     /// not fit is ignored.
     pub fn key(&mut self, id: FieldId, range: Range<usize>) {
-        debug_assert!(id.is_key(), "`{id}` was not declared as a key");
+        debug_assert!(self.declared.contains(&id), "`{id}` is not a listed key");
+        debug_assert!(id.position().is_none(), "`{id}` has a fixed position");
         if let Some(field) = Field::encoded(id, self.data, self.offset, range) {
             self.keys.push(field);
         }
@@ -150,34 +166,35 @@ impl<'p> LayerContext<'_, 'p> {
     }
 }
 
-/// Where a dissector lists its fields.
-///
-/// Every `range` is relative to the bytes given to the dissector. The values are
-/// decoded only if someone reads them.
+/// Where a dissector lists the fields that have no fixed position.
 pub struct FieldList<'a> {
     pub(crate) level: Level,
-    pub(crate) visit: &'a mut dyn FnMut(&FieldId, Range<usize>),
+    /// Returns whether it has seen enough.
+    pub(crate) visit: &'a mut dyn FnMut(&FieldId, Range<usize>) -> bool,
+    pub(crate) done: bool,
 }
 
 impl FieldList<'_> {
-    /// The level requested for this protocol. Check it to avoid costly work;
-    /// [`header`](Self::header) and [`detail`](Self::detail) already do.
+    /// Lists a field. `range` is relative to the bytes given to the dissector.
+    ///
+    /// Fields above the requested level are ignored, and values are decoded only
+    /// if someone reads them.
+    pub fn add(&mut self, id: FieldId, range: Range<usize>) {
+        debug_assert!(id.position().is_none(), "`{id}` has a fixed position");
+        if !self.done && self.level >= id.level() {
+            self.done = (self.visit)(&id, range);
+        }
+    }
+
+    /// Whether nobody needs any more fields. Check this now and then if finding
+    /// them takes work.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// The level requested for this protocol.
     pub fn level(&self) -> Level {
         self.level
-    }
-
-    /// Lists a main header field, if the level is [`Level::Headers`] or more.
-    pub fn header(&mut self, id: FieldId, range: Range<usize>) {
-        if self.level >= Level::Headers {
-            (self.visit)(&id, range);
-        }
-    }
-
-    /// Lists a finer detail, if the level is [`Level::Full`].
-    pub fn detail(&mut self, id: FieldId, range: Range<usize>) {
-        if self.level >= Level::Full {
-            (self.visit)(&id, range);
-        }
     }
 }
 
@@ -185,6 +202,7 @@ impl fmt::Debug for FieldList<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FieldList")
             .field("level", &self.level)
+            .field("done", &self.done)
             .finish_non_exhaustive()
     }
 }

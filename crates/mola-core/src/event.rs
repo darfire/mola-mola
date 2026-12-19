@@ -73,7 +73,8 @@ pub enum UndissectedReason {
 
 /// One protocol layer within a packet.
 ///
-/// Its fields are only looked for when asked for. Each call does so again.
+/// Its fields are only looked at when asked for. Those with a fixed position are
+/// read directly. The dissector looks for the others, anew for each call.
 #[derive(Clone)]
 pub struct Layer<'a> {
     /// The protocol.
@@ -100,13 +101,31 @@ pub(crate) enum FieldSource<'a> {
 }
 
 impl Layer<'_> {
-    /// Passes each field to `visit`, in the protocol's order. Allocates nothing.
+    /// Passes each field to `visit`: first those with a fixed position, then the
+    /// others. Allocates nothing.
     pub fn visit_fields<'s>(&'s self, mut visit: impl FnMut(Field<'s>)) {
-        self.search(|_| true, &mut visit);
+        match &self.source {
+            FieldSource::Dissector { dissector, data } => {
+                // Those with a fixed position come first in the table.
+                let fixed = |id: &&FieldId| id.position().is_some();
+                for id in dissector.fields().iter().take_while(fixed) {
+                    if let Some(field) = self.fixed(id, data) {
+                        visit(field);
+                    }
+                }
+                self.search(*dissector, data, |id, range| {
+                    if let Some(field) = Field::encoded(*id, data, self.offset, range) {
+                        visit(field);
+                    }
+                    false
+                });
+            }
+            FieldSource::Owned(fields) => fields.iter().for_each(|f| visit(f.borrowed())),
+        }
     }
 
-    /// Every field, in the protocol's order. Use
-    /// [`visit_fields`](Self::visit_fields) to avoid allocating.
+    /// Every field, in the same order as [`visit_fields`](Self::visit_fields),
+    /// which avoids allocating.
     pub fn fields(&self) -> Vec<Field<'_>> {
         let mut fields = Vec::new();
         self.visit_fields(|field| fields.push(field));
@@ -115,9 +134,24 @@ impl Layer<'_> {
 
     /// The first field with this identity.
     pub fn field(&self, id: FieldId) -> Option<Field<'_>> {
+        if !id.is_of(self.protocol) {
+            return None;
+        }
+        let (dissector, data) = match &self.source {
+            FieldSource::Dissector { dissector, data } => (*dissector, *data),
+            FieldSource::Owned(fields) => {
+                return fields.iter().find(|f| f.id == id).map(Field::borrowed);
+            }
+        };
+        if id.position().is_some() {
+            return self.fixed(&id, data);
+        }
         let mut found = None;
-        self.search(|candidate| *candidate == id, &mut |field| {
-            found.get_or_insert(field);
+        self.search(dissector, data, |candidate, range| {
+            if *candidate == id {
+                found = Field::encoded(*candidate, data, self.offset, range);
+            }
+            found.is_some()
         });
         found
     }
@@ -127,32 +161,29 @@ impl Layer<'_> {
         self.field(id).map(Field::into_value)
     }
 
-    /// Visits the fields that are `wanted`, which is cheaper than visiting all
-    /// and ignoring some.
-    fn search<'s>(&'s self, wanted: impl Fn(&FieldId) -> bool, visit: &mut impl FnMut(Field<'s>)) {
-        match &self.source {
-            FieldSource::Dissector { dissector, data } => {
-                if self.level < Level::Headers {
-                    return;
-                }
-                let mut consider = |id: &FieldId, range| {
-                    if wanted(id) {
-                        if let Some(field) = Field::encoded(*id, data, self.offset, range) {
-                            visit(field);
-                        }
-                    }
-                };
-                let mut list = FieldList {
-                    level: self.level,
-                    visit: &mut consider,
-                };
-                dissector.parse_fields(data, &mut list);
-            }
-            FieldSource::Owned(fields) => {
-                for field in fields.iter().filter(|f| wanted(&f.id)) {
-                    visit(field.borrowed());
-                }
-            }
+    /// A field with a fixed position, if it has one and is available.
+    fn fixed<'s>(&self, id: &FieldId, data: &'s [u8]) -> Option<Field<'s>> {
+        let position = id.position()?;
+        if self.level < id.level() {
+            return None;
+        }
+        Field::encoded(*id, data, self.offset, position)
+    }
+
+    /// Has the dissector look for the other fields, until `visit` returns `true`.
+    fn search(
+        &self,
+        dissector: &dyn PacketDissector,
+        data: &[u8],
+        mut visit: impl FnMut(&FieldId, Range<usize>) -> bool,
+    ) {
+        if self.level >= Level::Headers {
+            let mut list = FieldList {
+                level: self.level,
+                visit: &mut visit,
+                done: false,
+            };
+            dissector.parse_fields(data, &mut list);
         }
     }
 

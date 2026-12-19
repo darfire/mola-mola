@@ -1,6 +1,6 @@
 use crate::event::FieldSource;
 use crate::{
-    Depth, DissectError, Event, EventKind, Keys, Layer, LayerContext, Level, Next, Packet,
+    Depth, DissectError, Event, EventKind, Field, Keys, Layer, LayerContext, Level, Next, Packet,
     ProbeContext, Registry, Selector, UndissectedReason,
 };
 
@@ -20,7 +20,21 @@ pub struct Engine {
 
 impl Engine {
     /// Creates an engine.
+    ///
+    /// # Panics
+    ///
+    /// If a depth rule uses a field that its protocol does not list as a
+    /// [key](crate::PacketDissector::keys), since it could then never match.
+    /// Rules on protocols that are not registered are accepted.
     pub fn new(registry: Registry, depth: Depth) -> Self {
+        for filter in depth.filters() {
+            filter.visit_ids(&mut |id| {
+                assert!(
+                    !registry.rules_out(id),
+                    "depth rule on `{id}`, which is not a key"
+                );
+            });
+        }
         Self {
             registry,
             depth,
@@ -79,21 +93,30 @@ impl Engine {
                 link_type: packet.link_type,
                 keys,
             };
-            let Some(dissector) = self.registry.find(&self.selectors, data, context) else {
+            let Some(entry) = self.registry.find(&self.selectors, data, context) else {
                 emit(undissected(UndissectedReason::NoDissector));
                 return;
             };
-            let protocol = dissector.protocol();
+            let protocol = entry.protocol;
+            let dissector = &*entry.dissector;
             let level = self.depth.level(protocol, keys);
             if level == Level::Skip {
                 return;
             }
 
+            // The dissector reports the others.
+            for id in entry.keys {
+                if let Some(position) = id.position() {
+                    keys.0
+                        .extend(Field::encoded(*id, data, range.start, position));
+                }
+            }
             self.selectors.clear();
             let mut context = LayerContext {
                 data,
                 offset: range.start,
                 timestamp: packet.timestamp,
+                declared: entry.keys,
                 keys,
                 selectors: &mut self.selectors,
             };

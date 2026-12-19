@@ -12,6 +12,7 @@ use mola_core::*;
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
     static LISTED: Cell<usize> = const { Cell::new(0) };
+    static ONLY_TEXT: Cell<bool> = const { Cell::new(false) };
     static DECODED: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -33,8 +34,12 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 const CHUNK: ProtocolId = ProtocolId::new("chunk");
-const BYTES: FieldId = FieldId::key(CHUNK, "bytes", decode::bytes);
-const TEXT: FieldId = FieldId::new(CHUNK, "text", counted_text);
+
+fields! {
+    const FIELDS;
+    const BYTES = FieldId::new(CHUNK, "bytes", decode::bytes).at(0..4);
+    const TEXT = FieldId::new(CHUNK, "text", counted_text);
+}
 
 fn counted_text(layer: &[u8], range: std::ops::Range<usize>) -> Value<'_> {
     DECODED.set(DECODED.get() + 1);
@@ -49,6 +54,14 @@ impl PacketDissector for Chunk {
         CHUNK
     }
 
+    fn fields(&self) -> &'static [FieldId] {
+        FIELDS
+    }
+
+    fn keys(&self) -> &'static [FieldId] {
+        &[BYTES]
+    }
+
     fn probe(&self, _data: &[u8], _context: ProbeContext<'_>) -> Probe {
         Probe::Likely
     }
@@ -59,15 +72,15 @@ impl PacketDissector for Chunk {
         context: &mut LayerContext<'_, '_>,
     ) -> Result<Next, DissectError> {
         data.get(..4).ok_or(DissectError::Truncated)?;
-        context.key(BYTES, 0..4);
         context.select(Selector::Protocol(CHUNK, 0));
         Ok(Next::Payload(4..data.len()))
     }
 
     fn parse_fields(&self, _data: &[u8], list: &mut FieldList<'_>) {
         LISTED.set(LISTED.get() + 1);
-        list.header(BYTES, 0..4);
-        list.header(TEXT, 0..4);
+        assert!(!list.is_done());
+        list.add(TEXT, 0..4);
+        ONLY_TEXT.set(list.is_done());
     }
 }
 
@@ -119,6 +132,15 @@ fn nothing_is_listed_or_decoded_unless_asked_for() {
 
     run(|layer, _| layer.visit_fields(|_| {}));
     assert_eq!((LISTED.take(), DECODED.take()), (3 * 4, 0));
+    assert!(!ONLY_TEXT.get());
+
+    // Fixed positions need no searching.
+    let look = |layer: &Layer<'_>, data: &[u8]| {
+        let expected = &data[layer.offset..layer.offset + 4];
+        assert_eq!(layer.value(BYTES), Some(expected.into()));
+    };
+    assert_eq!(run(look), 0);
+    assert_eq!((LISTED.take(), DECODED.take()), (0, 0));
 
     // Only the layer and the field that are asked for.
     let look = |layer: &Layer<'_>, _: &[u8]| {
@@ -128,6 +150,7 @@ fn nothing_is_listed_or_decoded_unless_asked_for() {
     };
     assert_eq!(run(look), 0);
     assert_eq!((LISTED.take(), DECODED.take()), (3, 3));
+    assert!(ONLY_TEXT.get(), "the dissector can stop once it is found");
 }
 
 #[test]

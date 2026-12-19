@@ -70,7 +70,7 @@ impl Settings {
 /// use mola_core::{Depth, FieldId, Filter, Level, ProtocolId, Settings, decode};
 ///
 /// const UDP: ProtocolId = ProtocolId::new("udp");
-/// const DST_PORT: FieldId = FieldId::key(UDP, "dst_port", decode::unsigned);
+/// const DST_PORT: FieldId = FieldId::new(UDP, "dst_port", decode::unsigned);
 /// const DNS: ProtocolId = ProtocolId::new("dns");
 ///
 /// // Stop at UDP, except for DNS queries, which are decoded in full.
@@ -95,14 +95,10 @@ impl Depth {
         }
     }
 
-    /// Adds an override for traffic that matches `filter`.
-    ///
-    /// # Panics
-    ///
-    /// If the filter uses a field that is not a [key](FieldId::key), since the
-    /// rule could then never match.
+    /// Adds an override for traffic that matches `filter`, which can only use
+    /// [keys](crate::PacketDissector::keys). [`Engine::new`](crate::Engine::new)
+    /// checks that.
     pub fn rule(mut self, filter: Filter, settings: Settings) -> Self {
-        filter.check();
         self.rules.push((filter, settings));
         self
     }
@@ -119,6 +115,10 @@ impl Depth {
         self.applicable(keys)
             .find_map(|s| s.stop_after.as_ref())
             .is_some_and(|stop| stop.contains(&protocol))
+    }
+
+    pub(crate) fn filters(&self) -> impl Iterator<Item = &Filter> {
+        self.rules.iter().map(|(filter, _)| filter)
     }
 
     fn applicable<'a>(&'a self, keys: &'a Keys<'_>) -> impl Iterator<Item = &'a Settings> {
@@ -157,11 +157,14 @@ impl Filter {
         }
     }
 
-    fn check(&self) {
+    /// Passes every field that the filter asks about to `visit`.
+    pub(crate) fn visit_ids(&self, visit: &mut dyn FnMut(FieldId)) {
         match self {
-            Self::Field(id, _) => assert!(id.is_key(), "depth rule on `{id}`, which is not a key"),
-            Self::All(filters) | Self::Any(filters) => filters.iter().for_each(Self::check),
-            Self::Not(filter) => filter.check(),
+            Self::Field(id, _) => visit(*id),
+            Self::All(filters) | Self::Any(filters) => {
+                filters.iter().for_each(|f| f.visit_ids(visit));
+            }
+            Self::Not(filter) => filter.visit_ids(visit),
         }
     }
 }
@@ -185,9 +188,9 @@ mod tests {
     use crate::{Field, decode};
 
     const VLAN: ProtocolId = ProtocolId::new("vlan");
-    const TAG: FieldId = FieldId::key(VLAN, "id", decode::unsigned);
+    const TAG: FieldId = FieldId::new(VLAN, "id", decode::unsigned);
     const UDP: ProtocolId = ProtocolId::new("udp");
-    const PORT: FieldId = FieldId::key(UDP, "dst_port", decode::unsigned);
+    const PORT: FieldId = FieldId::new(UDP, "dst_port", decode::unsigned);
     const DNS: ProtocolId = ProtocolId::new("dns");
 
     fn to_port(port: u16) -> Keys<'static> {
@@ -246,13 +249,5 @@ mod tests {
         let any = |p| Filter::Any(vec![unknown.clone(), port(p)]).matches(&seen);
         assert_eq!((all(1), all(9)), (None, Some(false)));
         assert_eq!((any(1), any(9)), (Some(true), None));
-    }
-
-    #[test]
-    #[should_panic(expected = "`length`, which is not a key")]
-    fn a_rule_that_could_never_match_is_refused() {
-        let length = Filter::Field(FieldId::new(UDP, "length", decode::unsigned), 8u16.into());
-        let filter = Filter::Any(vec![port(53), Filter::Not(Box::new(length))]);
-        let _ = Depth::default().rule(filter, Settings::new());
     }
 }

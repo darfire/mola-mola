@@ -2,45 +2,50 @@
 
 use mola_core::{
     DissectError, FieldId, FieldList, LayerContext, LinkType, Next, PacketDissector, Probe,
-    ProbeContext, ProtocolId, decode,
+    ProbeContext, ProtocolId, decode, fields,
 };
 
 use crate::{be16, ip};
 
 /// IPv4.
 pub const IPV4: ProtocolId = ProtocolId::new("ipv4");
-/// Version, always 4.
-pub const VERSION: FieldId = FieldId::new(IPV4, "version", decode::bits::<4, 4>);
-/// Length of the header in bytes, options included.
-pub const HEADER_LENGTH: FieldId = FieldId::new(IPV4, "header_length", decode::scaled::<0, 4, 4>);
-/// Differentiated services code point.
-pub const DSCP: FieldId = FieldId::new(IPV4, "dscp", decode::bits::<2, 6>);
-/// Explicit congestion notification.
-pub const ECN: FieldId = FieldId::new(IPV4, "ecn", decode::bits::<0, 2>);
-/// Length of the packet in bytes, header included. Zero if the capturing
-/// machine left it to its network card.
-pub const TOTAL_LENGTH: FieldId = FieldId::new(IPV4, "total_length", decode::unsigned);
-/// Identification, shared by the fragments of a packet.
-pub const ID: FieldId = FieldId::new(IPV4, "id", decode::unsigned);
-/// Whether routers must not fragment the packet.
-pub const DONT_FRAGMENT: FieldId = FieldId::new(IPV4, "dont_fragment", decode::flag::<14>);
-/// Whether more fragments follow.
-pub const MORE_FRAGMENTS: FieldId = FieldId::new(IPV4, "more_fragments", decode::flag::<13>);
-/// Where this fragment belongs in the original payload, in bytes.
-pub const FRAGMENT_OFFSET: FieldId =
-    FieldId::new(IPV4, "fragment_offset", decode::scaled::<0, 13, 8>);
-/// How many more hops the packet may take.
-pub const TTL: FieldId = FieldId::new(IPV4, "ttl", decode::unsigned);
-/// Protocol of the payload.
-pub const PROTOCOL: FieldId = FieldId::new(IPV4, "protocol", decode::unsigned);
-/// Checksum of the header. Not verified.
-pub const CHECKSUM: FieldId = FieldId::new(IPV4, "checksum", decode::unsigned);
-/// Source address.
-pub const SRC: FieldId = FieldId::key(IPV4, "src", decode::ip);
-/// Destination address.
-pub const DST: FieldId = FieldId::key(IPV4, "dst", decode::ip);
-/// Options and their padding, undecoded.
-pub const OPTIONS: FieldId = FieldId::new(IPV4, "options", decode::bytes);
+
+fields! {
+    /// Every field of IPv4.
+    pub const FIELDS;
+
+    /// Version, always 4.
+    pub const VERSION = FieldId::new(IPV4, "version", decode::bits::<4, 4>).at(0..1).detail();
+    /// Length of the header in bytes, options included.
+    pub const HEADER_LENGTH = FieldId::new(IPV4, "header_length", decode::scaled::<0, 4, 4>).at(0..1).detail();
+    /// Differentiated services code point.
+    pub const DSCP = FieldId::new(IPV4, "dscp", decode::bits::<2, 6>).at(1..2).detail();
+    /// Explicit congestion notification.
+    pub const ECN = FieldId::new(IPV4, "ecn", decode::bits::<0, 2>).at(1..2).detail();
+    /// Length of the packet in bytes, header included. Zero if the capturing
+    /// machine left it to its network card.
+    pub const TOTAL_LENGTH = FieldId::new(IPV4, "total_length", decode::unsigned).at(2..4);
+    /// Identification, shared by the fragments of a packet.
+    pub const ID = FieldId::new(IPV4, "id", decode::unsigned).at(4..6).detail();
+    /// Whether routers must not fragment the packet.
+    pub const DONT_FRAGMENT = FieldId::new(IPV4, "dont_fragment", decode::flag::<14>).at(6..8).detail();
+    /// Whether more fragments follow.
+    pub const MORE_FRAGMENTS = FieldId::new(IPV4, "more_fragments", decode::flag::<13>).at(6..8).detail();
+    /// Where this fragment belongs in the original payload, in bytes.
+    pub const FRAGMENT_OFFSET = FieldId::new(IPV4, "fragment_offset", decode::scaled::<0, 13, 8>).at(6..8).detail();
+    /// How many more hops the packet may take.
+    pub const TTL = FieldId::new(IPV4, "ttl", decode::unsigned).at(8..9);
+    /// Protocol of the payload.
+    pub const PROTOCOL = FieldId::new(IPV4, "protocol", decode::unsigned).at(9..10);
+    /// Checksum of the header. Not verified.
+    pub const CHECKSUM = FieldId::new(IPV4, "checksum", decode::unsigned).at(10..12).detail();
+    /// Source address.
+    pub const SRC = FieldId::new(IPV4, "src", decode::ip).at(12..16);
+    /// Destination address.
+    pub const DST = FieldId::new(IPV4, "dst", decode::ip).at(16..20);
+    /// Options and their padding, undecoded.
+    pub const OPTIONS = FieldId::new(IPV4, "options", decode::bytes).detail();
+}
 
 const MIN_HEADER: usize = 20;
 
@@ -51,6 +56,14 @@ pub struct Ipv4;
 impl PacketDissector for Ipv4 {
     fn protocol(&self) -> ProtocolId {
         IPV4
+    }
+
+    fn fields(&self) -> &'static [FieldId] {
+        FIELDS
+    }
+
+    fn keys(&self) -> &'static [FieldId] {
+        &[SRC, DST]
     }
 
     fn probe(&self, data: &[u8], context: ProbeContext<'_>) -> Probe {
@@ -73,8 +86,6 @@ impl PacketDissector for Ipv4 {
         if data.len() < MIN_HEADER {
             return Err(DissectError::Truncated);
         }
-        context.key(SRC, 12..16);
-        context.key(DST, 16..20);
 
         let header = header_bytes(data);
         if header < MIN_HEADER {
@@ -96,23 +107,9 @@ impl PacketDissector for Ipv4 {
     }
 
     fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {
-        list.detail(VERSION, 0..1);
-        list.detail(HEADER_LENGTH, 0..1);
-        list.detail(DSCP, 1..2);
-        list.detail(ECN, 1..2);
-        list.header(TOTAL_LENGTH, 2..4);
-        list.detail(ID, 4..6);
-        list.detail(DONT_FRAGMENT, 6..8);
-        list.detail(MORE_FRAGMENTS, 6..8);
-        list.detail(FRAGMENT_OFFSET, 6..8);
-        list.header(TTL, 8..9);
-        list.header(PROTOCOL, 9..10);
-        list.detail(CHECKSUM, 10..12);
-        list.header(SRC, 12..16);
-        list.header(DST, 16..20);
         let header = header_bytes(data);
         if header > MIN_HEADER {
-            list.detail(OPTIONS, MIN_HEADER..header);
+            list.add(OPTIONS, MIN_HEADER..header);
         }
     }
 }

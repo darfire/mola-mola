@@ -2,21 +2,27 @@
 
 use mola_core::{
     DissectError, FieldId, FieldList, Filter, LayerContext, Next, PacketDissector, ProtocolId,
-    Selector, decode,
+    Selector, decode, fields,
 };
 
 use crate::be16;
 
 /// Ethernet.
 pub const ETHERNET: ProtocolId = ProtocolId::new("ethernet");
-/// Destination address.
-pub const DST: FieldId = FieldId::key(ETHERNET, "dst", decode::mac);
-/// Source address.
-pub const SRC: FieldId = FieldId::key(ETHERNET, "src", decode::mac);
-/// Type of the payload, in Ethernet II frames.
-pub const TYPE: FieldId = FieldId::new(ETHERNET, "type", decode::unsigned);
-/// Length of the payload, in IEEE 802.3 frames.
-pub const LENGTH: FieldId = FieldId::new(ETHERNET, "length", decode::unsigned);
+
+fields! {
+    /// Every field of Ethernet.
+    pub const FIELDS;
+
+    /// Destination address.
+    pub const DST = FieldId::new(ETHERNET, "dst", decode::mac).at(0..6);
+    /// Source address.
+    pub const SRC = FieldId::new(ETHERNET, "src", decode::mac).at(6..12);
+    /// Type of the payload, in Ethernet II frames.
+    pub const TYPE = FieldId::new(ETHERNET, "type", decode::unsigned);
+    /// Length of the payload, in IEEE 802.3 frames.
+    pub const LENGTH = FieldId::new(ETHERNET, "length", decode::unsigned);
+}
 
 /// Matches frames from or to an address.
 pub fn address(address: [u8; 6]) -> Filter {
@@ -41,6 +47,14 @@ impl PacketDissector for Ethernet {
         ETHERNET
     }
 
+    fn fields(&self) -> &'static [FieldId] {
+        FIELDS
+    }
+
+    fn keys(&self) -> &'static [FieldId] {
+        &[SRC, DST]
+    }
+
     fn parse_frame(
         &self,
         data: &[u8],
@@ -49,14 +63,10 @@ impl PacketDissector for Ethernet {
         if data.len() < 14 {
             return Err(DissectError::Truncated);
         }
-        context.key(DST, 0..6);
-        context.key(SRC, 6..12);
         payload(data, 12, context)
     }
 
     fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {
-        list.header(DST, 0..6);
-        list.header(SRC, 6..12);
         type_or_length(data, 12, TYPE, LENGTH, list);
     }
 }
@@ -113,8 +123,8 @@ pub(crate) fn type_or_length(
         return;
     }
     match TypeOrLength::read(data, at) {
-        TypeOrLength::Type(_) => list.header(type_field, at..at + 2),
-        TypeOrLength::Length(_) => list.header(length_field, at..at + 2),
+        TypeOrLength::Type(_) => list.add(type_field, at..at + 2),
+        TypeOrLength::Length(_) => list.add(length_field, at..at + 2),
         TypeOrLength::Neither => {}
     }
 }

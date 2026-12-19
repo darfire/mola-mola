@@ -3,13 +3,22 @@
 use mola_core::*;
 
 const OUTER: ProtocolId = ProtocolId::new("outer");
-const SOURCE: FieldId = FieldId::key(OUTER, "source", decode::unsigned);
-const DESTINATION: FieldId = FieldId::key(OUTER, "destination", decode::unsigned);
-const SELECTOR: FieldId = FieldId::new(OUTER, "selector", decode::unsigned);
+
+fields! {
+    const OUTER_FIELDS;
+    const SOURCE = FieldId::new(OUTER, "source", decode::unsigned).at(0..1);
+    const DESTINATION = FieldId::new(OUTER, "destination", decode::unsigned).at(1..2);
+    const SELECTOR = FieldId::new(OUTER, "selector", decode::unsigned).at(2..3).detail();
+}
 
 const INNER: ProtocolId = ProtocolId::new("inner");
-const TEXT: FieldId = FieldId::new(INNER, "text", decode::text);
-const OVERRUN: FieldId = FieldId::new(INNER, "overrun", decode::text);
+
+fields! {
+    const INNER_FIELDS;
+    const TEXT = FieldId::new(INNER, "text", decode::text);
+    const OVERRUN = FieldId::new(INNER, "overrun", decode::text);
+    const LAST = FieldId::new(INNER, "last", decode::unsigned);
+}
 
 /// Layout: source port, destination port, selector, payload.
 struct Outer;
@@ -17,6 +26,14 @@ struct Outer;
 impl PacketDissector for Outer {
     fn protocol(&self) -> ProtocolId {
         OUTER
+    }
+
+    fn fields(&self) -> &'static [FieldId] {
+        OUTER_FIELDS
+    }
+
+    fn keys(&self) -> &'static [FieldId] {
+        &[SOURCE, DESTINATION]
     }
 
     fn parse_frame(
@@ -27,27 +44,28 @@ impl PacketDissector for Outer {
         if data.len() < 2 {
             return Err(DissectError::Truncated);
         }
-        context.key(SOURCE, 0..1);
-        context.key(DESTINATION, 1..2);
         let &selector = data.get(2).ok_or(DissectError::Truncated)?;
         context.select(Selector::Protocol(OUTER, 99));
         context.select(Selector::Protocol(OUTER, selector.into()));
         Ok(Next::Payload(3..data.len()))
     }
-
-    fn parse_fields(&self, _data: &[u8], list: &mut FieldList<'_>) {
-        list.header(SOURCE, 0..1);
-        list.header(DESTINATION, 1..2);
-        list.detail(SELECTOR, 2..3);
-    }
 }
 
-/// Recognized by a leading `i`. Claims one more byte than it has after `!`.
+/// Recognized by a leading `i`. Claims one more byte than it has after `!`, and
+/// carries something after `>`.
 struct Inner;
 
 impl PacketDissector for Inner {
     fn protocol(&self) -> ProtocolId {
         INNER
+    }
+
+    fn fields(&self) -> &'static [FieldId] {
+        INNER_FIELDS
+    }
+
+    fn keys(&self) -> &'static [FieldId] {
+        &[LAST]
     }
 
     fn probe(&self, data: &[u8], context: ProbeContext<'_>) -> Probe {
@@ -61,8 +79,12 @@ impl PacketDissector for Inner {
     fn parse_frame(
         &self,
         data: &[u8],
-        _context: &mut LayerContext<'_, '_>,
+        context: &mut LayerContext<'_, '_>,
     ) -> Result<Next, DissectError> {
+        context.key(LAST, data.len() - 1..data.len());
+        if data[0] == b'>' {
+            return Ok(Next::Payload(1..data.len()));
+        }
         if data[0] == b'!' {
             return Ok(Next::Payload(0..data.len() + 1));
         }
@@ -70,8 +92,9 @@ impl PacketDissector for Inner {
     }
 
     fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {
-        list.header(TEXT, 0..data.len());
-        list.header(OVERRUN, 1..usize::MAX);
+        list.add(TEXT, 0..data.len());
+        list.add(OVERRUN, 1..usize::MAX);
+        list.add(LAST, data.len() - 1..data.len());
     }
 }
 
@@ -213,4 +236,96 @@ fn rules_on_an_outer_layer_hold_inside_a_tunnel() {
     // Without the outer match, the rule does not apply.
     let events = run(depth, b"\x05\x09\x02\x07\x08\x01hello");
     assert_eq!(layer(&events[2]).level, Level::Headers);
+}
+
+#[test]
+fn keys_without_a_fixed_position_work_in_rules() {
+    let depth = Depth::default().rule(
+        Filter::Field(LAST, b'x'.into()),
+        Settings::new().stop_after([INNER]),
+    );
+    assert_eq!(run(depth.clone(), b"\x05\x06\x01>abx").len(), 2);
+    let events = run(depth, b"\x05\x06\x01>aby");
+    assert_eq!(events.len(), 3, "the rest is reported as undissected");
+    assert_eq!(layer(&events[1]).value(LAST), Some(b'y'.into()));
+}
+
+#[test]
+fn fields_of_another_protocol_are_not_read() {
+    let mut registry = Registry::new();
+    registry
+        .register(Outer)
+        .bind(Selector::LinkType(LinkType::ETHERNET), OUTER);
+    assert_eq!(registry.fields(OUTER), Some(OUTER_FIELDS));
+    assert_eq!(registry.fields(INNER), None);
+
+    let elsewhere = FieldId::new(INNER, "first", decode::unsigned).at(0..1);
+    let packet = Packet {
+        number: 1,
+        timestamp: None,
+        link_type: LinkType::ETHERNET,
+        interface: 0,
+        original_len: 3,
+        data: &[5, 6, 7],
+    };
+    Engine::new(registry, Depth::default()).process(&packet, |event| {
+        assert_eq!(layer(&event.kind).value(SOURCE), Some(5u8.into()));
+        assert_eq!(layer(&event.kind).value(elsewhere), None);
+    });
+}
+
+#[test]
+#[should_panic(expected = "`selector`, which is not a key")]
+fn a_rule_that_could_never_match_is_refused() {
+    let selector = Filter::Field(SELECTOR, 1u8.into());
+    let filter = Filter::Any(vec![
+        Filter::Field(SOURCE, 5u8.into()),
+        Filter::Not(Box::new(selector)),
+    ]);
+    run(Depth::default().rule(filter, Settings::new()), b"\x05");
+}
+
+#[test]
+fn rules_on_unregistered_protocols_are_accepted() {
+    let elsewhere = FieldId::new(ProtocolId::new("elsewhere"), "port", decode::unsigned);
+    let filter = Filter::Field(elsewhere, 1u8.into());
+    let depth = Depth::default().rule(filter, Settings::new().stop_after([OUTER]));
+    assert_eq!(run(depth, b"\x05\x06\x01ab").len(), 2);
+}
+
+/// Registers a protocol that has nothing but these tables.
+fn register(fields: &'static [FieldId], keys: &'static [FieldId]) {
+    struct Tables(&'static [FieldId], &'static [FieldId]);
+    impl PacketDissector for Tables {
+        fn protocol(&self) -> ProtocolId {
+            OUTER
+        }
+        fn fields(&self) -> &'static [FieldId] {
+            self.0
+        }
+        fn keys(&self) -> &'static [FieldId] {
+            self.1
+        }
+        fn parse_frame(
+            &self,
+            _data: &[u8],
+            _context: &mut LayerContext<'_, '_>,
+        ) -> Result<Next, DissectError> {
+            Ok(Next::Done)
+        }
+    }
+    Registry::new().register(Tables(fields, keys));
+}
+
+#[test]
+#[should_panic(expected = "is a key but not a field")]
+fn keys_must_be_fields() {
+    register(&[SOURCE], &[DESTINATION]);
+}
+
+#[test]
+#[should_panic(expected = "fixed position first")]
+fn fixed_fields_must_come_first() {
+    const DYNAMIC: FieldId = FieldId::new(OUTER, "dynamic", decode::unsigned);
+    register(&[DYNAMIC, SOURCE], &[]);
 }
