@@ -91,7 +91,7 @@ fn pieces<'a>(
 }
 
 fn engine() -> Engine {
-    Engine::new(mola_protocols::registry(), full())
+    Engine::new(mola_protocols::registry(), full()).connections(None)
 }
 
 /// Analyzes packets in turn, one second apart, and returns all events.

@@ -66,6 +66,10 @@ impl PacketDissector for Ipv4 {
         &[SRC, DST]
     }
 
+    fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
+        &[(SRC, DST)]
+    }
+
     fn layout(&self) -> Option<Layout> {
         // No options, and not a fragment.
         Some(Layout {

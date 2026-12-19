@@ -75,73 +75,12 @@ pub struct KeyBuilder {
     empty: bool,
 }
 
-/// A fast hash for flow keys, mixing 8 bytes at a time into a seeded state.
-/// Traffic spreads as evenly as with a strong hash, but someone who knew the
-/// seed could craft conversations that land on one worker; the seed is
-/// random per run unless [`Parallel::seed`] fixes it.
-#[derive(Clone)]
-struct KeyHasher(u64);
-
-/// An odd constant with well-spread bits: 2^64 divided by the golden ratio.
-const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
-
-impl KeyHasher {
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(23) ^ word).wrapping_mul(MIX);
-    }
-
-    /// Writes a field's bytes, or a marker for a field the packet lacks.
-    fn write_part(&mut self, bytes: Option<&[u8]>) {
-        match bytes {
-            Some(bytes) => self.write(bytes),
-            None => self.mix(u64::MAX),
-        }
-    }
-}
-
-impl Hasher for KeyHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            self.mix(u64::from_le_bytes(chunk.try_into().expect("eight bytes")));
-        }
-        let rest = chunks.remainder();
-        // Shifts, not a copy, so that no library call is made.
-        let last = rest
-            .iter()
-            .enumerate()
-            .fold(0, |word, (i, byte)| word | u64::from(*byte) << (8 * i));
-        // The length keeps "ab" and "ab\0" apart.
-        self.mix(last ^ (rest.len() as u64) << 56);
-    }
-
-    fn write_u64(&mut self, number: u64) {
-        self.mix(number);
-    }
-
-    fn write_usize(&mut self, number: usize) {
-        self.mix(number as u64);
-    }
-
-    fn write_u8(&mut self, number: u8) {
-        self.mix(number.into());
-    }
-
-    fn finish(&self) -> u64 {
-        // Spreads every bit of the state over the result, as MurmurHash3 does.
-        let mut x = self.0;
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        x ^= x >> 33;
-        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        x ^ x >> 33
-    }
-}
+use crate::hash::SeededHasher as KeyHasher;
 
 impl KeyBuilder {
     fn new(seed: u64) -> Self {
         Self {
-            hasher: KeyHasher(seed ^ MIX),
+            hasher: KeyHasher::new(seed),
             empty: true,
         }
     }
@@ -882,10 +821,11 @@ impl Parallel {
         make_sink: impl Fn(usize) -> S + Sync,
     ) -> Result<Vec<S>, WorkerPanicked> {
         if self.workers == 1 {
-            let (mut engine, mut sink) = (self.engine(), make_sink(0));
+            let (mut engine, mut sink) = (self.engine(0), make_sink(0));
             for packet in packets {
                 analyze(&mut engine, &mut sink, &packet);
             }
+            engine.finish(|event| sink.event(event));
             return Ok(vec![sink]);
         }
         self.spawn::<NoBlock, S>(make_sink, |feeder| {
@@ -906,12 +846,13 @@ impl Parallel {
         make_sink: impl Fn(usize) -> S + Sync,
     ) -> Result<Vec<S>, WorkerPanicked> {
         if self.workers == 1 {
-            let (mut engine, mut sink) = (self.engine(), make_sink(0));
+            let (mut engine, mut sink) = (self.engine(0), make_sink(0));
             for block in blocks {
                 for index in 0..block.len() {
                     analyze(&mut engine, &mut sink, &block.packet(index));
                 }
             }
+            engine.finish(|event| sink.event(event));
             return Ok(vec![sink]);
         }
         self.spawn::<B, S>(make_sink, |feeder| {
@@ -945,14 +886,16 @@ impl Parallel {
         counts
     }
 
-    fn engine(&self) -> Engine {
+    fn engine(&self, worker: usize) -> Engine {
         let share = |n: usize| (n / self.workers).max(1);
         let limits = self.reassembly.map(|limits| ReassemblyLimits {
             memory: share(limits.memory),
             payloads: share(limits.payloads),
             ..limits
         });
-        Engine::new(self.registry.clone(), self.depth.clone()).reassembly(limits)
+        let mut engine = Engine::new(self.registry.clone(), self.depth.clone()).reassembly(limits);
+        engine.number_connections(worker as u64, self.workers as u64);
+        engine
     }
 
     fn distributor<H>(&self) -> Distributor<'_, H> {
@@ -976,7 +919,7 @@ impl Parallel {
             for worker in 0..self.workers {
                 let (send, receive) = sync_channel::<Message<'p, B>>(QUEUE);
                 let (give_back, take_back) = channel::<Vec<Packet<'p>>>();
-                let mut engine = self.engine();
+                let mut engine = self.engine(worker);
                 let make_sink = &make_sink;
                 handles.push(scope.spawn(move || {
                     let mut sink = make_sink(worker);
@@ -1048,6 +991,8 @@ fn work<'p, B: PacketBlock>(
             Message::Tick(now) => engine.tick(now, |event| sink.event(event)),
         }
     }
+    // Connections still open get their totals.
+    engine.finish(|event| sink.event(event));
 }
 
 /// The worker is gone.
@@ -1395,6 +1340,7 @@ impl<'r, H> Distributor<'r, H> {
             }
             self.selectors.clear();
             let mut fragment = None;
+            let mut signal = None;
             let mut context = LayerContext {
                 data: layer_data,
                 offset: range.start,
@@ -1403,6 +1349,7 @@ impl<'r, H> Distributor<'r, H> {
                 keys: &mut keys,
                 selectors: &mut self.selectors,
                 fragment: &mut fragment,
+                signal: &mut signal,
             };
             let result = entry.dissector.parse_frame(layer_data, &mut context);
             if !self.custom.is_empty() {

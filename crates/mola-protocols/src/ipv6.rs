@@ -56,6 +56,10 @@ impl PacketDissector for Ipv6 {
         &[SRC, DST]
     }
 
+    fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
+        &[(SRC, DST)]
+    }
+
     fn layout(&self) -> Option<Layout> {
         // Extension headers come as layers of their own.
         Some(Layout {

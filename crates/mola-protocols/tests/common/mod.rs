@@ -19,7 +19,10 @@ pub fn run_apart(link_type: LinkType, depth: Depth, data: &[u8]) -> Vec<EventKin
     run_with(engine, link_type, data)
 }
 
-fn run_with(mut engine: Engine, link_type: LinkType, data: &[u8]) -> Vec<EventKind<'static>> {
+/// Analyzes one packet. Connections are not tracked: these tests are about
+/// layers, and connections have tests of their own.
+fn run_with(engine: Engine, link_type: LinkType, data: &[u8]) -> Vec<EventKind<'static>> {
+    let mut engine = engine.connections(None);
     let packet = Packet {
         number: 1,
         timestamp: None,

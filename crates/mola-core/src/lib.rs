@@ -5,6 +5,7 @@
 //! [`Registry`] holds the dissectors it can use.
 
 pub mod bench;
+mod connections;
 pub mod decode;
 mod depth;
 mod dissect;
@@ -18,15 +19,17 @@ mod parallel;
 mod reassembly;
 mod registry;
 
+pub use connections::{ConnectionLimits, ConnectionStats};
 pub use depth::{Depth, Filter, Level, Settings};
 pub use dissect::{
-    Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext, Layout, Next,
-    NextProtocol, PacketDissector, Probe, ProbeContext, Require, Resync, Selector, StreamDissector,
-    StreamProtocol,
+    Connections, Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext, Layout,
+    Next, NextProtocol, PacketDissector, Probe, ProbeContext, Require, Resync, Selector, Signal,
+    StreamDissector, StreamProtocol,
 };
 pub use engine::{Engine, MAX_LAYERS};
 pub use event::{
-    Discard, DiscardReason, Event, EventKind, Field, Layer, Origin, Piece, UndissectedReason, Value,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Discard, DiscardReason, EndReason, Event,
+    EventKind, Field, Layer, Origin, Piece, UndissectedReason, Value,
 };
 pub use id::{FieldId, ProtocolId};
 pub use keys::Keys;

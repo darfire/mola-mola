@@ -145,7 +145,8 @@ fn services_are_found_by_port() {
             data: &data,
         };
         let mut last = None;
-        Engine::new(registry, Depth::default()).process(&packet, |event| {
+        let mut engine = Engine::new(registry, Depth::default()).connections(None);
+        engine.process(&packet, |event| {
             if let EventKind::Layer(layer) = event.kind {
                 last = Some(layer.protocol);
             }

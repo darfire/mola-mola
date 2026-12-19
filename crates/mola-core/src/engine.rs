@@ -1,12 +1,14 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::connections::{Endpoints, Seen, Tracker, connection_key};
 use crate::event::FieldSource;
 use crate::reassembly::{Arrival, Assembly, Reassembler};
 use crate::{
-    Depth, Discard, DissectError, Event, EventKind, Field, Fragment, Keys, Layer, LayerContext,
-    Level, LinkType, Next, Origin, Packet, Piece, ProbeContext, ProtocolId, ReassemblyLimits,
-    ReassemblyStats, Registry, Selector, Timestamp, UndissectedReason,
+    ConnectionEnd, ConnectionLimits, ConnectionStats, Depth, Discard, DissectError, Event,
+    EventKind, Field, Fragment, Keys, Layer, LayerContext, Level, LinkType, Next, Origin, Packet,
+    Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Selector, Signal,
+    Timestamp, UndissectedReason,
 };
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
@@ -19,6 +21,7 @@ pub struct Engine {
     registry: Registry,
     depth: Depth,
     reassembler: Option<Reassembler>,
+    connections: Option<Tracker>,
     /// Scratch space, always left empty. Kept to avoid allocating per packet.
     keys: Keys<'static>,
     inner_keys: Vec<Field<'static>>,
@@ -49,6 +52,7 @@ impl Engine {
             registry,
             depth,
             reassembler: Some(Reassembler::new(ReassemblyLimits::default())),
+            connections: Some(Tracker::new(ConnectionLimits::default())),
             selectors: Vec::new(),
             keys: Keys::new(),
             inner_keys: Vec::new(),
@@ -67,6 +71,39 @@ impl Engine {
         self
     }
 
+    /// Sets how many connections to keep track of, or with `None`, tracks none.
+    /// Then no connection events are reported.
+    pub fn connections(mut self, limits: Option<ConnectionLimits>) -> Self {
+        self.connections = limits.map(Tracker::new);
+        self
+    }
+
+    /// What connection tracking has done so far. All zero if it is off.
+    pub fn connection_stats(&self) -> ConnectionStats {
+        self.connections
+            .as_ref()
+            .map_or_else(ConnectionStats::default, Tracker::stats)
+    }
+
+    /// Numbers connections from `first` in steps of `step`, so that engines
+    /// working side by side never share a number.
+    pub(crate) fn number_connections(&mut self, first: u64, step: u64) {
+        if let Some(tracker) = &mut self.connections {
+            tracker.number_from(first, step);
+        }
+    }
+
+    /// Ends the run: reports every connection still open as
+    /// [`Unfinished`](crate::EndReason::Unfinished), with its totals, and forgets
+    /// it.
+    /// Events carry the number of the last packet.
+    pub fn finish(&mut self, mut sink: impl FnMut(Event<'_>)) {
+        if let Some(tracker) = &mut self.connections {
+            let packet = self.last_packet;
+            tracker.finish(&mut |end| sink(ended(packet, None, end)));
+        }
+    }
+
     /// What reassembly has done so far. All zero if it is off.
     pub fn reassembly_stats(&self) -> ReassemblyStats {
         self.reassembler
@@ -77,11 +114,14 @@ impl Engine {
     /// Lets time pass without a packet, so that timeouts still happen on a
     /// quiet link. Events it causes carry the number of the last packet.
     pub fn tick(&mut self, now: Timestamp, mut sink: impl FnMut(Event<'_>)) {
+        let packet = self.last_packet;
         if let Some(reassembler) = &mut self.reassembler {
-            let packet = self.last_packet;
             reassembler.expire(now, &mut |discard| {
                 sink(discarded(packet, Some(now), discard));
             });
+        }
+        if let Some(tracker) = &mut self.connections {
+            tracker.expire(now, &mut |end| sink(ended(packet, Some(now), end)));
         }
     }
 
@@ -98,6 +138,13 @@ impl Engine {
             if !reassembler.is_idle() {
                 reassembler.expire(now, &mut |discard| {
                     sink(discarded(packet.number, packet.timestamp, discard));
+                });
+            }
+        }
+        if let (Some(tracker), Some(now)) = (&mut self.connections, packet.timestamp) {
+            if !tracker.is_idle() {
+                tracker.expire(now, &mut |end| {
+                    sink(ended(packet.number, packet.timestamp, end));
                 });
             }
         }
@@ -118,6 +165,7 @@ impl Engine {
             &mut layers,
             &mut keys,
             &mut sink,
+            None,
         );
         if let Some(completed) = completed {
             self.reassembled(&at, completed, &mut layers, &keys, &mut sink);
@@ -132,27 +180,32 @@ impl Engine {
     fn reassembled(
         &mut self,
         at: &At,
-        completed: (Box<Assembly>, ProtocolId),
+        completed: Completed<'_>,
         layers: &mut usize,
         keys: &Keys<'_>,
         sink: &mut impl FnMut(Event<'_>),
     ) {
         let mut inner: Vec<Field<'static>> = recycle(std::mem::take(&mut self.inner_keys));
         let mut completed = Some(completed);
-        while let Some((assembly, parent)) = completed {
+        while let Some((assembly, parent, endpoints)) = completed {
             // The payload's layers see the keys of the layers around it.
             let mut inner_keys = Keys(recycle(inner));
             inner_keys.0.extend(keys.0.iter().cloned());
-            completed = self.walk(
-                at,
-                &assembly.data,
-                Some(&assembly.pieces),
-                None,
-                Some(parent),
-                layers,
-                &mut inner_keys,
-                sink,
-            );
+            completed = self
+                .walk(
+                    at,
+                    &assembly.data,
+                    Some(&assembly.pieces),
+                    None,
+                    Some(parent),
+                    layers,
+                    &mut inner_keys,
+                    sink,
+                    endpoints,
+                )
+                // A payload inside this one would carry its own addresses; rare
+                // enough to go without.
+                .map(|(assembly, parent, _)| (assembly, parent, None));
             inner = recycle(inner_keys.0);
             if let Some(reassembler) = &mut self.reassembler {
                 reassembler.recycle(assembly);
@@ -161,6 +214,10 @@ impl Engine {
         self.inner_keys = recycle(inner);
     }
 }
+
+/// A payload that fragments completed, the protocol it belongs to, and the
+/// endpoints of the layer below it, such as IP's addresses.
+type Completed<'p> = (Box<Assembly>, ProtocolId, Option<Endpoints<'p>>);
 
 /// The packet being analyzed.
 struct At {
@@ -186,7 +243,8 @@ impl Engine {
         layers: &mut usize,
         keys: &mut Keys<'d>,
         sink: &mut impl FnMut(Event<'_>),
-    ) -> Option<(Box<Assembly>, ProtocolId)> {
+        mut endpoints: Option<Endpoints<'d>>,
+    ) -> Option<Completed<'d>> {
         let timestamp = at.timestamp;
 
         let mut range = 0..data.len();
@@ -245,7 +303,9 @@ impl Engine {
                 }
             }
             self.selectors.clear();
+            let (own_endpoints, own_connections) = (entry.endpoints, entry.connection);
             let mut fragment = None;
+            let mut signal = None;
             let mut context = LayerContext {
                 data: layer_data,
                 offset: range.start,
@@ -254,6 +314,7 @@ impl Engine {
                 keys,
                 selectors: &mut self.selectors,
                 fragment: &mut fragment,
+                signal: &mut signal,
             };
             // Dissectors can come from outside this crate, so check the range.
             let result = match dissector.parse_frame(layer_data, &mut context) {
@@ -279,6 +340,16 @@ impl Engine {
                     },
                 }),
             ));
+            if let (Some(connections), Some(tracker), Ok(_), false) =
+                (own_connections, &mut self.connections, &result, quoted)
+            {
+                let own = (layer_data, own_endpoints);
+                let seen = (protocol, connections.idle, range.len(), signal);
+                track(tracker, at, pieces, endpoints, own, seen, sink);
+            }
+            if !own_endpoints.is_empty() {
+                endpoints = Some((layer_data, own_endpoints));
+            }
 
             let (payload, fragment) = match result {
                 Ok(Next::Payload(payload)) => (payload, None),
@@ -318,11 +389,10 @@ impl Engine {
                 sink,
             ) {
                 None => continue,
-                Some(completed) => return completed,
+                Some(completed) => return completed.map(|(a, p)| (a, p, endpoints)),
             }
         }
     }
-
     /// Handles a piece of a larger payload. Returns `None` to go on analyzing it
     /// as it is: a first piece that cannot be put back. Otherwise returns what
     /// [`walk`](Self::walk) does. Out of line, so that the common path stays
@@ -380,6 +450,37 @@ impl Engine {
     }
 }
 
+/// Records a packet in its connection, and reports which one it is. Out of
+/// line, so that the engine's common path stays small.
+#[inline(never)]
+fn track(
+    tracker: &mut Tracker,
+    at: &At,
+    pieces: Option<&[Piece]>,
+    lower: Option<Endpoints<'_>>,
+    own: Endpoints<'_>,
+    (protocol, idle, len, signal): (ProtocolId, std::time::Duration, usize, Option<Signal>),
+    sink: &mut impl FnMut(Event<'_>),
+) {
+    let Some((key, sender_is_lower)) = connection_key(lower, own) else {
+        return;
+    };
+    let seen = Seen {
+        protocol,
+        key,
+        sender_is_lower,
+        len,
+        timestamp: at.timestamp,
+        signal,
+        idle,
+    };
+    let (info, end) = tracker.track(seen, &mut |end| sink(ended(at.packet, at.timestamp, end)));
+    sink(event(at, pieces, EventKind::Connection(info)));
+    if let Some(end) = end {
+        sink(ended(at.packet, at.timestamp, end));
+    }
+}
+
 /// An event about the packet, or about a payload reassembled from `pieces`.
 fn event<'a>(at: &At, pieces: Option<&'a [Piece]>, kind: EventKind<'a>) -> Event<'a> {
     let origin = match pieces {
@@ -391,6 +492,15 @@ fn event<'a>(at: &At, pieces: Option<&'a [Piece]>, kind: EventKind<'a>) -> Event
         timestamp: at.timestamp,
         origin,
         kind,
+    }
+}
+
+fn ended(packet: u64, timestamp: Option<Timestamp>, end: ConnectionEnd) -> Event<'static> {
+    Event {
+        packet,
+        timestamp,
+        origin: Origin::Packet,
+        kind: EventKind::ConnectionEnded(end),
     }
 }
 

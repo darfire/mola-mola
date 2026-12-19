@@ -1,10 +1,11 @@
 //! The Transmission Control Protocol, one segment at a time.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use mola_core::{
-    DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Level, Next, NextProtocol,
-    PacketDissector, ProtocolId, Require, Selector, Value, decode, fields,
+    Connections, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Level, Next,
+    NextProtocol, PacketDissector, ProtocolId, Require, Selector, Signal, Value, decode, fields,
 };
 
 use crate::be16;
@@ -73,6 +74,12 @@ fields! {
 
 const MIN_HEADER: usize = 20;
 
+/// Flag bits in byte 13.
+const FIN_BIT: u8 = 0x01;
+const SYN_BIT: u8 = 0x02;
+const RST_BIT: u8 = 0x04;
+const ACK_BIT: u8 = 0x10;
+
 /// Matches segments from or to a port.
 pub fn port(port: u16) -> Filter {
     Filter::Any(vec![
@@ -104,6 +111,16 @@ impl PacketDissector for Tcp {
         &[SRC_PORT, DST_PORT]
     }
 
+    fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
+        &[(SRC_PORT, DST_PORT)]
+    }
+
+    fn connection(&self) -> Option<Connections> {
+        Some(Connections {
+            idle: Duration::from_secs(5 * 60),
+        })
+    }
+
     fn layout(&self) -> Option<Layout> {
         // Without options.
         Some(Layout {
@@ -133,6 +150,24 @@ impl PacketDissector for Tcp {
         }
         if header > data.len() {
             return Err(DissectError::Truncated);
+        }
+        // What the segment does to its connection.
+        let flags = data[13];
+        let signal = if flags & RST_BIT != 0 {
+            Some(Signal::Reset)
+        } else if flags & SYN_BIT != 0 {
+            Some(if flags & ACK_BIT != 0 {
+                Signal::Accept
+            } else {
+                Signal::Open
+            })
+        } else if flags & FIN_BIT != 0 {
+            Some(Signal::Close)
+        } else {
+            None
+        };
+        if let Some(signal) = signal {
+            context.signal(signal);
         }
         let (src, dst) = (be16(data, 0), be16(data, 2));
         context.select(service(src.min(dst)));

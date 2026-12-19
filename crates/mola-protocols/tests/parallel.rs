@@ -123,10 +123,39 @@ fn collectors(parallel: Parallel, packets: &[Packet<'_>]) -> Vec<Collector> {
 }
 
 /// Every worker's events, in packet order.
+/// Every worker's events, in packet order, comparable between runs: workers
+/// number connections differently, so they are numbered again in order of
+/// first appearance; and each worker reports its unfinished connections at
+/// its own end, so those come last, in that order.
 fn merged(collectors: Vec<Collector>) -> Vec<Event<'static>> {
     let mut all: Vec<_> = collectors.into_iter().flat_map(|c| c.events).collect();
+    let unfinished = |event: &Event<'_>| matches!(&event.kind, EventKind::ConnectionEnded(end) if end.reason == EndReason::Unfinished);
+    let (mut ends, mut all): (Vec<_>, Vec<_>) = all.drain(..).partition(unfinished);
     // A packet's events all come from one worker, in order.
     all.sort_by_key(|event| event.packet);
+    let mut numbers: HashMap<ConnectionId, ConnectionId> = HashMap::new();
+    let mut renumber = |id: &mut ConnectionId| {
+        let next = ConnectionId(numbers.len() as u64);
+        *id = *numbers.entry(*id).or_insert(next);
+    };
+    for event in &mut all {
+        match &mut event.kind {
+            EventKind::Connection(info) => renumber(&mut info.id),
+            EventKind::ConnectionEnded(end) => renumber(&mut end.id),
+            _ => {}
+        }
+    }
+    for event in &mut ends {
+        if let EventKind::ConnectionEnded(end) = &mut event.kind {
+            renumber(&mut end.id);
+            event.packet = 0;
+        }
+    }
+    ends.sort_by_key(|event| match &event.kind {
+        EventKind::ConnectionEnded(end) => end.id,
+        _ => ConnectionId(0),
+    });
+    all.extend(ends);
     all
 }
 

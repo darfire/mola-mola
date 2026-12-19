@@ -185,12 +185,50 @@ pub trait PacketDissector: Send + Sync {
         None
     }
 
+    /// Pairs of keys that swap places in the reply direction, such as source
+    /// and destination address. Both need fixed positions. Connections are told
+    /// apart by them; see [`connection`](Self::connection).
+    fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
+        &[]
+    }
+
+    /// Whether this protocol carries connections, such as TCP or UDP, and how
+    /// long one may stay idle. A connection is told apart by this protocol's
+    /// [`endpoints`](Self::endpoints) and those of the nearest layer below that
+    /// has some, such as IP's addresses.
+    fn connection(&self) -> Option<Connections> {
+        None
+    }
+
     /// The shape of the protocol's header in the usual case, if it has a fixed
     /// one. Flow keys at fixed offsets need it for every protocol but the last
     /// in their stack.
     fn layout(&self) -> Option<Layout> {
         None
     }
+}
+
+/// How a protocol carries connections. See [`PacketDissector::connection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connections {
+    /// How long a connection may be silent before it is taken to be over, in
+    /// capture time.
+    pub idle: Duration,
+}
+
+/// What a packet does to its connection, as a dissector sees it. See
+/// [`LayerContext::signal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Signal {
+    /// The sender opens the connection, as with a TCP SYN.
+    Open,
+    /// The sender accepts an opening, as with a TCP SYN and ACK.
+    Accept,
+    /// The sender is done sending, as with a TCP FIN.
+    Close,
+    /// The connection is aborted, as with a TCP RST.
+    Reset,
 }
 
 /// The fixed shape of a protocol's header, in the usual case. See
@@ -250,6 +288,7 @@ pub struct LayerContext<'a, 'p> {
     pub(crate) keys: &'a mut Keys<'p>,
     pub(crate) selectors: &'a mut Vec<Selector>,
     pub(crate) fragment: &'a mut Option<Fragment>,
+    pub(crate) signal: &'a mut Option<Signal>,
 }
 
 impl<'p> LayerContext<'_, 'p> {
@@ -274,6 +313,12 @@ impl<'p> LayerContext<'_, 'p> {
         if let Some(field) = Field::encoded(id, self.data, self.offset, range) {
             self.keys.push(field);
         }
+    }
+
+    /// Says what the packet does to its connection, for protocols that carry
+    /// connections.
+    pub fn signal(&mut self, signal: Signal) {
+        *self.signal = Some(signal);
     }
 
     /// Says that `payload` is a piece of a larger payload, and where it belongs.

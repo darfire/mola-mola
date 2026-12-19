@@ -17,6 +17,8 @@ pub(crate) struct Entry {
     pub dissector: Arc<dyn PacketDissector>,
     pub keys: &'static [FieldId],
     pub fragment_timeout: Option<std::time::Duration>,
+    pub endpoints: &'static [(FieldId, FieldId)],
+    pub connection: Option<crate::Connections>,
 }
 
 impl Registry {
@@ -57,8 +59,19 @@ impl Registry {
                 "`{key}` is a key but not a field of `{protocol}`"
             );
         }
+        let endpoints = dissector.endpoints();
+        for (a, b) in endpoints {
+            for id in [a, b] {
+                assert!(
+                    fields.contains(id) && id.position().is_some(),
+                    "endpoint `{id}` is not a fixed field of `{protocol}`"
+                );
+            }
+        }
         let entry = Entry {
             protocol,
+            endpoints,
+            connection: dissector.connection(),
             fragment_timeout: dissector.fragment_timeout(),
             dissector: Arc::new(dissector),
             keys,

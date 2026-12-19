@@ -1,8 +1,10 @@
 //! The User Datagram Protocol.
 
+use std::time::Duration;
+
 use mola_core::{
-    DissectError, FieldId, Filter, LayerContext, Layout, Next, NextProtocol, PacketDissector,
-    ProtocolId, Selector, decode, fields,
+    Connections, DissectError, FieldId, Filter, LayerContext, Layout, Next, NextProtocol,
+    PacketDissector, ProtocolId, Selector, decode, fields,
 };
 
 use crate::be16;
@@ -56,6 +58,16 @@ impl PacketDissector for Udp {
 
     fn keys(&self) -> &'static [FieldId] {
         &[SRC_PORT, DST_PORT]
+    }
+
+    fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
+        &[(SRC_PORT, DST_PORT)]
+    }
+
+    fn connection(&self) -> Option<Connections> {
+        Some(Connections {
+            idle: Duration::from_secs(60),
+        })
     }
 
     fn layout(&self) -> Option<Layout> {

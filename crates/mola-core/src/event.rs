@@ -75,6 +75,8 @@ impl Event<'_> {
                     len,
                 },
                 EventKind::Discarded(discard) => EventKind::Discarded(discard),
+                EventKind::Connection(info) => EventKind::Connection(info),
+                EventKind::ConnectionEnded(end) => EventKind::ConnectionEnded(end),
             },
         }
     }
@@ -98,6 +100,82 @@ pub enum EventKind<'a> {
     },
     /// The engine gave up on putting a fragmented payload together.
     Discarded(Discard),
+    /// The packet belongs to a connection. Comes right after the layer of the
+    /// protocol that carries it, such as TCP.
+    Connection(ConnectionInfo),
+    /// A connection is over, or the capture ended while it was open.
+    ConnectionEnded(ConnectionEnd),
+}
+
+/// Tells connections apart, within one run of an engine or of all workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConnectionId(pub u64);
+
+impl fmt::Display for ConnectionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Which connection a packet belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    /// The connection.
+    pub id: ConnectionId,
+    /// The protocol that carries it.
+    pub protocol: ProtocolId,
+    /// Which side sent the packet.
+    pub direction: crate::Direction,
+    /// Whether this is its first packet.
+    pub started: bool,
+}
+
+/// A connection that is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionEnd {
+    /// The connection.
+    pub id: ConnectionId,
+    /// The protocol that carried it.
+    pub protocol: ProtocolId,
+    /// Why it is over.
+    pub reason: EndReason,
+    /// Capture times of its first and last packets, if known.
+    pub first_seen: Option<Timestamp>,
+    /// See `first_seen`.
+    pub last_seen: Option<Timestamp>,
+    /// Packets from the initiator, then from the responder.
+    pub packets: [u64; 2],
+    /// Bytes of the connection's layer and what it carried, from the initiator,
+    /// then from the responder.
+    pub bytes: [u64; 2],
+}
+
+/// Why a connection is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EndReason {
+    /// Both sides closed it.
+    Closed,
+    /// A side aborted it.
+    Reset,
+    /// It was silent for too long.
+    Timeout,
+    /// Room was needed for newer connections.
+    Evicted,
+    /// The capture ended while it was open.
+    Unfinished,
+}
+
+impl fmt::Display for EndReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Closed => "closed",
+            Self::Reset => "reset",
+            Self::Timeout => "timeout",
+            Self::Evicted => "evicted",
+            Self::Unfinished => "unfinished",
+        })
+    }
 }
 
 /// A fragmented payload that was given up on.
