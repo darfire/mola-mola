@@ -324,6 +324,9 @@ impl Engine {
                 signal: &mut signal,
                 segment: &mut segment,
                 missing: &mut missing,
+                declared_events: entry.events,
+                wanted: &[],
+                events: &mut Vec::new(),
             };
             // Dissectors can come from outside this crate, so check the range.
             let result = match dissector.parse_frame(layer_data, &mut context) {

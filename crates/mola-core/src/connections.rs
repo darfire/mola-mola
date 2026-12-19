@@ -62,6 +62,8 @@ pub struct ConnectionStats {
     pub out_of_order: u64,
     /// Stream bytes that arrived again after being passed on.
     pub retransmitted_bytes: u64,
+    /// Connections that the application chose to skip.
+    pub skipped: u64,
     /// Holes in streams that never filled.
     pub gaps: u64,
     /// Bytes in those holes.
@@ -193,7 +195,8 @@ pub(crate) fn connection_key(
     Some((ConnectionKey { words }, sender_is_lower))
 }
 
-type Id = (ProtocolId, ConnectionKey);
+/// What tells a connection apart: the protocol that carries it, and its key.
+pub(crate) type Id = (ProtocolId, ConnectionKey);
 
 #[derive(Debug)]
 struct Flow {
@@ -209,6 +212,8 @@ struct Flow {
     bytes: [u64; 2],
     /// Which sides have closed.
     closed: [bool; 2],
+    /// Whether the application is done with it, so that only its end matters.
+    skipped: bool,
     /// Whether its end was reported, so that only lingering is left.
     ended: bool,
     idle: Duration,
@@ -300,13 +305,14 @@ impl Tracker {
 
     /// Records a packet, and reports to `out`, in order: connections evicted to
     /// make room, which connection the packet belongs to, what its stream
-    /// segment adds, and the connection's end if the packet ends it.
+    /// segment adds, and the connection's end if the packet ends it. Of a skipped
+    /// connection, only the end. Returns whether it is one.
     pub fn track(
         &mut self,
         seen: Seen,
         segment: Option<(Segment, &[u8], usize)>,
         out: &mut impl FnMut(Out<'_>),
-    ) {
+    ) -> bool {
         if let Some(time) = seen.timestamp {
             self.now = Some(self.now.map_or(time, |now| now.max(time)));
         }
@@ -330,9 +336,12 @@ impl Tracker {
                 observe(flow, &seen, true)
             }
         };
-        out(Out::Connection(info));
         let flow = self.table.get_mut(&id).expect("still there");
-        if let (Some((segment, payload, missing)), false) = (segment, flow.ended) {
+        let skipped = flow.skipped;
+        if !skipped {
+            out(Out::Connection(info));
+        }
+        if let (Some((segment, payload, missing)), false) = (segment, flow.ended || skipped) {
             let streams = flow.streams.get_or_insert_with(Default::default);
             let stream = &mut streams[index(info.direction)];
             stream.segment(
@@ -347,7 +356,7 @@ impl Tracker {
             );
         }
         let Some(reason) = reason else {
-            return;
+            return skipped;
         };
         let linger = self.limits.linger;
         let mut flow = self.table.remove(&id).expect("still there");
@@ -359,6 +368,22 @@ impl Tracker {
         out(Out::Ended(end_of(&flow, seen.protocol, reason)));
         self.table.insert(id, flow);
         self.queue(id);
+        skipped
+    }
+
+    /// Stops following a connection, and frees what its streams hold.
+    #[cold]
+    pub fn skip(&mut self, id: &Id) {
+        let Some(flow) = self.table.get_mut(id).filter(|flow| !flow.skipped) else {
+            return;
+        };
+        flow.skipped = true;
+        self.stats.skipped += 1;
+        if let Some(mut streams) = flow.streams.take() {
+            for stream in streams.iter_mut() {
+                stream.release(&mut self.buffers);
+            }
+        }
     }
 
     /// Ends connections that were silent too long.
@@ -473,6 +498,7 @@ impl Tracker {
                 packets: [0; 2],
                 bytes: [0; 2],
                 closed: [false; 2],
+                skipped: false,
                 ended: false,
                 idle,
                 streams: None,

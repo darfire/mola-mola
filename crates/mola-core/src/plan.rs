@@ -4,7 +4,7 @@
 use std::fmt;
 
 use crate::registry::Registry;
-use crate::{FieldId, Filter, Keys, ProtocolId, Value};
+use crate::{EventId, FieldId, Filter, Keys, ProtocolId, Value};
 
 /// Why a [`Builder`](crate::Builder) could not make a [`Mola`](crate::Mola).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,8 @@ use crate::{FieldId, Filter, Keys, ProtocolId, Value};
 pub enum BuildError {
     /// An event belongs to a protocol that is not registered.
     UnknownProtocol(ProtocolId),
+    /// No registered protocol declares this event.
+    UnknownEvent(EventId),
     /// The filter uses a field of a protocol that is not registered.
     UnknownField(FieldId),
     /// The filter uses a field that its protocol does not list as a
@@ -23,6 +25,7 @@ impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownProtocol(id) => write!(f, "protocol `{id}` is not registered"),
+            Self::UnknownEvent(id) => write!(f, "no registered protocol has event `{id}`"),
             Self::UnknownField(id) => {
                 write!(f, "the protocol of field `{id}` is not registered")
             }
@@ -64,6 +67,8 @@ pub(crate) struct Plan {
 pub(crate) struct Needs {
     /// Protocols with layer events.
     pub layers: Vec<ProtocolId>,
+    /// Events that protocols declare.
+    pub events: Vec<EventId>,
     pub connections: bool,
     pub streams: bool,
     pub all: bool,
@@ -103,6 +108,11 @@ impl Plan {
         for protocol in &needs.layers {
             let index = registry.index(*protocol);
             wanted[index.ok_or(BuildError::UnknownProtocol(*protocol))?] = true;
+        }
+        for event in &needs.events {
+            let entries = registry.entries().iter();
+            let index = entries.enumerate().find(|(_, e)| e.events.contains(event));
+            wanted[index.ok_or(BuildError::UnknownEvent(*event))?.0] = true;
         }
         let wanted_after: Set = after
             .iter()

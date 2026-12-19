@@ -2,7 +2,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::hash::FastMap;
-use crate::{Carries, FieldId, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Selector};
+use crate::{
+    Carries, EventId, FieldId, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Selector,
+};
 
 /// The dissectors an engine can use, and how to choose between them.
 #[derive(Clone, Default)]
@@ -20,6 +22,7 @@ pub(crate) struct Entry {
     pub endpoints: &'static [(FieldId, FieldId)],
     pub connection: Option<crate::Connections>,
     pub probes: Probes,
+    pub events: &'static [EventId],
     pub carries: Option<&'static [Carries]>,
 }
 
@@ -35,7 +38,7 @@ impl Registry {
     ///
     /// If the dissector's table has another protocol's field, or the same field
     /// twice, or lacks one of its keys, or does not start with the fields that
-    /// have a fixed position. Also if two different protocol names share a number, which is
+    /// have a fixed position. The same goes for its events. Also if two different protocol names share a number, which is
     /// vanishingly unlikely. Renaming one of them resolves it.
     pub fn register(&mut self, dissector: impl PacketDissector + 'static) -> &mut Self {
         let protocol = dissector.protocol();
@@ -70,11 +73,23 @@ impl Registry {
                 );
             }
         }
+        let events = dissector.events();
+        for (i, event) in events.iter().enumerate() {
+            assert!(
+                event.protocol() == protocol,
+                "`{event}` is not an event of `{protocol}`"
+            );
+            assert!(
+                !events[..i].contains(event),
+                "`{protocol}` has two events named `{event}`"
+            );
+        }
         let entry = Entry {
             protocol,
             endpoints,
             connection: dissector.connection(),
             probes: dissector.probes(),
+            events,
             carries: dissector.carries(),
             fragment_timeout: dissector.fragment_timeout(),
             dissector: Arc::new(dissector),

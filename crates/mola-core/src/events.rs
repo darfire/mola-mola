@@ -1,13 +1,15 @@
 //! The events that an application can register callbacks for.
 //!
 //! Each is a constant that says what its callbacks get. Those here are global;
-//! a protocol declares its own, such as [`OnLayer`] for its layers.
+//! a protocol declares its own, as an [`EventId`], and has an [`OnLayer`] for its
+//! layers.
 
-use std::ops::Deref;
+use std::cell::Cell;
+use std::ops::{Deref, Range};
 
 use crate::{
-    ConnectionEnd, ConnectionInfo, Discard, Field, FieldId, Layer, Origin, PacketEvent, ProtocolId,
-    StreamData, StreamEnd, StreamGap, Timestamp, UndissectedReason, Value,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, Field, FieldId, Layer, Origin,
+    PacketEvent, ProtocolId, StreamData, StreamEnd, StreamGap, Timestamp, UndissectedReason, Value,
 };
 
 /// Something that happened, and where.
@@ -24,6 +26,33 @@ pub struct Notice<'a, T> {
     pub origin: Origin<'a>,
     /// What happened.
     pub what: T,
+    pub(crate) connection: Option<ConnectionId>,
+    pub(crate) skip: Option<&'a Cell<bool>>,
+}
+
+impl<T> Notice<'_, T> {
+    /// The connection that this is about, or that carries it, if connections of
+    /// that protocol are tracked. They are if an event about connections or
+    /// streams is registered.
+    pub fn connection_id(&self) -> Option<ConnectionId> {
+        self.connection
+    }
+
+    /// Says that the application is done with this connection, which saves the
+    /// work of following it.
+    ///
+    /// From now on, nothing that it carries causes events: neither its stream nor
+    /// the layers inside, in this packet or later ones. Only
+    /// [`CONNECTION_END`] still happens. So do events about the layers up to the
+    /// connection's own, and [`PACKET`], since those are about packets.
+    ///
+    /// Other callbacks for this same event still run. Has no effect if the
+    /// connection is not tracked; see [`connection_id`](Self::connection_id).
+    pub fn skip_connection(&self) {
+        if let Some(skip) = self.skip {
+            skip.set(true);
+        }
+    }
 }
 
 impl<T> Deref for Notice<'_, T> {
@@ -65,6 +94,29 @@ pub struct Undissected {
     pub len: usize,
 }
 
+/// An event that a protocol declares, about some bytes of a layer.
+///
+/// Gives direct access to the fields of the [`layer`](Self::layer).
+#[derive(Debug, Clone)]
+pub struct ProtocolEvent<'a> {
+    /// Which event.
+    pub id: EventId,
+    /// Where the bytes it is about are; see [`Notice::origin`].
+    pub range: Range<usize>,
+    /// Those bytes.
+    pub bytes: &'a [u8],
+    /// The layer it happened in.
+    pub layer: Layer<'a>,
+}
+
+impl<'a> Deref for ProtocolEvent<'a> {
+    type Target = Layer<'a>;
+
+    fn deref(&self) -> &Layer<'a> {
+        &self.layer
+    }
+}
+
 /// A callback, boxed. Workers share callbacks, so they cannot change what they
 /// capture; they change the application's state, `S`.
 pub(crate) type Callback<S, E> =
@@ -74,6 +126,7 @@ pub(crate) type Callback<S, E> =
 pub struct Callbacks<S> {
     pub(crate) packet: Vec<Callback<S, global::OnPacket>>,
     pub(crate) layer: Vec<(ProtocolId, Callback<S, OnLayer>)>,
+    pub(crate) protocol: Vec<(EventId, Callback<S, EventId>)>,
     pub(crate) undissected: Vec<Callback<S, global::OnUndissected>>,
     pub(crate) discarded: Vec<Callback<S, global::OnDiscarded>>,
     pub(crate) connection_start: Vec<Callback<S, global::OnConnectionStart>>,
@@ -89,6 +142,7 @@ impl<S> Default for Callbacks<S> {
         Self {
             packet: Vec::new(),
             layer: Vec::new(),
+            protocol: Vec::new(),
             undissected: Vec::new(),
             discarded: Vec::new(),
             connection_start: Vec::new(),
@@ -133,6 +187,16 @@ impl EventType for OnLayer {
 
     fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>) {
         callbacks.layer.push((self.0, callback));
+    }
+}
+
+impl sealed::Sealed for EventId {}
+
+impl EventType for EventId {
+    type Data<'a> = Notice<'a, ProtocolEvent<'a>>;
+
+    fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>) {
+        callbacks.protocol.push((self, callback));
     }
 }
 

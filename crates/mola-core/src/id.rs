@@ -156,6 +156,59 @@ impl FieldId {
     }
 }
 
+/// An event that a protocol declares, such as a certificate in TLS. See
+/// [`PacketDissector::events`](crate::PacketDissector::events).
+///
+/// As with [`ProtocolId`], only numbers are compared.
+#[derive(Clone, Copy)]
+pub struct EventId {
+    number: u64,
+    protocol: ProtocolId,
+    name: &'static str,
+}
+
+impl EventId {
+    /// Declares an event. Two are equal if their protocols and names are.
+    pub const fn new(protocol: ProtocolId, name: &'static str) -> Self {
+        Self {
+            number: hash(protocol.number, name),
+            protocol,
+            name,
+        }
+    }
+
+    /// The event's name, without its protocol.
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+
+    /// The protocol that declares it.
+    pub const fn protocol(self) -> ProtocolId {
+        self.protocol
+    }
+}
+
+impl PartialEq for EventId {
+    fn eq(&self, other: &Self) -> bool {
+        self.number == other.number
+    }
+}
+
+impl Eq for EventId {}
+
+/// Formats as `protocol.event`.
+impl fmt::Display for EventId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.protocol, self.name)
+    }
+}
+
+impl fmt::Debug for EventId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 macro_rules! compare_by_number {
     ($($id:ty)*) => {$(
         impl PartialEq for $id {

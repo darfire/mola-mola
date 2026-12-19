@@ -38,9 +38,10 @@ pub use event::{
 };
 pub use events::{
     CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, DISCARDED, EventType,
-    Notice, OnLayer, PACKET, STREAM_DATA, STREAM_END, STREAM_GAP, UNDISSECTED, Undissected, global,
+    Notice, OnLayer, PACKET, ProtocolEvent, STREAM_DATA, STREAM_END, STREAM_GAP, UNDISSECTED,
+    Undissected, global,
 };
-pub use id::{FieldId, ProtocolId};
+pub use id::{EventId, FieldId, ProtocolId};
 pub use keys::Keys;
 pub use mola::{Builder, Layers, Mola, PacketEvent};
 pub use packet::{LinkType, Packet, Timestamp};

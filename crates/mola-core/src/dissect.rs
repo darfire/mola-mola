@@ -2,7 +2,7 @@ use std::fmt;
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::{Field, FieldId, Keys, Level, LinkType, ProtocolId, Timestamp, Value};
+use crate::{EventId, Field, FieldId, Keys, Level, LinkType, ProtocolId, Timestamp, Value};
 
 /// A key that leads to the protocol of a payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -209,6 +209,12 @@ pub trait PacketDissector: Send + Sync {
         &[]
     }
 
+    /// The events that the protocol declares, such as a query in DNS. Report them
+    /// from [`parse_frame`](Self::parse_frame), with [`LayerContext::event`].
+    fn events(&self) -> &'static [EventId] {
+        &[]
+    }
+
     /// Checks the layer at the start of `data`, and finds what it carries.
     ///
     /// Also reports any keys that have no fixed position. `data` is never empty,
@@ -342,6 +348,11 @@ pub struct LayerContext<'a, 'p> {
     pub(crate) signal: &'a mut Option<Signal>,
     pub(crate) segment: &'a mut Option<crate::streams::Segment>,
     pub(crate) missing: &'a mut usize,
+    /// Every event of the protocol, for checking.
+    pub(crate) declared_events: &'static [EventId],
+    /// Those that the application registered.
+    pub(crate) wanted: &'a [EventId],
+    pub(crate) events: &'a mut Vec<(EventId, Range<usize>)>,
 }
 
 impl<'p> LayerContext<'_, 'p> {
@@ -365,6 +376,26 @@ impl<'p> LayerContext<'_, 'p> {
         debug_assert!(id.position().is_none(), "`{id}` has a fixed position");
         if let Some(field) = Field::encoded(id, self.data, self.offset, range) {
             self.keys.push(field);
+        }
+    }
+
+    /// Whether the application registered this event. Skip any work that only
+    /// serves events that nobody wants.
+    pub fn wants(&self, event: EventId) -> bool {
+        self.wanted.contains(&event)
+    }
+
+    /// Reports one of the protocol's [events](PacketDissector::events), about
+    /// these bytes, as a range of those given to the dissector. Can be called
+    /// several times, also for the same event. Does nothing if nobody wants it,
+    /// or if the range does not fit.
+    pub fn event(&mut self, event: EventId, range: Range<usize>) {
+        debug_assert!(
+            self.declared_events.contains(&event),
+            "`{event}` is not a listed event"
+        );
+        if self.wants(event) && self.data.get(range.clone()).is_some() {
+            self.events.push((event, range));
         }
     }
 

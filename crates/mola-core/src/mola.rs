@@ -2,21 +2,23 @@
 //! decide how much work each packet takes.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::ops::Range;
 
-use crate::connections::{Out, Seen, Tracker, connection_key};
+use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::engine::recycle;
 use crate::event::FieldSource;
-use crate::events::{Callbacks, ConnectionStart};
+use crate::events::{Callbacks, ConnectionStart, ProtocolEvent};
 use crate::plan::{Ahead, Needs, Plan};
 use crate::reassembly::{Arrival, Reassembler};
 use crate::registry::Entry;
 use crate::streams::StreamOut;
 use crate::{
-    BuildError, ConnectionLimits, ConnectionStats, Discard, DissectError, EventType, Field, Filter,
-    Fragment, Keys, Layer, LayerContext, Level, MAX_LAYERS, Next, Notice, Origin, Packet, Piece,
-    ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector,
-    Signal, StreamData, StreamEnd, StreamGap, Timestamp, Undissected, UndissectedReason,
+    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Discard, DissectError, EventId,
+    EventType, Field, Filter, Fragment, Keys, Layer, LayerContext, Level, MAX_LAYERS, Next, Notice,
+    Origin, Packet, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry,
+    Segment, Selector, Signal, StreamData, StreamEnd, StreamGap, Timestamp, Undissected,
+    UndissectedReason,
 };
 
 /// Analyzes packets, and calls back on events.
@@ -52,6 +54,8 @@ struct Setup<S> {
     callbacks: Callbacks<S>,
     /// Which of the layer callbacks are for each registered protocol.
     layer_callbacks: Box<[Vec<usize>]>,
+    /// The events wanted from each registered protocol.
+    wanted: Box<[Vec<EventId>]>,
 }
 
 /// What changes with each packet.
@@ -61,6 +65,8 @@ struct Live<S> {
     tracker: Tracker,
     /// Scratch space, kept to avoid allocating per packet.
     steps: Vec<Step>,
+    /// What the events of those steps are about, within their layer.
+    events: Vec<(EventId, Range<usize>)>,
     selectors: Vec<Selector>,
     keys: Vec<Vec<Field<'static>>>,
     /// For events that no packet caused, such as timeouts.
@@ -147,6 +153,7 @@ impl<S> Builder<S> {
             || !callbacks.stream_end.is_empty();
         let needs = Needs {
             layers: callbacks.layer.iter().map(|(p, _)| *p).collect(),
+            events: callbacks.protocol.iter().map(|(id, _)| *id).collect(),
             connections: !callbacks.connection_start.is_empty()
                 || !callbacks.connection_packet.is_empty()
                 || !callbacks.connection_end.is_empty(),
@@ -171,18 +178,29 @@ impl<S> Builder<S> {
                     .collect()
             })
             .collect();
+        let wanted = self
+            .registry
+            .entries()
+            .iter()
+            .map(|entry| {
+                let is_wanted = |id: &EventId| needs.events.contains(id);
+                entry.events.iter().copied().filter(is_wanted).collect()
+            })
+            .collect();
         Ok(Mola {
             setup: Setup {
                 registry: self.registry,
                 plan,
                 callbacks,
                 layer_callbacks,
+                wanted,
             },
             live: Live {
                 state,
                 reassembler: Reassembler::new(self.fragment_limits),
                 tracker: Tracker::new(self.connection_limits),
                 steps: Vec::new(),
+                events: Vec::new(),
                 selectors: Vec::new(),
                 keys: Vec::new(),
                 last_packet: 0,
@@ -204,6 +222,7 @@ impl<S> Mola<S> {
         let (setup, live) = (&self.setup, &mut self.live);
         let matched = !setup.plan.has_filter();
         live.steps.clear();
+        live.events.clear();
         let mut walk = Walk {
             setup,
             live,
@@ -213,6 +232,9 @@ impl<S> Mola<S> {
             reported: 0,
             all: setup.plan.all,
             lower: None,
+            within: None,
+            skip: Cell::new(false),
+            skipped: false,
         };
         let whole = Buffer {
             data: packet.data,
@@ -253,9 +275,10 @@ impl<S> Mola<S> {
                 timestamp: Some(now),
                 pieces: None,
                 keys: &[],
+                skip: &Cell::new(false),
             };
             live.tracker
-                .expire(now, &mut |out| connection(callbacks, state, &at, out));
+                .expire(now, &mut |out| end_connection(callbacks, state, &at, out));
         }
     }
 
@@ -268,10 +291,11 @@ impl<S> Mola<S> {
             timestamp: None,
             pieces: None,
             keys: &[],
+            skip: &Cell::new(false),
         };
         let state = &mut live.state;
         live.tracker
-            .finish(&mut |out| connection(&self.setup.callbacks, state, &at, out));
+            .finish(&mut |out| end_connection(&self.setup.callbacks, state, &at, out));
         live.state
     }
 
@@ -338,6 +362,8 @@ enum Step {
         /// How many keys there were, its own included.
         keys: usize,
         track: Option<Track>,
+        /// Where its events are in [`Live::events`].
+        events: Range<usize>,
     },
     Undissected {
         depth: usize,
@@ -369,9 +395,20 @@ struct Walk<'w, S> {
     all: bool,
     /// The last layer with endpoints.
     lower: Option<Place>,
+    /// The last connection reported.
+    within: Option<(Id, ConnectionId)>,
+    /// Set by callbacks that are done with the connection.
+    skip: Cell<bool>,
+    /// Whether the rest of the packet belongs to a skipped connection.
+    skipped: bool,
 }
 
 impl<S> Walk<'_, S> {
+    /// Whether to stop, given whether an event may still come.
+    fn enough(&self, wanted: bool) -> bool {
+        self.matched && !self.all && (self.skipped || !wanted)
+    }
+
     /// Analyzes a buffer layer by layer, as far as needed, starting with the
     /// selectors already named. `parent` is the protocol that carries it.
     fn run<'d>(&mut self, buffer: &Buffer<'d>, mut parent: Option<usize>, keys: &mut Keys<'d>) {
@@ -421,22 +458,25 @@ impl<S> Walk<'_, S> {
                     None => {}
                 }
             }
-            if self.matched && !self.all && !plan.wants(Some(index), None) {
+            if self.enough(plan.wants(Some(index), None)) {
                 break;
             }
 
             let entry = &registry.entries()[index];
-            let selectors = &mut self.live.selectors;
+            let live = &mut *self.live;
             let offset = range.start;
+            let events = live.events.len();
             let parsed = parse(
                 entry,
                 layer_data,
                 offset,
                 self.packet.timestamp,
                 keys,
-                selectors,
+                &mut live.selectors,
                 &mut missing,
+                (&self.setup.wanted[index], &mut live.events),
             );
+            let events = events..live.events.len();
             let place = Place {
                 depth,
                 offset,
@@ -458,6 +498,7 @@ impl<S> Walk<'_, S> {
                 error: parsed.next.as_ref().err().copied(),
                 keys: keys.0.len(),
                 track,
+                events,
             };
             self.note(step, buffer, keys);
             if !entry.endpoints.is_empty() {
@@ -486,7 +527,7 @@ impl<S> Walk<'_, S> {
                     None => {}
                 }
             }
-            if self.matched && !self.all && !plan.wants(None, Some(index)) {
+            if self.enough(plan.wants(None, Some(index))) {
                 break;
             }
         }
@@ -537,7 +578,7 @@ impl<S> Walk<'_, S> {
         let Some(key) = fragment.key else {
             return Some(true);
         };
-        if self.matched && !self.all && !plan.wants(next, Some(index)) {
+        if self.enough(plan.wants(next, Some(index))) {
             return Some(true);
         }
         let entry = &registry.entries()[index];
@@ -597,57 +638,130 @@ impl<S> Walk<'_, S> {
 
     /// Passes on the steps that callbacks have not seen yet.
     fn report(&mut self, buffer: &Buffer<'_>, keys: &Keys<'_>) {
+        for index in self.reported..self.live.steps.len() {
+            if self.skipped {
+                break;
+            }
+            match &self.live.steps[index] {
+                Step::Undissected { .. } => self.report_rest(index, buffer),
+                Step::Layer { .. } => self.report_layer(index, buffer, keys),
+            }
+            if self.skip.take() {
+                self.skip();
+            }
+        }
+        self.reported = self.live.steps.len();
+    }
+
+    /// Stops following the connection that a callback is done with.
+    #[cold]
+    fn skip(&mut self) {
+        if let Some((id, _)) = &self.within {
+            self.live.tracker.skip(id);
+            self.skipped = true;
+        }
+    }
+
+    fn report_rest(&mut self, index: usize, buffer: &Buffer<'_>) {
+        let callbacks = &self.setup.callbacks.undissected;
+        let live = &mut *self.live;
+        let Step::Undissected { depth, what } = &live.steps[index] else {
+            return;
+        };
+        if !callbacks.is_empty() {
+            let mut notice = Notice {
+                packet: self.packet.number,
+                timestamp: self.packet.timestamp,
+                origin: origin(buffer.at(*depth).pieces),
+                what: *what,
+                connection: self.within.map(|(_, id)| id),
+                skip: Some(&self.skip),
+            };
+            for callback in callbacks {
+                callback(&mut live.state, &mut notice);
+            }
+        }
+    }
+
+    fn report_layer(&mut self, index: usize, buffer: &Buffer<'_>, keys: &Keys<'_>) {
         let setup = self.setup;
         let callbacks = &setup.callbacks;
         let live = &mut *self.live;
-        let (number, timestamp) = (self.packet.number, self.packet.timestamp);
-        for step in &live.steps[self.reported..] {
-            match step {
-                Step::Undissected { depth, what } => {
-                    if !callbacks.undissected.is_empty() {
-                        let mut notice = Notice {
-                            packet: number,
-                            timestamp,
-                            origin: origin(buffer.at(*depth).pieces),
-                            what: *what,
-                        };
-                        for callback in &callbacks.undissected {
-                            callback(&mut live.state, &mut notice);
-                        }
-                    }
-                }
-                Step::Layer {
-                    place,
-                    error,
-                    keys: count,
-                    track,
-                } => {
-                    let wanted = &setup.layer_callbacks[place.entry];
-                    if !wanted.is_empty() {
-                        let entry = &setup.registry.entries()[place.entry];
-                        let mut notice = layer(entry, buffer, *place, *error, self.packet);
-                        for index in wanted {
-                            callbacks.layer[*index].1(&mut live.state, &mut notice);
-                        }
-                    }
-                    if let Some(track) = track {
-                        let (tracker, state) = (&mut live.tracker, &mut live.state);
-                        let keys = &keys.0[..*count];
-                        follow(
-                            setup,
-                            tracker,
-                            state,
-                            buffer,
-                            self.packet,
-                            place,
-                            track,
-                            keys,
-                        );
-                    }
-                }
+        let Step::Layer {
+            place,
+            error,
+            keys: count,
+            track,
+            events,
+        } = &live.steps[index]
+        else {
+            return;
+        };
+        let entry = &setup.registry.entries()[place.entry];
+        let wanted = &setup.layer_callbacks[place.entry];
+        if !wanted.is_empty() {
+            let mut notice = layer(entry, buffer, *place, *error, self.packet);
+            // Its own connection, if it is to have one, is not known yet. Asking
+            // to skip still works, below.
+            if track.is_none() {
+                notice.connection = self.within.map(|(_, id)| id);
+            }
+            notice.skip = Some(&self.skip);
+            for index in wanted {
+                callbacks.layer[*index].1(&mut live.state, &mut notice);
             }
         }
-        self.reported = live.steps.len();
+        if let Some(track) = track {
+            let (tracker, state) = (&mut live.tracker, &mut live.state);
+            let keys = &keys.0[..*count];
+            let (within, skipped) = follow(
+                setup,
+                tracker,
+                state,
+                buffer,
+                self.packet,
+                place,
+                track,
+                keys,
+                &self.skip,
+            );
+            if within.is_some() {
+                self.within = within;
+            }
+            self.skipped = skipped;
+        }
+        if events.is_empty() || self.skipped || self.skip.get() {
+            return;
+        }
+        for (id, range) in &live.events[events.clone()] {
+            let Notice {
+                packet,
+                timestamp,
+                origin,
+                what: layer,
+                ..
+            } = layer(entry, buffer, *place, *error, self.packet);
+            let range = place.offset + range.start..place.offset + range.end;
+            let mut notice = Notice {
+                packet,
+                timestamp,
+                origin,
+                what: ProtocolEvent {
+                    id: *id,
+                    range: range.clone(),
+                    bytes: &buffer.at(place.depth).data[range],
+                    layer,
+                },
+                connection: self.within.map(|(_, id)| id),
+                skip: Some(&self.skip),
+            };
+            for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
+                callback(&mut live.state, &mut notice);
+            }
+            if self.skip.get() {
+                return;
+            }
+        }
     }
 
     /// The packet is done. `complete` says that every layer was noted.
@@ -663,9 +777,14 @@ impl<S> Walk<'_, S> {
             found: complete.then_some((&live.steps, buffer)),
             selectors: &mut live.selectors,
             keys: &mut live.keys,
+            connection: self.within.map(|(_, id)| id),
+            skip: &self.skip,
         };
         for callback in callbacks {
             callback(&mut live.state, &mut event);
+        }
+        if self.skip.take() {
+            self.skip();
         }
     }
 }
@@ -687,6 +806,7 @@ struct Parsed {
 
 /// Has a layer's dissector parse its frame, and collects its keys. Afterwards,
 /// `selectors` are those it named.
+#[allow(clippy::too_many_arguments)] // Two calls, both with all of them.
 #[inline]
 fn parse<'d>(
     entry: &Entry,
@@ -696,6 +816,7 @@ fn parse<'d>(
     keys: &mut Keys<'d>,
     selectors: &mut Vec<Selector>,
     missing: &mut usize,
+    (wanted, events): (&[EventId], &mut Vec<(EventId, Range<usize>)>),
 ) -> Parsed {
     // The dissector reports the others.
     for id in entry.keys {
@@ -716,6 +837,9 @@ fn parse<'d>(
         signal: &mut signal,
         segment: &mut segment,
         missing,
+        declared_events: entry.events,
+        wanted,
+        events,
     };
     let next = entry.dissector.parse_frame(data, &mut context);
     debug_assert!(
@@ -773,10 +897,13 @@ fn layer<'a>(
                 data: &buffer.data[place.offset..place.offset + place.len],
             },
         },
+        connection: None,
+        skip: None,
     }
 }
 
-/// Records a layer in its connection, and passes on what that leads to.
+/// Records a layer in its connection, and passes on what that leads to. Returns
+/// the connection, if that was reported, and whether it is a skipped one.
 #[allow(clippy::too_many_arguments)] // One call, kept out of line.
 #[inline(never)]
 fn follow<S>(
@@ -788,7 +915,8 @@ fn follow<S>(
     place: &Place,
     track: &Track,
     keys: &[Field<'_>],
-) {
+    skip: &Cell<bool>,
+) -> (Option<(Id, ConnectionId)>, bool) {
     let entries = setup.registry.entries();
     let entry = &entries[place.entry];
     let bytes = |place: &Place| {
@@ -802,7 +930,7 @@ fn follow<S>(
         entry.connection,
         connection_key(lower, (own, entry.endpoints)),
     ) else {
-        return;
+        return (None, false);
     };
     let seen = Seen {
         protocol: entry.protocol,
@@ -821,33 +949,73 @@ fn follow<S>(
         timestamp: packet.timestamp,
         pieces: buffer.at(place.depth).pieces,
         keys,
+        skip,
     };
-    tracker.track(seen, segment, &mut |out| {
-        connection(&setup.callbacks, state, &at, out);
+    let id = (entry.protocol, key);
+    let mut within = None;
+    let skipped = tracker.track(seen, segment, &mut |out| {
+        if let Out::Connection(info) = &out {
+            within = Some((id, info.id));
+        }
+        // Others may be evicted before this one is known.
+        let ours = within.is_some();
+        if ours || !matches!(out, Out::Ended(_) | Out::Stream(..)) {
+            connection(&setup.callbacks, state, &at, out);
+        } else {
+            let alone = Source {
+                skip: &Cell::new(false),
+                ..at
+            };
+            connection(&setup.callbacks, state, &alone, out);
+        }
     });
+    (within, skipped)
 }
 
 /// What an event about a connection comes from.
+#[derive(Clone, Copy)]
 struct Source<'a> {
     packet: u64,
     timestamp: Option<Timestamp>,
     pieces: Option<&'a [Piece]>,
     keys: &'a [Field<'a>],
+    /// Set by callbacks that are done with the connection.
+    skip: &'a Cell<bool>,
 }
 
 impl<'a> Source<'a> {
-    fn notice<T>(&self, what: T) -> Notice<'a, T> {
+    fn notice<T>(&self, connection: ConnectionId, what: T) -> Notice<'a, T> {
         Notice {
             packet: self.packet,
             timestamp: self.timestamp,
             origin: origin(self.pieces),
             what,
+            connection: Some(connection),
+            skip: Some(self.skip),
         }
     }
 }
 
-/// Passes on what happened to a connection.
+/// Passes on what happened to connections that are ending, one after another.
+fn end_connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: Out<'_>) {
+    let ended = matches!(out, Out::Ended(_));
+    connection(callbacks, state, at, out);
+    if ended {
+        // Skipping applied to this one only.
+        at.skip.set(false);
+    }
+}
+
+/// Passes on what happened to a connection. Once a callback is done with it, that
+/// is only its start and end.
 fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: Out<'_>) {
+    if at.skip.get() {
+        match &out {
+            Out::Ended(_) => {}
+            Out::Connection(info) if info.started => {}
+            _ => return,
+        }
+    }
     match out {
         Out::Connection(info) => {
             if info.started {
@@ -856,16 +1024,16 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                         connection: info,
                         keys: at.keys,
                     };
-                    callback(state, &mut at.notice(what));
+                    callback(state, &mut at.notice(info.id, what));
                 }
             }
             for callback in &callbacks.connection_packet {
-                callback(state, &mut at.notice(info));
+                callback(state, &mut at.notice(info.id, info));
             }
         }
         Out::Ended(end) => {
             for callback in &callbacks.connection_end {
-                callback(state, &mut at.notice(end));
+                callback(state, &mut at.notice(end.id, end));
             }
         }
         Out::Stream(
@@ -883,7 +1051,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     offset,
                     bytes: Cow::Borrowed(bytes),
                 };
-                callback(state, &mut at.notice(what));
+                callback(state, &mut at.notice(connection, what));
             }
         }
         Out::Stream(
@@ -901,7 +1069,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     offset,
                     len,
                 };
-                callback(state, &mut at.notice(what));
+                callback(state, &mut at.notice(connection, what));
             }
         }
         Out::Stream(connection, StreamOut::End { direction, offset }) => {
@@ -911,7 +1079,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     direction,
                     offset,
                 };
-                callback(state, &mut at.notice(what));
+                callback(state, &mut at.notice(connection, what));
             }
         }
     }
@@ -930,6 +1098,8 @@ fn discarded<S>(
             timestamp,
             origin: Origin::Packet,
             what,
+            connection: None,
+            skip: None,
         };
         callback(state, &mut notice);
     }
@@ -944,9 +1114,23 @@ pub struct PacketEvent<'a> {
     found: Option<(&'a [Step], &'a Buffer<'a>)>,
     selectors: &'a mut Vec<Selector>,
     keys: &'a mut Vec<Vec<Field<'static>>>,
+    connection: Option<ConnectionId>,
+    skip: &'a Cell<bool>,
 }
 
 impl PacketEvent<'_> {
+    /// The innermost connection that the packet belongs to, if connections are
+    /// tracked; see [`Notice::connection_id`].
+    pub fn connection_id(&self) -> Option<ConnectionId> {
+        self.connection
+    }
+
+    /// Says that the application is done with that connection. See
+    /// [`Notice::skip_connection`].
+    pub fn skip_connection(&self) {
+        self.skip.set(true);
+    }
+
     /// The packet's layers, outermost first. They are found as you ask for them,
     /// unless other events needed that already.
     ///
@@ -972,6 +1156,8 @@ impl PacketEvent<'_> {
         Layers {
             packet: self.packet,
             registry: self.registry,
+            connection: self.connection,
+            skip: self.skip,
             source,
         }
     }
@@ -981,6 +1167,8 @@ impl PacketEvent<'_> {
 pub struct Layers<'a> {
     packet: &'a Packet<'a>,
     registry: &'a Registry,
+    connection: Option<ConnectionId>,
+    skip: &'a Cell<bool>,
     source: Found<'a>,
 }
 
@@ -1002,6 +1190,15 @@ impl<'a> Iterator for Layers<'a> {
     type Item = Notice<'a, Layer<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let mut notice = self.find_next()?;
+        notice.connection = self.connection;
+        notice.skip = Some(self.skip);
+        Some(notice)
+    }
+}
+
+impl<'a> Layers<'a> {
+    fn find_next(&mut self) -> Option<Notice<'a, Layer<'a>>> {
         let (packet, registry) = (self.packet, self.registry);
         match &mut self.source {
             Found::Steps(steps, buffer) => steps.find_map(|step| match step {
@@ -1036,7 +1233,8 @@ impl<'a> Iterator for Layers<'a> {
                 let entry = &registry.entries()[index];
                 let offset = range.start;
                 let time = packet.timestamp;
-                let parsed = parse(entry, data, offset, time, keys, selectors, &mut 0);
+                let none: (&[EventId], _) = (&[], &mut Vec::new());
+                let parsed = parse(entry, data, offset, time, keys, selectors, &mut 0, none);
                 *parent = Some(entry.protocol);
                 let place = Place {
                     depth: 0,
