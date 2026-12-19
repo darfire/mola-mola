@@ -108,7 +108,7 @@ impl<R: Read> Source for Stream<R> {
     }
 }
 
-fn check_len(len: u32) -> Result<(), ReadError> {
+pub(crate) fn check_len(len: u32) -> Result<(), ReadError> {
     if len > MAX_BLOCK {
         return Err(ReadError::Invalid("length is implausibly large"));
     }

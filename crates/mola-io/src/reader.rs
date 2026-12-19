@@ -76,10 +76,10 @@ impl<'a> Iterator for CaptureSlice<'a> {
 }
 
 #[derive(Debug)]
-struct Parser {
+pub(crate) struct Parser {
     format: Format,
     /// How many packets have been read.
-    packets: u64,
+    pub(crate) packets: u64,
     finished: bool,
 }
 
@@ -90,7 +90,7 @@ enum Format {
 }
 
 impl Parser {
-    fn open(source: &mut impl Source) -> Result<Self, ReadError> {
+    pub(crate) fn open(source: &mut impl Source) -> Result<Self, ReadError> {
         source.take(4)?;
         let magic = array(source.block(), 0);
         let format = if magic == pcapng::SECTION_HEADER {
@@ -105,7 +105,7 @@ impl Parser {
         })
     }
 
-    fn next(&mut self, source: &mut impl Source) -> Result<Option<Record>, ReadError> {
+    pub(crate) fn next(&mut self, source: &mut impl Source) -> Result<Option<Record>, ReadError> {
         if self.finished {
             return Ok(None);
         }

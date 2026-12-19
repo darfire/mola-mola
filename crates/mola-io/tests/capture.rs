@@ -3,7 +3,7 @@
 use std::io::{self, Read};
 
 use mola_core::{LinkType, Packet, Timestamp};
-use mola_io::{CaptureReader, CaptureSlice, ReadError};
+use mola_io::{CHUNK_SIZE, CaptureReader, CaptureSlice, ChunkReader, ReadError};
 
 /// Builds captures in one byte order.
 struct Writer {
@@ -105,7 +105,43 @@ fn read(bytes: &[u8]) -> (Vec<Row>, Result<(), ReadError>) {
     let streamed = read_stream(bytes);
     let sliced = read_slice(bytes);
     assert_eq!(format!("{streamed:?}"), format!("{sliced:?}"));
+    for size in [1, 7, 64, CHUNK_SIZE] {
+        let chunked = read_chunks(bytes, size);
+        assert_eq!(
+            format!("{chunked:?}"),
+            format!("{sliced:?}"),
+            "chunks of {size}"
+        );
+    }
     streamed
+}
+
+/// Reads every chunk first and keeps them, so that later reads cannot have
+/// spoiled earlier packets.
+fn read_chunks(bytes: &[u8], size: usize) -> (Vec<Row>, Result<(), ReadError>) {
+    let mut reader = match ChunkReader::with_chunk_size(bytes, size) {
+        Ok(reader) => reader,
+        Err(error) => return (Vec::new(), Err(error)),
+    };
+    let mut chunks = Vec::new();
+    let result = loop {
+        match reader.next_chunk() {
+            Ok(Some(chunk)) => chunks.push(chunk),
+            Ok(None) => break Ok(()),
+            Err(error) => {
+                assert!(matches!(reader.next_chunk(), Ok(None)), "errors are final");
+                break Err(error);
+            }
+        }
+    };
+    let rows: Vec<Row> = chunks.iter().flat_map(|c| c.packets()).map(row).collect();
+    let numbers: Vec<u64> = chunks
+        .iter()
+        .flat_map(|c| c.packets())
+        .map(|p| p.number)
+        .collect();
+    assert_eq!(numbers, (1..=rows.len() as u64).collect::<Vec<_>>());
+    (rows, result)
 }
 
 fn read_slice(bytes: &[u8]) -> (Vec<Row>, Result<(), ReadError>) {
