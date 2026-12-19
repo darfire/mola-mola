@@ -11,9 +11,11 @@ use std::time::Duration;
 
 use crate::event::FieldSource;
 use crate::mola::{Live, Setup, recycle};
+use crate::plan::{Ahead, Fixed, Needs, Plan};
 use crate::{
-    Field, FieldId, Fragment, FragmentKey, Keys, Layer, LayerContext, Layout, LinkType, MAX_LAYERS,
-    Next, NextProtocol, Packet, ProbeContext, ProtocolId, Registry, Selector, Timestamp, Value,
+    BuildError, Field, FieldId, Filter, Fragment, FragmentKey, Keys, Layer, LayerContext, Layout,
+    LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext, ProtocolId, Registry, Selector,
+    Timestamp, Value,
 };
 
 /// Which fields decide the worker that a packet goes to. Packets with the same
@@ -145,7 +147,7 @@ impl fmt::Debug for KeyBuilder {
 }
 
 impl FlowKey {
-    /// An empty key, which sends packets to any worker.
+    /// An empty key, to add fields to. As it is, it sends packets to any worker.
     pub fn new() -> Self {
         Self::default()
     }
@@ -292,6 +294,8 @@ struct Program {
     reads: Vec<(FieldId, Range<usize>, Option<Range<usize>>)>,
     /// The same key by position in the stack, for walked packets.
     protocols: Vec<ProtocolId>,
+    /// Where they start, for the fast path.
+    starts: Vec<usize>,
     checks: Vec<(usize, FieldId, u64)>,
     parts: Vec<(usize, Part)>,
 }
@@ -360,7 +364,7 @@ fn field_number(data: &[u8], start: usize, id: FieldId) -> Option<u64> {
     as_number(&(id.decoder())(layer, position))
 }
 
-fn big_endian(bytes: &[u8]) -> u64 {
+pub(crate) fn big_endian(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0, |n, byte| n << 8 | u64::from(*byte))
 }
 
@@ -436,7 +440,7 @@ impl Program {
                         "`{}` always carries `{next}`",
                         protocols[i - 1]
                     ),
-                    NextProtocol::Unknown => assert!(
+                    NextProtocol::AnyOf(..) | NextProtocol::Unknown => assert!(
                         checks.iter().any(|(j, _, _)| *j == i - 1),
                         "`{}` does not say what it carries: check one of its fields",
                         protocols[i - 1]
@@ -505,6 +509,7 @@ impl Program {
             steps,
             reads,
             protocols: protocols.clone(),
+            starts,
             checks,
             parts,
         }
@@ -632,8 +637,16 @@ pub struct Parallel<S> {
     keys: Vec<FlowKey>,
     /// The stack keys among `keys`, compiled.
     programs: Vec<Option<Program>>,
+    only: Option<Only>,
     fast: bool,
     seed: Option<u64>,
+}
+
+/// Which packets to distribute at all.
+struct Only {
+    plan: Plan,
+    /// The filter at the fixed offsets of each stack key.
+    fixed: Vec<Option<Fixed>>,
 }
 
 /// Packets handed to a worker at once.
@@ -692,62 +705,63 @@ impl PacketBlock for NoBlock {
 }
 
 impl<S> Parallel<S> {
-    /// One worker per processor, and an empty flow key.
-    pub(crate) fn new(setup: Setup<S>) -> Self {
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-        Self {
+    pub(crate) fn new(
+        setup: Setup<S>,
+        workers: usize,
+        keys: Vec<FlowKey>,
+    ) -> Result<Self, BuildError> {
+        if keys.is_empty() {
+            return Err(BuildError::NoFlowKey);
+        }
+        // Other fields could split a connection between workers.
+        let not_key = |id: &FieldId| setup.registry.rules_out(*id);
+        if let Some(id) = keys.iter().flat_map(FlowKey::ids).find(not_key) {
+            return Err(BuildError::NotAKey(id));
+        }
+        let compile = |stack| Program::compile(&setup.registry, stack);
+        let programs = keys.iter().map(|key| key.stack.as_ref().map(compile));
+        Ok(Self {
+            programs: programs.collect(),
             setup,
-            workers,
-            keys: Vec::new(),
-            programs: Vec::new(),
+            workers: workers.max(1),
+            keys,
+            only: None,
             fast: true,
             seed: None,
-        }
+        })
     }
 
-    /// Sets the number of workers. With one, no threads are started.
-    pub fn workers(mut self, workers: usize) -> Self {
-        self.workers = workers.max(1);
-        self
-    }
-
-    /// Sets how packets are distributed: by one key.
+    /// Hands only packets that match to the workers. The rest costs no more than
+    /// the distributor's look at it: for the usual shapes of packets with a [stack
+    /// key](FlowKey::stack), at fixed offsets. Replaces any earlier filter.
     ///
-    /// # Panics
-    ///
-    /// Like [`flow_keys`](Self::flow_keys).
-    pub fn flow_key(self, key: impl Into<FlowKey>) -> Self {
-        self.flow_keys([key.into()])
-    }
-
-    /// Sets how packets are distributed: by the first of these keys that fits
-    /// a packet. Packets that fit none go to any worker.
-    ///
-    /// # Panics
-    ///
-    /// If a key uses a field that its protocol does not list as a key, since
-    /// that could split a connection between workers, or if a stack key cannot
-    /// be compiled; the message says why.
-    pub fn flow_keys(mut self, keys: impl IntoIterator<Item = FlowKey>) -> Self {
-        let keys: Vec<FlowKey> = keys.into_iter().collect();
-        for key in &keys {
-            for id in key.ids() {
-                assert!(
-                    !self.setup.registry.rules_out(id),
-                    "flow key on `{id}`, which is not a key"
-                );
-            }
-        }
-        self.programs = keys
-            .iter()
-            .map(|key| {
-                key.stack
-                    .as_ref()
-                    .map(|stack| Program::compile(&self.setup.registry, stack))
-            })
-            .collect();
-        self.keys = keys;
-        self
+    /// Matches as [`Builder::filter`](crate::Builder::filter) does, except for
+    /// fragments: those follow the first piece of their payload. Pieces that
+    /// cannot be judged are let through, so use both filters if that matters.
+    /// Packets with malformed lengths can be judged differently too, as stack keys
+    /// do not check those.
+    pub fn distribute_only(mut self, filter: Filter) -> Result<Self, BuildError> {
+        let registry = &self.setup.registry;
+        let stops = registry.entries().iter().zip(&self.setup.plan.stop);
+        let needs = Needs {
+            stop: stops
+                .filter(|(_, s)| **s)
+                .map(|(e, _)| e.protocol)
+                .collect(),
+            ..Needs::default()
+        };
+        let plan = Plan::new(registry, Some(&filter), &needs)?;
+        let fixed = |program: &Program| {
+            let layers = program.protocols.iter().zip(&program.starts);
+            let stack: Option<Vec<_>> = layers
+                .map(|(protocol, start)| Some((registry.index(*protocol)?, *start)))
+                .collect();
+            plan.fixed(registry, &stack?)
+        };
+        let fixed = self.programs.iter().map(|p| p.as_ref().and_then(fixed));
+        let fixed = fixed.collect();
+        self.only = Some(Only { plan, fixed });
+        Ok(self)
     }
 
     /// Turns reading stack keys at fixed offsets on or off. Off, every packet
@@ -766,8 +780,8 @@ impl<S> Parallel<S> {
         self
     }
 
-    /// The worker each packet would go to, or `None` for fragments held back
-    /// at that moment. For checking how keys spread traffic.
+    /// The worker each packet would go to, or `None` for packets filtered out and
+    /// fragments held back at that moment. For checking how keys spread traffic.
     pub fn assignments<'p>(
         &self,
         packets: impl IntoIterator<Item = Packet<'p>>,
@@ -776,7 +790,7 @@ impl<S> Parallel<S> {
         let mut ready = Vec::new();
         packets
             .into_iter()
-            .map(|packet| distributor.assign(&packet, || (), &mut ready))
+            .map(|packet| distributor.assign(&packet, || (), &mut ready).worker())
             .collect()
     }
 
@@ -784,7 +798,8 @@ impl<S> Parallel<S> {
     /// the state that its callbacks work with. Returns the states, in worker order,
     /// so that their results can be merged.
     ///
-    /// Packets are passed by reference: nothing is copied.
+    /// Packets are passed by reference: nothing is copied. With one worker and no
+    /// [filter](Self::distribute_only), no threads are started.
     pub fn run<'p>(
         &self,
         packets: impl IntoIterator<Item = Packet<'p>>,
@@ -793,7 +808,7 @@ impl<S> Parallel<S> {
     where
         S: Send,
     {
-        if self.workers == 1 {
+        if self.workers == 1 && self.only.is_none() {
             let mut live = self.live(0, make_state(0));
             for packet in packets {
                 live.process(&self.setup, &packet);
@@ -820,7 +835,7 @@ impl<S> Parallel<S> {
     where
         S: Send,
     {
-        if self.workers == 1 {
+        if self.workers == 1 && self.only.is_none() {
             let mut live = self.live(0, make_state(0));
             for block in blocks {
                 for index in 0..block.len() {
@@ -846,7 +861,7 @@ impl<S> Parallel<S> {
         let mut counts = vec![0; self.workers];
         let mut ready = Vec::new();
         for packet in packets {
-            if let Some(worker) = distributor.assign(&packet, || (), &mut ready) {
+            if let To::Worker(worker) = distributor.assign(&packet, || (), &mut ready) {
                 counts[worker] += 1;
             }
             for (worker, ()) in ready.drain(..) {
@@ -1010,7 +1025,7 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
             .distributor
             .assign(&packet, || Held::Packet(packet), &mut self.ready);
         self.send_ready()?;
-        if let Some(worker) = worker {
+        if let To::Worker(worker) = worker {
             self.queues[worker].push(packet)?;
         }
         self.count(packet.timestamp)
@@ -1025,7 +1040,7 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
             let worker = self.distributor.assign(&packet, hold, &mut self.ready);
             // Held pieces were captured earlier than this block's packets.
             self.send_ready()?;
-            if let Some(worker) = worker {
+            if let To::Worker(worker) = worker {
                 shares[worker].push(index as u32);
             }
             self.now = packet.timestamp.or(self.now);
@@ -1097,12 +1112,31 @@ enum Seen {
     Later(Id),
 }
 
+/// Where a packet goes.
+enum To {
+    Worker(usize),
+    /// Held back until the first piece of its payload comes.
+    Wait,
+    /// Nowhere: filtered out.
+    Nowhere,
+}
+
+impl To {
+    fn worker(self) -> Option<usize> {
+        match self {
+            Self::Worker(worker) => Some(worker),
+            Self::Wait | Self::Nowhere => None,
+        }
+    }
+}
+
 /// Decides which worker each packet goes to. `H` is what it keeps of a packet
 /// that it holds back.
 struct Distributor<'r, H> {
     registry: &'r Registry,
     keys: &'r [FlowKey],
     programs: &'r [Option<Program>],
+    only: Option<&'r Only>,
     fast: bool,
     workers: usize,
     seed: u64,
@@ -1114,8 +1148,8 @@ struct Distributor<'r, H> {
     layers: Vec<(ProtocolId, usize)>,
     selectors: Vec<Selector>,
     custom: Vec<(KeyBuilder, bool)>,
-    /// Where the pieces of fragmented payloads go, and since when.
-    steering: HashMap<Id, (usize, Option<Timestamp>)>,
+    /// Where the pieces of fragmented payloads go, if anywhere, and since when.
+    steering: HashMap<Id, (Option<usize>, Option<Timestamp>)>,
     /// Later pieces whose first piece has not arrived: where they go if it
     /// never does, since when, and the pieces.
     held: HashMap<Id, (usize, Option<Timestamp>, Vec<H>)>,
@@ -1143,6 +1177,7 @@ impl<'r, H> Distributor<'r, H> {
             registry: &parallel.setup.registry,
             keys: &parallel.keys,
             programs: &parallel.programs,
+            only: parallel.only.as_ref(),
             fast: parallel.fast,
             workers: parallel.workers,
             seed,
@@ -1161,28 +1196,35 @@ impl<'r, H> Distributor<'r, H> {
         }
     }
 
-    /// Decides where `packet` goes. Returns its worker, or `None` if it is held
-    /// back, as kept by `hold`. Adds held pieces that can now go to `ready`;
+    /// Decides where `packet` goes. One that has to wait is kept by `hold`. Adds held pieces that can now go to `ready`;
     /// they were captured earlier, so they go first.
     fn assign(
         &mut self,
         packet: &Packet<'_>,
         hold: impl FnOnce() -> H,
         ready: &mut Vec<(usize, H)>,
-    ) -> Option<usize> {
+    ) -> To {
         if let Some(time) = packet.timestamp {
             self.now = Some(self.now.map_or(time, |now| now.max(time)));
         }
         if self.fast {
-            for program in self.programs {
+            for (i, program) in self.programs.iter().enumerate() {
                 let Some(program) = program else {
                     break;
                 };
                 match program.run(packet) {
                     Fast::Match => {
+                        if let Some(only) = self.only {
+                            let fixed = only.fixed[i].as_ref();
+                            match fixed.and_then(|f| f.decide(packet.data)) {
+                                Some(true) => {}
+                                Some(false) => return To::Nowhere,
+                                None => break,
+                            }
+                        }
                         let mut builder = KeyBuilder::new(self.seed);
                         program.read(packet.data, &mut builder);
-                        return Some(self.choose(&builder));
+                        return To::Worker(self.choose(&builder));
                     }
                     Fast::Other => {}
                     Fast::Unsure => break,
@@ -1190,19 +1232,28 @@ impl<'r, H> Distributor<'r, H> {
             }
         }
         let (seen, builder) = self.walk(packet);
+        let Some(builder) = builder else {
+            if let Seen::First(id) = seen {
+                self.steering.insert(id, (None, packet.timestamp));
+                if let Some((_, _, pieces)) = self.held.remove(&id) {
+                    self.held_count -= pieces.len();
+                }
+            }
+            return To::Nowhere;
+        };
         let worker = self.choose(&builder);
         match seen {
-            Seen::None => Some(worker),
+            Seen::None => To::Worker(worker),
             Seen::First(id) => {
-                self.steering.insert(id, (worker, packet.timestamp));
+                self.steering.insert(id, (Some(worker), packet.timestamp));
                 if let Some((_, _, pieces)) = self.held.remove(&id) {
                     self.held_count -= pieces.len();
                     ready.extend(pieces.into_iter().map(|piece| (worker, piece)));
                 }
-                Some(worker)
+                To::Worker(worker)
             }
             Seen::Later(id) => match self.steering.get(&id) {
-                Some(&(worker, _)) => Some(worker),
+                Some(&(worker, _)) => worker.map_or(To::Nowhere, To::Worker),
                 None => {
                     // `worker` here comes from the addresses alone.
                     let entry =
@@ -1214,7 +1265,7 @@ impl<'r, H> Distributor<'r, H> {
                     if self.held_count > MAX_HELD {
                         self.release_all(ready);
                     }
-                    None
+                    To::Wait
                 }
             },
         }
@@ -1264,8 +1315,9 @@ impl<'r, H> Distributor<'r, H> {
 
     /// Walks the packet as far as the keys need, then builds the first key
     /// that fits. For a later fragment that fits none, builds one from the keys
-    /// found, so that its pieces stay together.
-    fn walk(&mut self, packet: &Packet<'_>) -> (Seen, KeyBuilder) {
+    /// found, so that its pieces stay together. Returns no key for a packet that
+    /// the filter rejects.
+    fn walk(&mut self, packet: &Packet<'_>) -> (Seen, Option<KeyBuilder>) {
         let mut keys = Keys(recycle(std::mem::take(&mut self.keys_found)));
         self.layers.clear();
         self.custom.clear();
@@ -1280,19 +1332,35 @@ impl<'r, H> Distributor<'r, H> {
         let mut range = 0..data.len();
         let mut parent = None;
         let mut seen = Seen::None;
+        // Whether the packet passes, once known, and whether it ends too early to
+        // tell from what is there.
+        let mut passes = self.only.is_none().then_some(true);
+        let mut cut = false;
         for _ in 0..MAX_LAYERS {
             if range.is_empty() {
+                cut = true;
                 break;
             }
             let layer_data = &data[range.clone()];
             let context = ProbeContext {
-                parent,
+                parent: parent.map(|i: usize| self.registry.entries()[i].protocol),
                 link_type: packet.link_type,
                 keys: &keys,
             };
-            let Some(entry) = self.registry.find(&self.selectors, layer_data, context) else {
+            let found = self
+                .registry
+                .find_index(&self.selectors, layer_data, context);
+            let Some(index) = found else {
                 break;
             };
+            if let (None, Some(only)) = (passes, self.only) {
+                passes = only.plan.passes(&keys, parent, Ahead::From(index));
+                if passes == Some(false) {
+                    break;
+                }
+            }
+            parent = Some(index);
+            let entry = &self.registry.entries()[index];
             let protocol = entry.protocol;
             self.layers.push((protocol, range.start));
             for id in entry.keys {
@@ -1343,31 +1411,59 @@ impl<'r, H> Distributor<'r, H> {
             let payload = match result {
                 Ok(Next::Payload(payload) | Next::Quote(payload)) => payload,
                 Ok(Next::Fragment(payload)) => {
-                    let Some(Fragment {
-                        key: Some(key),
-                        offset,
-                        ..
-                    }) = fragment
-                    else {
+                    let Some(Fragment { key, offset, .. }) = fragment else {
                         break;
                     };
-                    if offset != 0 {
-                        seen = Seen::Later((protocol, key));
-                        break;
+                    // Without a key, it cannot be put back, only looked at as it is.
+                    match key.map(|key| (protocol, key)) {
+                        Some(id) if offset != 0 => {
+                            seen = Seen::Later(id);
+                            break;
+                        }
+                        None if offset != 0 => break,
+                        Some(id) => seen = Seen::First(id),
+                        None => {}
                     }
                     // The first piece has the next headers; look into them.
-                    seen = Seen::First((protocol, key));
                     payload
                 }
-                Ok(Next::Done) | Err(_) => break,
+                Ok(Next::Done) => break,
+                Err(_) => {
+                    cut = true;
+                    break;
+                }
             };
-            if layer_data.get(payload.clone()).is_none() || self.walked_enough(protocol) {
+            if let (None, Some(only)) = (passes, self.only) {
+                if only.plan.stop[index] {
+                    // The filter sees no further.
+                    passes = only.plan.passes(&keys, None, Ahead::Nothing);
+                }
+            }
+            if layer_data.get(payload.clone()).is_none() {
+                cut = true;
                 break;
             }
-            parent = Some(protocol);
+            if passes == Some(false) || (passes.is_some() && self.walked_enough(protocol)) {
+                break;
+            }
             range = range.start + payload.start..range.start + payload.end;
         }
-        let builder = self.build(&keys, data, &seen);
+        if let (None, Some(only)) = (passes, self.only) {
+            let ahead = match (&seen, parent) {
+                (Seen::Later(_), Some(last)) => {
+                    let next = self.registry.bound(&self.selectors);
+                    next.map_or(Ahead::After(last), Ahead::From)
+                }
+                // The rest may be in the other pieces.
+                (Seen::First(_), Some(last)) if cut => Ahead::After(last),
+                _ => Ahead::Nothing,
+            };
+            passes = only.plan.passes(&keys, parent, ahead);
+        }
+        let builder = match passes {
+            Some(false) => None,
+            _ => Some(self.build(&keys, data, &seen)),
+        };
         self.keys_found = recycle(keys.0);
         (seen, builder)
     }

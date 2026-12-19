@@ -83,7 +83,7 @@ impl PacketDissector for Udp {
         Some(Layout {
             len: HEADER,
             requires: &[],
-            next: NextProtocol::Unknown,
+            next: NextProtocol::AnyOf(&[0..2, 2..4], UDP),
             fragments: &[],
         })
     }

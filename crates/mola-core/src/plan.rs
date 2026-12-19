@@ -2,9 +2,11 @@
 //! events that the application registered.
 
 use std::fmt;
+use std::ops::Range;
 
+use crate::parallel::big_endian;
 use crate::registry::Registry;
-use crate::{EventId, FieldId, Filter, Keys, ProtocolId, Value};
+use crate::{EventId, FieldId, Filter, Keys, NextProtocol, Probes, ProtocolId, Value};
 
 /// Why a [`Builder`](crate::Builder) could not make a [`Mola`](crate::Mola).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,9 +18,11 @@ pub enum BuildError {
     UnknownEvent(EventId),
     /// The filter uses a field of a protocol that is not registered.
     UnknownField(FieldId),
-    /// The filter uses a field that its protocol does not list as a
+    /// The filter or a flow key uses a field that its protocol does not list as a
     /// [key](crate::PacketDissector::keys).
     NotAKey(FieldId),
+    /// Workers need a flow key, and there is none.
+    NoFlowKey,
 }
 
 impl fmt::Display for BuildError {
@@ -29,7 +33,10 @@ impl fmt::Display for BuildError {
             Self::UnknownField(id) => {
                 write!(f, "the protocol of field `{id}` is not registered")
             }
-            Self::NotAKey(id) => write!(f, "field `{id}` is not a key, so filters cannot use it"),
+            Self::NotAKey(id) => {
+                write!(f, "field `{id}` is not a key, so nothing can go by it")
+            }
+            Self::NoFlowKey => f.write_str("workers need a flow key"),
         }
     }
 }
@@ -66,6 +73,7 @@ pub(crate) struct Plan {
 }
 
 /// What the registered events need.
+#[derive(Default)]
 pub(crate) struct Needs {
     /// Protocols with layer events.
     pub layers: Vec<ProtocolId>,
@@ -163,6 +171,49 @@ impl Plan {
         })
     }
 
+    /// The filter for packets with these layers, given by their start, if those
+    /// are enough to go by.
+    pub fn fixed(&self, registry: &Registry, stack: &[(usize, usize)]) -> Option<Fixed> {
+        // Nothing sees what comes after a protocol to stop at.
+        let seen = stack.iter().position(|(layer, _)| self.stop[*layer]);
+        let stack = &stack[..seen.map_or(stack.len(), |last| last + 1)];
+        let (last, start) = *stack.last()?;
+        let mut numbers = Numbers::default();
+        if let Some(layout) = registry.entries()[last].dissector.layout() {
+            let at = |place: &Range<usize>| start + place.start..start + place.end;
+            let (places, space) = match &layout.next {
+                NextProtocol::Number(place, space) => (vec![at(place)], Some(*space)),
+                NextProtocol::AnyOf(places, space) => {
+                    (places.iter().map(at).collect(), Some(*space))
+                }
+                NextProtocol::Always(_) | NextProtocol::Unknown => (Vec::new(), None),
+            };
+            numbers = Numbers { places, space };
+        }
+        let follows = |owner: usize| {
+            if !self.after[last][owner] {
+                return Open::No;
+            }
+            let leads = |index: usize| index == owner || self.after[index][owner];
+            let mut entries = registry.entries().iter().enumerate();
+            // Some protocols are recognized by their looks, whatever the number.
+            let guessed = entries.any(|(i, e)| e.probes == Probes::Anywhere && leads(i));
+            let Some(space) = numbers.space.filter(|_| !guessed) else {
+                return Open::Yes;
+            };
+            let entries = registry.entries().iter().enumerate();
+            let any_of = entries
+                .filter(|(index, _)| leads(*index))
+                .flat_map(|(_, entry)| registry.numbers_for(space, entry.protocol))
+                .collect();
+            Open::If {
+                places: numbers.places.clone(),
+                any_of,
+            }
+        };
+        Some(self.filter.as_ref()?.fixed(stack, &follows))
+    }
+
     pub fn has_filter(&self) -> bool {
         self.filter.is_some()
     }
@@ -254,6 +305,25 @@ impl Test {
         }
     }
 
+    fn fixed(&self, stack: &[(usize, usize)], follows: &dyn Fn(usize) -> Open) -> Fixed {
+        let many = |tests: &[Test]| tests.iter().map(|t| t.fixed(stack, follows)).collect();
+        match self {
+            Self::Field(id, value, owner) => {
+                let layers = stack.iter().filter(|(layer, _)| layer == owner);
+                let varies = id.position().is_none();
+                Fixed::Field {
+                    id: *id,
+                    value: value.clone(),
+                    starts: layers.map(|(_, start)| *start).collect(),
+                    open: if varies { Open::Yes } else { follows(*owner) },
+                }
+            }
+            Self::All(tests) => Fixed::All(many(tests)),
+            Self::Any(tests) => Fixed::Any(many(tests)),
+            Self::Not(test) => Fixed::Not(Box::new(test.fixed(stack, follows))),
+        }
+    }
+
     /// A field matches if any layer has the value. Until then, it is undecided
     /// while its protocol can still come.
     fn decide(&self, keys: &Keys<'_>, can_come: &dyn Fn(usize) -> bool) -> Option<bool> {
@@ -263,23 +333,96 @@ impl Test {
                 _ if can_come(*owner) => None,
                 _ => Some(false),
             },
-            Self::All(tests) => combine(tests, keys, can_come, false),
-            Self::Any(tests) => combine(tests, keys, can_come, true),
+            Self::All(tests) => combine(tests.iter().map(|t| t.decide(keys, can_come)), false),
+            Self::Any(tests) => combine(tests.iter().map(|t| t.decide(keys, can_come)), true),
             Self::Not(test) => test.decide(keys, can_come).map(|matched| !matched),
         }
     }
 }
 
+/// Where a layer names what follows, and in which numbering.
+#[derive(Default)]
+struct Numbers {
+    places: Vec<Range<usize>>,
+    space: Option<ProtocolId>,
+}
+
+/// Whether a field can also be further in than fixed offsets tell.
+#[derive(Debug, Clone)]
+pub(crate) enum Open {
+    No,
+    Yes,
+    /// If one of these places has one of these numbers.
+    If {
+        places: Vec<Range<usize>>,
+        any_of: Vec<u64>,
+    },
+}
+
+impl Open {
+    fn decide(&self, data: &[u8]) -> bool {
+        match self {
+            Self::No => false,
+            Self::Yes => true,
+            Self::If { places, any_of } => places.iter().any(|place| {
+                data.get(place.clone())
+                    .is_none_or(|bytes| any_of.contains(&big_endian(bytes)))
+            }),
+        }
+    }
+}
+
+/// A filter for one stack of layers at fixed offsets.
+#[derive(Debug, Clone)]
+pub(crate) enum Fixed {
+    Field {
+        id: FieldId,
+        value: Value<'static>,
+        /// Where the layers that have it start.
+        starts: Vec<usize>,
+        open: Open,
+    },
+    All(Vec<Fixed>),
+    Any(Vec<Fixed>),
+    Not(Box<Fixed>),
+}
+
+impl Fixed {
+    /// Whether a packet passes, or `None` if it needs walking to tell.
+    pub fn decide(&self, data: &[u8]) -> Option<bool> {
+        match self {
+            Self::Field {
+                id,
+                value,
+                starts,
+                open,
+            } => {
+                let mut unsure = false;
+                for start in starts {
+                    let layer = data.get(*start..).unwrap_or_default();
+                    match id.position() {
+                        Some(at) if at.end <= layer.len() => {
+                            if (id.decoder())(layer, at) == *value {
+                                return Some(true);
+                            }
+                        }
+                        _ => unsure = true,
+                    }
+                }
+                (!unsure && !open.decide(data)).then_some(false)
+            }
+            Self::All(tests) => combine(tests.iter().map(|t| t.decide(data)), false),
+            Self::Any(tests) => combine(tests.iter().map(|t| t.decide(data)), true),
+            Self::Not(test) => test.decide(data).map(|matched| !matched),
+        }
+    }
+}
+
 /// `decisive` settles the result as soon as one test returns it.
-fn combine(
-    tests: &[Test],
-    keys: &Keys<'_>,
-    can_come: &dyn Fn(usize) -> bool,
-    decisive: bool,
-) -> Option<bool> {
+fn combine(results: impl Iterator<Item = Option<bool>>, decisive: bool) -> Option<bool> {
     let mut result = Some(!decisive);
-    for test in tests {
-        match test.decide(keys, can_come) {
+    for next in results {
+        match next {
             Some(matched) if matched == decisive => return Some(decisive),
             Some(_) => {}
             None => result = None,

@@ -325,8 +325,12 @@ pub enum NextProtocol {
     Number(Range<usize>, ProtocolId),
     /// Always this protocol, such as Ethernet inside VXLAN.
     Always(ProtocolId),
-    /// Not in a way that a fixed offset can check, such as by port. A flow key
-    /// that goes further must check something itself.
+    /// Perhaps as one of several big-endian numbers, at these places, such as a
+    /// port. Nothing else can follow. A flow key that goes further must check
+    /// something itself.
+    AnyOf(&'static [Range<usize>], ProtocolId),
+    /// Not in a way that a fixed offset can check. A flow key that goes further
+    /// must check something itself.
     Unknown,
 }
 

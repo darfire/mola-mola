@@ -311,10 +311,8 @@ fn workers_number_connections_apart() {
         .on(CONNECTION_PACKET, |counts: &mut HashMap<_, _>, info| {
             *counts.entry(info.id).or_insert(0) += 1;
         })
-        .parallel()
+        .parallel(4, mola_protocols::flow_keys())
         .unwrap()
-        .workers(4)
-        .flow_keys(mola_protocols::flow_keys())
         .run(packets.iter().copied(), |_| HashMap::new())
         .unwrap();
     let connections: usize = counts.iter().map(HashMap::len).sum();

@@ -277,10 +277,8 @@ fn several_workers_give_the_same_streams() {
     let packets = packets(&datas);
     let gather = |workers| {
         let states = Streams::builder()
-            .parallel()
+            .parallel(workers, mola_protocols::flow_keys())
             .unwrap()
-            .workers(workers)
-            .flow_keys(mola_protocols::flow_keys())
             .run(packets.iter().copied(), |_| Streams::default())
             .unwrap();
         // How often each text was seen on each side.

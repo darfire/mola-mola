@@ -140,7 +140,7 @@ impl PacketDissector for Tcp {
                 mask: 0xf0,
                 value: 0x50,
             }],
-            next: NextProtocol::Unknown,
+            next: NextProtocol::AnyOf(&[0..2, 2..4], TCP),
             fragments: &[],
         })
     }

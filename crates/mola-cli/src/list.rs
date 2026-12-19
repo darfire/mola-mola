@@ -102,10 +102,8 @@ fn run_parallel(
 ) -> Result<(), Failure> {
     let mut reader = ChunkReader::open(file).map_err(|e| in_file(file, e))?;
     let parallel = events(&registry, stops)
-        .parallel()
-        .expect("only registered protocols are asked for")
-        .workers(options.workers)
-        .flow_keys(mola_protocols::flow_keys());
+        .parallel(options.workers, mola_protocols::flow_keys())
+        .expect("only registered protocols are asked for");
     let (send, receive) = sync_channel::<Batch>(options.workers * 4);
     let pool = Arc::new(Mutex::new(Vec::new()));
     // Set when output fails, so that reading stops.

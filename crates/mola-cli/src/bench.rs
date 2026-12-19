@@ -76,10 +76,8 @@ fn run_parallel(
     let repeats = MIN_PARALLEL_PASS.div_ceil(packets.len());
     let many: Vec<Packet<'_>> = (0..repeats).flat_map(|_| packets.iter().copied()).collect();
     let parallel = |setup: Builder<()>| -> Parallel<()> {
-        let parallel = setup.parallel().expect("nothing unregistered is asked for");
-        parallel
-            .workers(workers)
-            .flow_keys(mola_protocols::flow_keys())
+        let parallel = setup.parallel(workers, mola_protocols::flow_keys());
+        parallel.expect("nothing unregistered is asked for")
     };
     let distributor = parallel(Mola::new(mola_protocols::registry()));
     let shares = distributor.distribution(many.iter().copied());

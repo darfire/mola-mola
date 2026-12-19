@@ -100,11 +100,15 @@ fn packets(frames: &[Vec<u8>]) -> Vec<Packet<'_>> {
 
 /// Workers that keep every event.
 fn parallel(workers: usize) -> Parallel<Vec<Event>> {
-    keep_streams(keep_connections(keep_layers(mola_protocols::registry())))
-        .parallel()
-        .unwrap()
-        .workers(workers)
-        .flow_keys(mola_protocols::flow_keys())
+    by(workers, mola_protocols::flow_keys()).unwrap()
+}
+
+/// The same, with other keys.
+fn by(
+    workers: usize,
+    keys: impl IntoIterator<Item = FlowKey>,
+) -> Result<Parallel<Vec<Event>>, BuildError> {
+    keep_streams(keep_connections(keep_layers(mola_protocols::registry()))).parallel(workers, keys)
 }
 
 /// Each worker's events.
@@ -265,7 +269,7 @@ fn a_custom_key_decides_too() {
         Walk::Continue
     });
     let mut owners: HashMap<String, usize> = HashMap::new();
-    let events = events(parallel(4).flow_key(key), &packets);
+    let events = events(by(4, [key]).unwrap(), &packets);
     for (worker, events) in events.iter().enumerate() {
         for event in events {
             if let EventKind::Layer(layer) = &event.kind {
@@ -290,19 +294,22 @@ fn a_panicking_worker_ends_the_run_with_an_error() {
                 panic!("on purpose");
             }
         })
-        .parallel()
+        .parallel(3, mola_protocols::flow_keys())
         .unwrap()
-        .workers(3)
-        .flow_keys(mola_protocols::flow_keys())
         .run(packets.iter().copied(), |worker| worker);
     let error = result.err().unwrap();
     assert_eq!((error.worker, error.message.as_str()), (1, "on purpose"));
 }
 
 #[test]
-#[should_panic(expected = "`ttl`, which is not a key")]
-fn flow_keys_must_use_keys() {
-    let _ = parallel(2).flow_key(FlowKey::new().field(ipv4::TTL));
+fn workers_need_keys_that_are_keys() {
+    let refused = |keys: Vec<FlowKey>| by(2, keys).err();
+    assert_eq!(refused(vec![]), Some(BuildError::NoFlowKey));
+    let ttl = FlowKey::new().field(ipv4::TTL);
+    assert_eq!(refused(vec![ttl]), Some(BuildError::NotAKey(ipv4::TTL)));
+    let filter = Filter::Field(ipv4::TTL, 64u8.into());
+    let refused = parallel(2).distribute_only(filter).err();
+    assert_eq!(refused, Some(BuildError::NotAKey(ipv4::TTL)));
 }
 
 /// An IPv4 packet in a frame, with options if asked, inside VLAN tags if
@@ -440,8 +447,8 @@ fn a_vxlan_key_follows_the_inner_conversation() {
         .collect();
     let packets = shaped_packets(&frames);
     for fast in [true, false] {
-        let workers = parallel(16)
-            .flow_key(key.clone())
+        let workers = by(16, [key.clone().into()])
+            .unwrap()
             .fixed_offsets(fast)
             .assignments(packets.iter().copied());
         // Inner port 5000 at even positions, 6000 at odd ones.
@@ -460,7 +467,7 @@ fn a_vxlan_key_follows_the_inner_conversation() {
 fn stack_keys_that_cannot_compile_are_refused() {
     use mola_protocols::{ethernet, vxlan};
     let refused = |key: StackKey| {
-        let result = std::panic::catch_unwind(|| parallel(2).flow_key(key));
+        let result = std::panic::catch_unwind(|| by(2, [key.into()]));
         let panic = result.err().expect("refused");
         panic
             .downcast_ref::<String>()
@@ -485,4 +492,114 @@ fn stack_keys_that_cannot_compile_are_refused() {
         message.contains("does not say what it carries"),
         "{message}"
     );
+}
+
+/// The packets that reach workers with a filter, by whether it is also decided
+/// at fixed offsets.
+fn distributed(filter: &Filter, packets: &[Packet<'_>], fast: bool) -> Vec<u64> {
+    let states = Mola::new(mola_protocols::registry())
+        .on(PACKET, |seen: &mut Vec<u64>, event| {
+            seen.push(event.packet.number);
+        })
+        .parallel(3, mola_protocols::flow_keys())
+        .unwrap()
+        .fixed_offsets(fast)
+        .distribute_only(filter.clone())
+        .unwrap()
+        .run(packets.iter().copied(), |_| Vec::new())
+        .unwrap();
+    let mut seen: Vec<u64> = states.into_iter().flatten().collect();
+    seen.sort_unstable();
+    seen
+}
+
+#[test]
+fn only_matching_packets_are_distributed() {
+    let frames = shapes();
+    let packets = shaped_packets(&frames);
+    let whole = |p: &&Packet<'_>| !matches!((p.number - 1) % 9, 4 | 5);
+    let packets: Vec<_> = packets.iter().filter(whole).copied().collect();
+    for filter in [
+        tcp::port(443),
+        tcp::port(2000),
+        tcp::port(2000).not(),
+        // Inside VXLAN.
+        tcp::port(5000),
+        udp::port(4789),
+        udp::port(4789).not(),
+        mola_protocols::vlan::id(8),
+        tcp::port(443).and(mola_protocols::vlan::id(7)),
+        tcp::port(1000).or(udp::port(3000)),
+        mola_protocols::ip::address([10, 0, 0, 2].into()),
+        mola_protocols::ip::address([9, 9, 9, 9].into()),
+    ] {
+        // The same as the filter that looks at everything.
+        let mut mola = Mola::new(mola_protocols::registry())
+            .filter(filter.clone())
+            .on(PACKET, |seen: &mut Vec<u64>, event| {
+                seen.push(event.packet.number);
+            })
+            .build(Vec::new())
+            .unwrap();
+        packets.iter().for_each(|packet| mola.process(packet));
+        let expected = mola.finish();
+        for fast in [true, false] {
+            let seen = distributed(&filter, &packets, fast);
+            assert_eq!(seen, expected, "{filter:?}, fixed offsets: {fast}");
+        }
+    }
+}
+
+#[test]
+fn fragments_follow_the_first_piece_through_the_filter() {
+    let datagram = udp_datagram(5000, 53, 40);
+    let first = shaped(&[], &[], 17, 0x2000, &datagram[..24]);
+    let later = shaped(&[], &[], 17, 3, &datagram[24..]);
+    let frames = |order: [&Vec<u8>; 2]| order.map(|f| (LinkType::ETHERNET, f.clone()));
+    for order in [[&first, &later], [&later, &first]] {
+        let frames = frames(order);
+        let packets = shaped_packets(&frames);
+        assert_eq!(distributed(&udp::port(53), &packets, true), [1, 2]);
+        assert!(distributed(&udp::port(54).not(), &packets, true).len() == 2);
+        assert!(distributed(&udp::port(53).not(), &packets, true).is_empty());
+        assert!(distributed(&tcp::port(53), &packets, true).is_empty());
+    }
+    // Nobody knows what this belongs to, so it is let through.
+    let alone = |frame, filter| {
+        let frames = [(LinkType::ETHERNET, frame)];
+        distributed(&filter, &shaped_packets(&frames), true)
+    };
+    assert_eq!(alone(later, udp::port(54)), [1]);
+    // Unless its addresses already tell. TCP carries no further ones.
+    let later = shaped(&[], &[], 6, 3, &[0; 16]);
+    let elsewhere = mola_protocols::ip::address([9, 9, 9, 9].into());
+    assert!(alone(later, elsewhere).is_empty());
+}
+
+#[test]
+fn one_worker_filters_too() {
+    let frames = shapes();
+    let packets = shaped_packets(&frames);
+    let counts = parallel(1)
+        .distribute_only(tcp::port(2000))
+        .unwrap()
+        .run(packets.iter().copied(), |_| Vec::new())
+        .unwrap();
+    let mut seen: Vec<u64> = counts[0].iter().map(|e| e.packet).collect();
+    seen.dedup();
+    assert_eq!(seen.len(), 5, "plain, two tagged, with options, and IPv6");
+}
+
+#[test]
+fn a_cut_first_fragment_is_judged_as_it_is() {
+    let mut frame = shaped(&[], &[], 6, 0x2000, &tcp_segment(1000, 443));
+    let len = frame.len() as u32 + 500;
+    frame[16..18].copy_from_slice(&(len as u16 - 14).to_be_bytes());
+    let frames = [(LinkType::ETHERNET, frame)];
+    let mut packets = shaped_packets(&frames);
+    packets[0].original_len = len;
+    for fast in [true, false] {
+        assert_eq!(distributed(&tcp::port(443), &packets, fast), [1]);
+        assert!(distributed(&tcp::port(80), &packets, fast).is_empty());
+    }
 }

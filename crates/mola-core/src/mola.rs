@@ -14,8 +14,8 @@ use crate::registry::Entry;
 use crate::streams::StreamOut;
 use crate::{
     BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Discard, DissectError, EventId,
-    EventType, Field, Filter, Fragment, Keys, Layer, LayerContext, Next, Notice, Origin, Packet,
-    Parallel, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry,
+    EventType, Field, Filter, FlowKey, Fragment, Keys, Layer, LayerContext, Next, Notice, Origin,
+    Packet, Parallel, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry,
     Segment, Selector, Signal, StreamData, StreamEnd, StreamGap, Timestamp, Undissected,
     UndissectedReason,
 };
@@ -53,7 +53,7 @@ pub struct Mola<S> {
 /// What stays the same during a run. Workers share it.
 pub(crate) struct Setup<S> {
     pub registry: Registry,
-    plan: Plan,
+    pub plan: Plan,
     callbacks: Callbacks<S>,
     /// Which of the layer callbacks are for each registered protocol.
     layer_callbacks: Box<[Vec<usize>]>,
@@ -167,10 +167,23 @@ impl<S> Builder<S> {
         Ok(Mola { setup, live })
     }
 
-    /// Finishes the setup for a run on several threads. Workers share the
+    /// Finishes the setup for a run on this many worker threads. They share the
     /// callbacks, and each has a state of its own.
-    pub fn parallel(self) -> Result<Parallel<S>, BuildError> {
-        Ok(Parallel::new(self.setup()?))
+    ///
+    /// `keys` say which packets belong together, and so go to the same worker: the
+    /// first key that fits a packet counts. Packets that fit none go to any
+    /// worker. At least one key is needed.
+    ///
+    /// # Panics
+    ///
+    /// If a [stack key](crate::FlowKey::stack) does not work with the registered
+    /// protocols; the message says why.
+    pub fn parallel(
+        self,
+        workers: usize,
+        keys: impl IntoIterator<Item = FlowKey>,
+    ) -> Result<Parallel<S>, BuildError> {
+        Parallel::new(self.setup()?, workers, keys.into_iter().collect())
     }
 
     fn setup(self) -> Result<Setup<S>, BuildError> {

@@ -176,19 +176,7 @@ impl Registry {
     }
 
     /// Picks by selector first, then by the most confident probe. The earliest
-    /// registered wins a tie.
-    pub(crate) fn find(
-        &self,
-        selectors: &[Selector],
-        data: &[u8],
-        context: ProbeContext<'_>,
-    ) -> Option<&Entry> {
-        self.find_index(selectors, data, context)
-            .map(|index| &self.packet[index])
-    }
-
-    /// Like [`find`](Self::find), as an index into
-    /// [`entries`](Self::entries).
+    /// registered wins a tie. Returns an index into [`entries`](Self::entries).
     pub(crate) fn find_index(
         &self,
         selectors: &[Selector],
