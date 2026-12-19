@@ -1,0 +1,82 @@
+//! The User Datagram Protocol.
+
+use mola_core::{
+    DissectError, FieldId, Filter, LayerContext, Next, PacketDissector, ProtocolId, Selector,
+    decode, fields,
+};
+
+use crate::be16;
+
+/// UDP.
+pub const UDP: ProtocolId = ProtocolId::new("udp");
+
+fields! {
+    /// Every field of UDP.
+    pub const FIELDS;
+
+    /// Source port.
+    pub const SRC_PORT = FieldId::new(UDP, "src_port", decode::unsigned).at(0..2);
+    /// Destination port.
+    pub const DST_PORT = FieldId::new(UDP, "dst_port", decode::unsigned).at(2..4);
+    /// Length of the datagram in bytes, header included. Zero if it is too large
+    /// for this field, or if the capturing machine left it to its network card.
+    pub const LENGTH = FieldId::new(UDP, "length", decode::unsigned).at(4..6);
+    /// Checksum. Not verified.
+    pub const CHECKSUM = FieldId::new(UDP, "checksum", decode::unsigned).at(6..8).detail();
+}
+
+const HEADER: usize = 8;
+
+/// Matches datagrams from or to a port.
+pub fn port(port: u16) -> Filter {
+    Filter::Any(vec![
+        Filter::Field(SRC_PORT, port.into()),
+        Filter::Field(DST_PORT, port.into()),
+    ])
+}
+
+/// Selects a payload by the port that its service uses, on either side. If both
+/// ports have a protocol, the lower one decides.
+pub fn service(port: u16) -> Selector {
+    Selector::Protocol(UDP, port.into())
+}
+
+/// The UDP dissector.
+#[derive(Debug, Clone, Copy)]
+pub struct Udp;
+
+impl PacketDissector for Udp {
+    fn protocol(&self) -> ProtocolId {
+        UDP
+    }
+
+    fn fields(&self) -> &'static [FieldId] {
+        FIELDS
+    }
+
+    fn keys(&self) -> &'static [FieldId] {
+        &[SRC_PORT, DST_PORT]
+    }
+
+    fn parse_frame(
+        &self,
+        data: &[u8],
+        context: &mut LayerContext<'_, '_>,
+    ) -> Result<Next, DissectError> {
+        if data.len() < HEADER {
+            return Err(DissectError::Truncated);
+        }
+        // Past the end are bytes that were not captured, or a later fragment.
+        let end = match usize::from(be16(data, 4)) {
+            0 => data.len(),
+            length if length < HEADER => {
+                return Err(DissectError::Invalid("length is too small"));
+            }
+            length => length.min(data.len()),
+        };
+        let (src, dst) = (be16(data, 0), be16(data, 2));
+        context.select(service(src.min(dst)));
+        context.select(service(src.max(dst)));
+        Ok(Next::Payload(HEADER..end))
+    }
+}

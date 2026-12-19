@@ -5,10 +5,14 @@
 
 pub mod arp;
 pub mod ethernet;
+pub mod icmp;
+pub mod icmpv6;
 pub mod ip;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_ext;
+pub mod tcp;
+pub mod udp;
 pub mod vlan;
 
 use mola_core::{LinkType, Registry, Selector};
@@ -39,7 +43,15 @@ pub fn registry() -> Registry {
         .register(ipv6_ext::Ipv6Routing)
         .bind(ip::protocol(43), ipv6_ext::IPV6_ROUTING)
         .register(ipv6_ext::Ipv6Fragment)
-        .bind(ip::protocol(44), ipv6_ext::IPV6_FRAGMENT);
+        .bind(ip::protocol(44), ipv6_ext::IPV6_FRAGMENT)
+        .register(icmp::Icmp)
+        .bind(ip::protocol(1), icmp::ICMP)
+        .register(icmpv6::Icmpv6)
+        .bind(ip::protocol(58), icmpv6::ICMPV6)
+        .register(tcp::Tcp)
+        .bind(ip::protocol(6), tcp::TCP)
+        .register(udp::Udp)
+        .bind(ip::protocol(17), udp::UDP);
     registry
 }
 
