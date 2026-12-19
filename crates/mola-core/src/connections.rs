@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use crate::hash::Seeded;
+use crate::messages::{Follower, Message, Protocols, Room};
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, FieldId, ProtocolId, Signal,
@@ -28,7 +29,9 @@ pub struct ConnectionLimits {
     /// Early stream data held per direction while waiting for a hole to fill.
     /// 64 KiB by default; past it, the hole is reported as a gap.
     pub stream_buffer: usize,
-    /// Early stream data held in all. 64 MiB by default.
+    /// Early stream data held in all. 64 MiB by default. Unfinished messages of
+    /// [stream protocols](crate::StreamProtocol) may take as much again, and
+    /// `stream_buffer` each; past either, their connection is no longer looked into.
     pub stream_memory: usize,
 }
 
@@ -71,7 +74,7 @@ pub struct ConnectionStats {
     pub gap_bytes: u64,
     /// Early pieces of a stream that disagreed about the same bytes.
     pub conflicts: u64,
-    /// Early stream data held now, in bytes.
+    /// Early stream data and unfinished messages held now, in bytes.
     pub buffered_bytes: usize,
 }
 
@@ -81,6 +84,8 @@ pub(crate) enum Out<'a> {
     Connection(ConnectionInfo),
     /// What its stream's reassembly found.
     Stream(ConnectionId, StreamOut<'a>),
+    /// What a protocol in its streams reports.
+    Message(ConnectionId, Message<'a>),
     /// A connection is over.
     Ended(ConnectionEnd),
 }
@@ -220,6 +225,7 @@ struct Flow {
     idle: Duration,
     /// Each direction's stream, for protocols that report segments.
     streams: Option<Box<[Stream; 2]>>,
+    follower: Follower,
 }
 
 /// The connections being tracked.
@@ -238,6 +244,8 @@ pub(crate) struct Tracker {
     next_check: i64,
     stats: ConnectionStats,
     buffers: Buffers,
+    protocols: Protocols,
+    room: Room,
 }
 
 /// How often silent connections are looked for, in capture time. Timeouts are
@@ -253,6 +261,8 @@ pub(crate) struct Seen {
     pub timestamp: Option<Timestamp>,
     pub signal: Option<Signal>,
     pub idle: Duration,
+    /// The stream protocol that its port suggests.
+    pub hint: Option<usize>,
 }
 
 fn index(direction: Direction) -> usize {
@@ -263,7 +273,7 @@ fn index(direction: Direction) -> usize {
 }
 
 impl Tracker {
-    pub fn new(limits: ConnectionLimits) -> Self {
+    pub fn new(limits: ConnectionLimits, protocols: Protocols) -> Self {
         Self {
             limits,
             table: HashMap::with_hasher(Seeded::random()),
@@ -275,6 +285,13 @@ impl Tracker {
             next_check: i64::MIN,
             stats: ConnectionStats::default(),
             buffers: Buffers::new(limits.stream_buffer, limits.stream_memory),
+            protocols,
+            room: Room {
+                spare: Vec::new(),
+                held: 0,
+                per_direction: limits.stream_buffer,
+                total: limits.stream_memory,
+            },
         }
     }
 
@@ -299,7 +316,7 @@ impl Tracker {
             gaps: counts.gaps,
             gap_bytes: counts.gap_bytes,
             conflicts: counts.conflicts,
-            buffered_bytes: self.buffers.held,
+            buffered_bytes: self.buffers.held + self.room.held,
             ..self.stats
         }
     }
@@ -342,7 +359,9 @@ impl Tracker {
         if !skipped {
             out(Out::Connection(info));
         }
-        if let (Some((segment, payload, missing)), false) = (segment, flow.ended || skipped) {
+        let unwanted =
+            flow.ended || skipped || !flow.follower.wants(&self.protocols, info.direction);
+        if let (Some((segment, payload, missing)), false) = (segment, unwanted) {
             let streams = flow.streams.get_or_insert_with(Default::default);
             let stream = &mut streams[index(info.direction)];
             stream.segment(
@@ -353,8 +372,15 @@ impl Tracker {
                 &mut self.buffers,
                 &mut |s| {
                     out(Out::Stream(info.id, s));
+                    if self.protocols.any() {
+                        let out = &mut |m: Message<'_>| out(Out::Message(info.id, m));
+                        flow.follower.take(&self.protocols, s, &mut self.room, out);
+                    }
                 },
             );
+            if !flow.follower.wants(&self.protocols, info.direction) {
+                stream.release(&mut self.buffers);
+            }
         }
         let Some(reason) = reason else {
             return skipped;
@@ -379,6 +405,7 @@ impl Tracker {
             return;
         };
         flow.skipped = true;
+        flow.follower.finish(&mut self.room);
         self.stats.skipped += 1;
         if let Some(mut streams) = flow.streams.take() {
             for stream in streams.iter_mut() {
@@ -460,7 +487,11 @@ impl Tracker {
                 .zip([Direction::FromInitiator, Direction::FromResponder])
             {
                 stream.flush(direction, &mut self.buffers, &mut |s| {
-                    out(Out::Stream(id, s))
+                    out(Out::Stream(id, s));
+                    if self.protocols.any() {
+                        let out = &mut |m: Message<'_>| out(Out::Message(id, m));
+                        flow.follower.take(&self.protocols, s, &mut self.room, out);
+                    }
                 });
             }
         }
@@ -468,6 +499,7 @@ impl Tracker {
     }
 
     fn release(&mut self, flow: &mut Flow) {
+        flow.follower.finish(&mut self.room);
         if let Some(mut streams) = flow.streams.take() {
             for stream in streams.iter_mut() {
                 stream.release(&mut self.buffers);
@@ -503,6 +535,7 @@ impl Tracker {
                 ended: false,
                 idle,
                 streams: None,
+                follower: Follower::Undecided(seen.hint),
             },
         );
         self.queue(id);

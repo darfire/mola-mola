@@ -485,49 +485,133 @@ pub enum Direction {
 /// What a stream dissector wants after data went missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resync {
-    /// Keep sending it data.
+    /// Keep sending it what this side sends. It can tell where a message starts.
     Continue,
-    /// It cannot recover this flow.
+    /// It cannot follow this side any more.
     GiveUp,
 }
 
-/// A protocol carried over a reassembled byte stream.
+/// A protocol carried over a stream of bytes, such as TCP's.
 ///
-/// The engine does not drive stream protocols yet; that comes with TCP
-/// reassembly, and so does a way for them to report fields.
+/// Connections get one by their port, if it is [bound](crate::Registry::bind) to
+/// one, or else by [probing](Self::probe). This happens only if the application
+/// registered one of its events.
 pub trait StreamProtocol: Send + Sync {
     /// The protocol this dissects.
     fn protocol(&self) -> ProtocolId;
 
+    /// Every field that its events can have, declared with
+    /// [`fields!`](crate::fields). None can have a fixed position.
+    fn fields(&self) -> &'static [FieldId];
+
+    /// The events that the protocol declares.
+    fn events(&self) -> &'static [EventId];
+
     /// Judges whether a stream whose next bytes are `data` is this protocol.
-    /// The stream may have been picked up in the middle.
-    fn probe(&self, _data: &[u8], _context: ProbeContext<'_>) -> Probe {
+    /// The stream may have been picked up in the middle, by either side. Asked
+    /// once per connection, about the first piece of data seen.
+    fn probe(&self, _data: &[u8]) -> Probe {
         Probe::No
     }
 
     /// Creates the state for one connection.
     fn open(&self) -> Box<dyn StreamDissector>;
+
+    /// Finds the fields of an event in its bytes, if somebody wants to see them.
+    /// Fields that do not fit are left out.
+    fn parse_fields(&self, _event: EventId, _data: &[u8], _list: &mut FieldList<'_>) {}
 }
 
-/// Dissects one connection, both directions included.
+/// Follows one connection, both directions included.
 pub trait StreamDissector: Send {
-    /// Handles the next bytes sent in one direction, and returns how many it
-    /// consumed. The rest is offered again, followed by newer data.
+    /// Reads the next message, which starts at `data`, and returns its length.
     ///
-    /// Consuming everything avoids a copy, since leftovers must be stored.
-    fn data(
-        &mut self,
-        direction: Direction,
-        data: &[u8],
-        context: &mut LayerContext<'_, '_>,
-    ) -> Result<usize, DissectError>;
+    /// Returns 0 if it is incomplete: the same bytes come again, followed by
+    /// newer ones. Until then they are kept, so it is better not to wait for what
+    /// is not needed. A length beyond the end of `data` skips what is yet to
+    /// come, without keeping it.
+    ///
+    /// On an error, the connection is not followed any further.
+    fn data(&mut self, data: &[u8], context: &mut StreamContext<'_>)
+    -> Result<usize, DissectError>;
 
-    /// Reports missing data, with its length if known. Unconsumed bytes from
-    /// before the gap are not offered again.
-    fn gap(&mut self, _direction: Direction, _len: Option<u64>) -> Resync {
+    /// Reports `len` missing bytes, after which the next data comes. An incomplete
+    /// message before them is lost. Missing bytes that were to be skipped anyway
+    /// are not reported.
+    fn gap(&mut self, _direction: Direction, _len: u64) -> Resync {
         Resync::GiveUp
     }
 
-    /// Reports that one direction ended, so nothing more will arrive on it.
-    fn end(&mut self, _direction: Direction, _context: &mut LayerContext<'_, '_>) {}
+    /// Reports that one side is done sending.
+    fn end(&mut self, _context: &mut StreamContext<'_>) {}
+}
+
+/// Passes on an event: its bytes, and where they were in the stream.
+pub(crate) type Emit<'a> = dyn FnMut(EventId, &[u8], Range<u64>) + 'a;
+
+/// Where a stream dissector is, and where it reports events.
+pub struct StreamContext<'a> {
+    pub(crate) declared: &'static [EventId],
+    pub(crate) wanted: &'a [EventId],
+    pub(crate) direction: Direction,
+    pub(crate) offset: u64,
+    pub(crate) data: &'a [u8],
+    pub(crate) emit: &'a mut Emit<'a>,
+    pub(crate) stopped: &'a mut bool,
+}
+
+impl StreamContext<'_> {
+    /// Which side sent this.
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// Where the data starts in this side's stream.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Whether the application registered this event. Skip any work that only
+    /// serves events that nobody wants.
+    pub fn wants(&self, event: EventId) -> bool {
+        self.wanted.contains(&event)
+    }
+
+    /// Reports an event about some of the data. Does nothing if nobody wants it, or
+    /// if the range does not fit.
+    pub fn event(&mut self, event: EventId, range: Range<usize>) {
+        let data = self.data;
+        if let Some(bytes) = data.get(range.clone()) {
+            let place = self.offset + range.start as u64..self.offset + range.end as u64;
+            self.event_from(event, bytes, place);
+        }
+    }
+
+    /// Reports an event about bytes that the dissector put together itself, from
+    /// somewhere within `place` in this side's stream.
+    pub fn event_from(&mut self, event: EventId, bytes: &[u8], place: Range<u64>) {
+        debug_assert!(
+            self.declared.contains(&event),
+            "`{event}` is not a listed event"
+        );
+        if self.wants(event) {
+            (self.emit)(event, bytes, place);
+        }
+    }
+
+    /// Says that nothing more of interest comes in this connection, from either
+    /// side. Unless the application wants the streams themselves, they are then
+    /// no longer put in order.
+    pub fn stop(&mut self) {
+        *self.stopped = true;
+    }
+}
+
+impl fmt::Debug for StreamContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamContext")
+            .field("direction", &self.direction)
+            .field("offset", &self.offset)
+            .finish_non_exhaustive()
+    }
 }

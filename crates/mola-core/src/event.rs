@@ -3,7 +3,10 @@ use std::fmt;
 use std::net::IpAddr;
 use std::ops::Range;
 
-use crate::{DissectError, FieldId, FieldList, PacketDissector, ProtocolId, Timestamp};
+use crate::{
+    DissectError, EventId, FieldId, FieldList, PacketDissector, ProtocolId, StreamProtocol,
+    Timestamp,
+};
 
 /// The bytes that an event's offsets and ranges refer to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,6 +17,14 @@ pub enum Origin<'a> {
     /// pieces, in the order they fill it. The event's packet is the one that
     /// completed it.
     Reassembled(Cow<'a, [Piece]>),
+    /// The bytes of the event itself, which were somewhere within this part of a
+    /// stream.
+    Stream {
+        /// Which side sent them.
+        direction: crate::Direction,
+        /// Where they were in that side's stream.
+        place: Range<u64>,
+    },
 }
 
 impl Origin<'_> {
@@ -22,6 +33,7 @@ impl Origin<'_> {
         match self {
             Self::Packet => Origin::Packet,
             Self::Reassembled(pieces) => Origin::Reassembled(Cow::Owned(pieces.into_owned())),
+            Self::Stream { direction, place } => Origin::Stream { direction, place },
         }
     }
 }
@@ -236,6 +248,12 @@ pub(crate) enum FieldSource<'a> {
         dissector: &'a dyn PacketDissector,
         data: &'a [u8],
     },
+    /// An event in a stream.
+    Message {
+        protocol: &'a dyn StreamProtocol,
+        event: EventId,
+        data: &'a [u8],
+    },
     Owned(Vec<Field<'static>>),
 }
 
@@ -252,15 +270,20 @@ impl Layer<'_> {
                         visit(field);
                     }
                 }
-                self.search(*dissector, data, |id, range| {
-                    if let Some(field) = Field::encoded(*id, data, self.offset, range) {
-                        visit(field);
-                    }
-                    false
-                });
+                self.visit_listed(data, &mut visit);
             }
+            FieldSource::Message { data, .. } => self.visit_listed(data, &mut visit),
             FieldSource::Owned(fields) => fields.iter().for_each(|f| visit(f.borrowed())),
         }
+    }
+
+    fn visit_listed<'s>(&'s self, data: &'s [u8], visit: &mut impl FnMut(Field<'s>)) {
+        self.search(|id, range| {
+            if let Some(field) = Field::encoded(*id, data, self.offset, range) {
+                visit(field);
+            }
+            false
+        });
     }
 
     /// Every field, in the same order as [`visit_fields`](Self::visit_fields),
@@ -276,8 +299,8 @@ impl Layer<'_> {
         if !id.is_of(self.protocol) {
             return None;
         }
-        let (dissector, data) = match &self.source {
-            FieldSource::Dissector { dissector, data } => (*dissector, *data),
+        let data = match &self.source {
+            FieldSource::Dissector { data, .. } | FieldSource::Message { data, .. } => *data,
             FieldSource::Owned(fields) => {
                 return fields.iter().find(|f| f.id == id).map(Field::borrowed);
             }
@@ -286,7 +309,7 @@ impl Layer<'_> {
             return self.fixed(&id, data);
         }
         let mut found = None;
-        self.search(dissector, data, |candidate, range| {
+        self.search(|candidate, range| {
             if *candidate == id {
                 found = Field::encoded(*candidate, data, self.offset, range);
             }
@@ -307,17 +330,20 @@ impl Layer<'_> {
     }
 
     /// Has the dissector look for the other fields, until `visit` returns `true`.
-    fn search(
-        &self,
-        dissector: &dyn PacketDissector,
-        data: &[u8],
-        mut visit: impl FnMut(&FieldId, Range<usize>) -> bool,
-    ) {
+    fn search(&self, mut visit: impl FnMut(&FieldId, Range<usize>) -> bool) {
         let mut list = FieldList {
             visit: &mut visit,
             done: false,
         };
-        dissector.parse_fields(data, &mut list);
+        match &self.source {
+            FieldSource::Dissector { dissector, data } => dissector.parse_fields(data, &mut list),
+            FieldSource::Message {
+                protocol,
+                event,
+                data,
+            } => protocol.parse_fields(*event, data, &mut list),
+            FieldSource::Owned(_) => {}
+        }
     }
 
     /// Decodes every field and copies whatever is borrowed.

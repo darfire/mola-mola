@@ -64,7 +64,7 @@ pub(crate) struct Plan {
     wanted_from: Set,
     /// Protocols whose connections matter.
     pub track: Set,
-    /// Whether stream events matter.
+    /// Whether streams matter, themselves or for what they carry.
     pub streams: bool,
     /// Protocols whose payload is left alone.
     pub stop: Set,
@@ -117,13 +117,21 @@ impl Plan {
             })
             .collect();
         let connections = needs.connections;
+        // Events of protocols in streams take the streams.
+        let in_streams = |event: &EventId| {
+            registry
+                .streams()
+                .iter()
+                .any(|d| d.events().contains(event))
+        };
+        let streams = needs.streams || needs.events.iter().any(in_streams);
         let track: Set = registry
             .entries()
             .iter()
             .map(|entry| {
                 entry
                     .connection
-                    .is_some_and(|c| connections || (needs.streams && c.streams))
+                    .is_some_and(|c| connections || (streams && c.streams))
             })
             .collect();
         let mut wanted = track.clone();
@@ -134,7 +142,11 @@ impl Plan {
         for event in &needs.events {
             let entries = registry.entries().iter();
             let index = entries.enumerate().find(|(_, e)| e.events.contains(event));
-            wanted[index.ok_or(BuildError::UnknownEvent(*event))?.0] = true;
+            match index {
+                Some((index, _)) => wanted[index] = true,
+                None if in_streams(event) => {}
+                None => return Err(BuildError::UnknownEvent(*event)),
+            }
         }
         let wanted_after: Set = after
             .iter()
@@ -165,7 +177,7 @@ impl Plan {
             wanted_after,
             wanted_from,
             track,
-            streams: needs.streams,
+            streams,
             stop,
             all: needs.all,
         })

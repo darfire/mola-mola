@@ -23,6 +23,7 @@ pub struct Segment {
 }
 
 /// What reassembly found, for one direction of one connection.
+#[derive(Clone, Copy)]
 pub(crate) enum StreamOut<'a> {
     /// The next bytes of the stream, from `offset` on.
     Data {

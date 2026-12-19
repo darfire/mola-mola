@@ -94,7 +94,8 @@ pub struct Undissected {
     pub len: usize,
 }
 
-/// An event that a protocol declares, about some bytes of a layer.
+/// An event that a protocol declares, about some bytes of a layer, or of a stream.
+/// A stream has no layers, so `layer` is then just those bytes and their fields.
 ///
 /// Gives direct access to the fields of the [`layer`](Self::layer).
 #[derive(Debug, Clone)]

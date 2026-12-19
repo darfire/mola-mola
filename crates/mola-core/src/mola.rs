@@ -4,10 +4,12 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::event::FieldSource;
 use crate::events::{Callbacks, ConnectionStart, ProtocolEvent};
+use crate::messages::{Message, Protocols};
 use crate::plan::{Ahead, Needs, Plan};
 use crate::reassembly::{Arrival, Reassembler};
 use crate::registry::Entry;
@@ -59,6 +61,7 @@ pub(crate) struct Setup<S> {
     layer_callbacks: Box<[Vec<usize>]>,
     /// The events wanted from each registered protocol.
     wanted: Box<[Vec<EventId>]>,
+    stream_protocols: Protocols,
     pub fragment_limits: ReassemblyLimits,
     connection_limits: ConnectionLimits,
 }
@@ -228,7 +231,13 @@ impl<S> Builder<S> {
                 entry.events.iter().copied().filter(is_wanted).collect()
             })
             .collect();
+        let stream_protocols = self.registry.streams().iter().map(|dissector| {
+            let declared = dissector.events().iter().copied();
+            let wanted = declared.filter(|id| needs.events.contains(id));
+            (Arc::clone(dissector), wanted.collect())
+        });
         Ok(Setup {
+            stream_protocols: Protocols::new(stream_protocols.collect(), needs.streams),
             registry: self.registry,
             plan,
             callbacks,
@@ -290,11 +299,14 @@ impl<S> Live<S> {
         // A limit of nothing stays that.
         let share = |n: usize| (n / workers).max(n.min(1));
         let (fragments, connections) = (setup.fragment_limits, setup.connection_limits);
-        let mut tracker = Tracker::new(ConnectionLimits {
-            connections: share(connections.connections),
-            stream_memory: share(connections.stream_memory),
-            ..connections
-        });
+        let mut tracker = Tracker::new(
+            ConnectionLimits {
+                connections: share(connections.connections),
+                stream_memory: share(connections.stream_memory),
+                ..connections
+            },
+            setup.stream_protocols.clone(),
+        );
         tracker.number_from(worker as u64, workers as u64);
         Self {
             state,
@@ -450,6 +462,8 @@ struct Track {
     segment: Option<(Segment, Range<usize>, usize)>,
     /// The nearest layer below with endpoints.
     lower: Option<Place>,
+    /// The stream protocol that its port suggests.
+    hint: Option<usize>,
 }
 
 /// The analysis of one packet.
@@ -555,6 +569,12 @@ impl<S> Walk<'_, S> {
                 len: layer_data.len(),
                 entry: index,
             };
+            let hint = match parsed.next {
+                Ok(Next::Payload(_)) if self.setup.stream_protocols.any() => {
+                    registry.bound_stream(&self.live.selectors)
+                }
+                _ => None,
+            };
             let track = (plan.track[index] && !quoted && parsed.next.is_ok()).then(|| Track {
                 signal: parsed.signal,
                 segment: match (&parsed.next, parsed.segment) {
@@ -564,6 +584,7 @@ impl<S> Walk<'_, S> {
                     _ => None,
                 },
                 lower: self.lower,
+                hint,
             });
             let step = Step::Layer {
                 place,
@@ -1015,6 +1036,7 @@ fn follow<S>(
         timestamp: packet.timestamp,
         signal: track.signal,
         idle: connections.idle,
+        hint: track.hint,
     };
     let segment = track.segment.as_ref();
     let segment =
@@ -1034,7 +1056,7 @@ fn follow<S>(
         }
         // Others may be evicted before this one is known.
         let ours = within.is_some();
-        if ours || !matches!(out, Out::Ended(_) | Out::Stream(..)) {
+        if ours || !matches!(out, Out::Ended(_) | Out::Stream(..) | Out::Message(..)) {
             connection(&setup.callbacks, state, &at, out);
         } else {
             let alone = Source {
@@ -1145,6 +1167,48 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     len,
                 };
                 callback(state, &mut at.notice(connection, what));
+            }
+        }
+        Out::Message(id, message) => {
+            let Message {
+                protocol,
+                event,
+                direction,
+                place,
+                bytes,
+            } = message;
+            for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| *of == event) {
+                let what = ProtocolEvent {
+                    id: event,
+                    range: 0..bytes.len(),
+                    bytes,
+                    layer: Layer {
+                        protocol: event.protocol(),
+                        offset: 0,
+                        len: bytes.len(),
+                        error: None,
+                        source: FieldSource::Message {
+                            protocol,
+                            event,
+                            data: bytes,
+                        },
+                    },
+                };
+                let origin = Origin::Stream {
+                    direction,
+                    place: place.clone(),
+                };
+                callback(
+                    state,
+                    &mut Notice {
+                        packet: at.packet,
+                        timestamp: at.timestamp,
+                        origin,
+                        what,
+                        connection: Some(id),
+                        skip: Some(at.skip),
+                    },
+                );
             }
         }
         Out::Stream(connection, StreamOut::End { direction, offset }) => {

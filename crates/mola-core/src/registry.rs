@@ -4,13 +4,41 @@ use std::sync::Arc;
 use crate::hash::FastMap;
 use crate::{
     Carries, EventId, FieldId, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Selector,
+    StreamProtocol,
 };
 
 /// The dissectors an engine can use, and how to choose between them.
 #[derive(Clone, Default)]
 pub struct Registry {
     packet: Vec<Entry>,
+    streams: Vec<Arc<dyn StreamProtocol>>,
     bindings: FastMap<Selector, ProtocolId>,
+}
+
+fn check_fields(protocol: ProtocolId, fields: &[FieldId]) {
+    for (i, field) in fields.iter().enumerate() {
+        assert!(
+            field.is_of(protocol),
+            "`{field}` is not a field of `{protocol}`"
+        );
+        assert!(
+            !fields[..i].contains(field),
+            "`{protocol}` has two fields named `{field}`"
+        );
+    }
+}
+
+fn check_events(protocol: ProtocolId, events: &[EventId]) {
+    for (i, event) in events.iter().enumerate() {
+        assert!(
+            event.protocol() == protocol,
+            "`{event}` is not an event of `{protocol}`"
+        );
+        assert!(
+            !events[..i].contains(event),
+            "`{protocol}` has two events named `{event}`"
+        );
+    }
 }
 
 #[derive(Clone)]
@@ -38,21 +66,13 @@ impl Registry {
     ///
     /// If the dissector's table has another protocol's field, or the same field
     /// twice, or lacks one of its keys, or does not start with the fields that
-    /// have a fixed position. The same goes for its events. Also if two different protocol names share a number, which is
-    /// vanishingly unlikely. Renaming one of them resolves it.
+    /// have a fixed position. The same goes for its events. Also if two
+    /// different protocol names share a number, which is vanishingly unlikely.
+    /// Renaming one of them resolves it.
     pub fn register(&mut self, dissector: impl PacketDissector + 'static) -> &mut Self {
         let protocol = dissector.protocol();
         let fields = dissector.fields();
-        for (i, field) in fields.iter().enumerate() {
-            assert!(
-                field.is_of(protocol),
-                "`{field}` is not a field of `{protocol}`"
-            );
-            assert!(
-                !fields[..i].contains(field),
-                "`{protocol}` has two fields named `{field}`"
-            );
-        }
+        check_fields(protocol, fields);
         assert!(
             fields.is_sorted_by_key(|field| field.position().is_none()),
             "`{protocol}` must list fields with a fixed position first"
@@ -74,16 +94,7 @@ impl Registry {
             }
         }
         let events = dissector.events();
-        for (i, event) in events.iter().enumerate() {
-            assert!(
-                event.protocol() == protocol,
-                "`{event}` is not an event of `{protocol}`"
-            );
-            assert!(
-                !events[..i].contains(event),
-                "`{protocol}` has two events named `{event}`"
-            );
-        }
+        check_events(protocol, events);
         let entry = Entry {
             protocol,
             endpoints,
@@ -109,6 +120,32 @@ impl Registry {
         self
     }
 
+    /// Adds a protocol that streams carry, replacing any other for the same
+    /// protocol. One protocol can have a dissector of each kind, such as DNS over
+    /// TCP and over UDP.
+    ///
+    /// # Panics
+    ///
+    /// If its table has another protocol's field or event, or the same one twice, or
+    /// a field with a fixed position.
+    pub fn register_stream(&mut self, dissector: impl StreamProtocol + 'static) -> &mut Self {
+        let protocol = dissector.protocol();
+        check_fields(protocol, dissector.fields());
+        check_events(protocol, dissector.events());
+        for field in dissector.fields() {
+            assert!(
+                field.position().is_none(),
+                "`{field}` of stream protocol `{protocol}` has a fixed position"
+            );
+        }
+        let dissector = Arc::new(dissector);
+        match self.streams.iter_mut().find(|d| d.protocol() == protocol) {
+            Some(existing) => *existing = dissector,
+            None => self.streams.push(dissector),
+        }
+        self
+    }
+
     /// Sends payloads marked with `selector` to `protocol`, replacing any
     /// earlier binding. Has no effect while that protocol is unregistered.
     pub fn bind(&mut self, selector: Selector, protocol: ProtocolId) -> &mut Self {
@@ -116,7 +153,7 @@ impl Registry {
         self
     }
 
-    /// The registered protocols.
+    /// The registered protocols that have layers in packets.
     pub fn protocols(&self) -> impl Iterator<Item = ProtocolId> {
         self.packet.iter().map(|e| e.protocol)
     }
@@ -213,6 +250,19 @@ impl Registry {
     /// Where a protocol is in [`entries`](Self::entries).
     pub(crate) fn index(&self, protocol: ProtocolId) -> Option<usize> {
         self.packet.iter().position(|e| e.protocol == protocol)
+    }
+
+    pub(crate) fn streams(&self) -> &[Arc<dyn StreamProtocol>] {
+        &self.streams
+    }
+
+    /// The stream protocol that selectors lead to, as an index into
+    /// [`streams`](Self::streams).
+    pub(crate) fn bound_stream(&self, selectors: &[Selector]) -> Option<usize> {
+        selectors.iter().find_map(|selector| {
+            let protocol = self.bindings.get(selector)?;
+            self.streams.iter().position(|d| d.protocol() == *protocol)
+        })
     }
 
     pub(crate) fn entries(&self) -> &[Entry] {

@@ -1,0 +1,336 @@
+//! Drives stream dissectors: gives each connection the one for its protocol, and
+//! keeps the bytes of unfinished messages until the rest arrives.
+
+use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::streams::StreamOut;
+use crate::{Direction, EventId, Probe, Resync, StreamContext, StreamDissector, StreamProtocol};
+
+/// A stream protocol, and the events that are wanted from it.
+pub(crate) type Wanted = (Arc<dyn StreamProtocol>, Vec<EventId>);
+
+/// The registered stream protocols, and which of their events are wanted.
+#[derive(Clone)]
+pub(crate) struct Protocols {
+    list: Arc<[Wanted]>,
+    /// Whether any event is wanted.
+    any: bool,
+    /// Whether the application wants the streams themselves.
+    raw: bool,
+}
+
+impl Protocols {
+    pub fn new(list: Vec<Wanted>, raw: bool) -> Self {
+        Self {
+            any: list.iter().any(|(_, events)| !events.is_empty()),
+            list: list.into(),
+            raw,
+        }
+    }
+
+    /// Whether to look for messages at all.
+    pub fn any(&self) -> bool {
+        self.any
+    }
+}
+
+impl fmt::Debug for Protocols {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names = self.list.iter().map(|(p, events)| (p.protocol(), events));
+        f.debug_map().entries(names).finish()
+    }
+}
+
+/// An event that a stream dissector reported.
+pub(crate) struct Message<'a> {
+    pub protocol: &'a dyn StreamProtocol,
+    pub event: EventId,
+    pub direction: Direction,
+    /// Where it is in that side's stream.
+    pub place: Range<u64>,
+    pub bytes: &'a [u8],
+}
+
+/// Memory for unfinished messages, shared by every connection of a worker.
+#[derive(Debug)]
+pub(crate) struct Room {
+    /// Emptied buffers, kept to avoid allocating.
+    pub spare: Vec<Vec<u8>>,
+    pub held: usize,
+    pub per_direction: usize,
+    pub total: usize,
+}
+
+/// Most emptied buffers kept for reuse.
+const MAX_SPARE: usize = 256;
+
+impl Room {
+    fn give_back(&mut self, mut buffer: Vec<u8>) {
+        self.held -= buffer.len();
+        if buffer.capacity() > 0 && self.spare.len() < MAX_SPARE {
+            buffer.clear();
+            self.spare.push(buffer);
+        }
+    }
+}
+
+/// What is known of the protocol in a connection's streams.
+#[derive(Debug)]
+pub(crate) enum Follower {
+    /// Nothing, as there was no data yet. Its port may suggest one, by its place in
+    /// the list.
+    Undecided(Option<usize>),
+    Following(Box<Conversation>),
+    /// Nothing more is wanted.
+    Done,
+}
+
+pub(crate) struct Conversation {
+    /// Its protocol's place in the list.
+    index: usize,
+    dissector: Box<dyn StreamDissector>,
+    sides: [Side; 2],
+}
+
+impl fmt::Debug for Conversation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Conversation")
+            .field("index", &self.index)
+            .field("sides", &self.sides)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Side {
+    /// The start of a message that is not complete.
+    left: Vec<u8>,
+    /// How many more bytes nobody needs.
+    skip: u64,
+    done: bool,
+}
+
+fn index(direction: Direction) -> usize {
+    match direction {
+        Direction::FromInitiator => 0,
+        Direction::FromResponder => 1,
+    }
+}
+
+impl Follower {
+    /// Whether anybody wants the bytes that this side sends.
+    pub fn wants(&self, protocols: &Protocols, direction: Direction) -> bool {
+        protocols.raw
+            || match self {
+                Self::Undecided(_) => protocols.any,
+                Self::Following(conversation) => !conversation.sides[index(direction)].done,
+                Self::Done => false,
+            }
+    }
+
+    /// Takes in what a stream's reassembly found.
+    pub fn take(
+        &mut self,
+        protocols: &Protocols,
+        found: StreamOut<'_>,
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) {
+        if let (Self::Undecided(hint), StreamOut::Data { bytes, .. }) = (&*self, &found) {
+            *self = match choose(protocols, *hint, bytes) {
+                Some(index) => Self::Following(Box::new(Conversation {
+                    index,
+                    dissector: protocols.list[index].0.open(),
+                    sides: Default::default(),
+                })),
+                None => Self::Done,
+            };
+        }
+        if let Self::Following(conversation) = self {
+            if !conversation.take(protocols, found, room, out) {
+                self.finish(room);
+            }
+        }
+    }
+
+    /// Wants nothing more, and gives back its memory.
+    pub fn finish(&mut self, room: &mut Room) {
+        if let Self::Following(conversation) = self {
+            for side in &mut conversation.sides {
+                side.clear(room);
+            }
+        }
+        *self = Self::Done;
+    }
+}
+
+/// Chooses a stream's protocol: the one that its port suggests, or else the one
+/// that its first bytes look most like. `None` if nobody wants its events.
+fn choose(protocols: &Protocols, hint: Option<usize>, bytes: &[u8]) -> Option<usize> {
+    let wanted = |index: &usize| !protocols.list[*index].1.is_empty();
+    if hint.is_some() {
+        return hint.filter(wanted);
+    }
+    let mut best = (Probe::No, None);
+    for index in (0..protocols.list.len()).filter(wanted) {
+        let probe = protocols.list[index].0.probe(bytes);
+        if probe > best.0 {
+            best = (probe, Some(index));
+        }
+    }
+    best.1
+}
+
+impl Conversation {
+    /// Returns whether it wants to go on.
+    fn take(
+        &mut self,
+        protocols: &Protocols,
+        found: StreamOut<'_>,
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) -> bool {
+        let (protocol, wanted) = &protocols.list[self.index];
+        let (StreamOut::Data { direction, .. }
+        | StreamOut::Gap { direction, .. }
+        | StreamOut::End { direction, .. }) = found;
+        let side = &mut self.sides[index(direction)];
+        if side.done {
+            return true;
+        }
+        let mut stopped = false;
+        let mut emit = |event, bytes: &[u8], place| {
+            out(Message {
+                protocol: &**protocol,
+                event,
+                direction,
+                place,
+                bytes,
+            });
+        };
+        let mut context = StreamContext {
+            declared: protocol.events(),
+            wanted,
+            direction,
+            offset: 0,
+            data: &[],
+            emit: &mut emit,
+            stopped: &mut stopped,
+        };
+        match found {
+            StreamOut::Data { offset, bytes, .. } => {
+                let skipped = side.skip.min(bytes.len() as u64);
+                side.skip -= skipped;
+                let bytes = &bytes[skipped as usize..];
+                let offset = offset + skipped;
+                if bytes.is_empty() {
+                    return true;
+                }
+                let alive = if side.left.is_empty() {
+                    match read(&mut *self.dissector, &mut context, bytes, offset) {
+                        Some(used) => {
+                            side.keep(&bytes[used.min(bytes.len())..], room) && {
+                                side.skip = (used - used.min(bytes.len())) as u64;
+                                true
+                            }
+                        }
+                        None => false,
+                    }
+                } else {
+                    let start = offset - side.left.len() as u64;
+                    side.keep(bytes, room) && {
+                        let mut left = std::mem::take(&mut side.left);
+                        let used = read(&mut *self.dissector, &mut context, &left, start);
+                        if let Some(used) = used {
+                            let gone = used.min(left.len());
+                            side.skip = (used - gone) as u64;
+                            left.drain(..gone);
+                            room.held -= gone;
+                        }
+                        // Nothing is kept for a connection that is between messages.
+                        match left.is_empty() {
+                            true => room.give_back(left),
+                            false => side.left = left,
+                        }
+                        used.is_some()
+                    }
+                };
+                alive && !stopped
+            }
+            StreamOut::Gap { len, .. } => {
+                let skipped = side.skip.min(len);
+                side.skip -= skipped;
+                if skipped == len {
+                    return true;
+                }
+                side.clear(room);
+                if self.dissector.gap(direction, len - skipped) == Resync::GiveUp {
+                    side.done = true;
+                }
+                self.sides.iter().any(|side| !side.done)
+            }
+            StreamOut::End { offset, .. } => {
+                side.clear(room);
+                side.done = true;
+                context.offset = offset;
+                self.dissector.end(&mut context);
+                !stopped && self.sides.iter().any(|side| !side.done)
+            }
+        }
+    }
+}
+
+/// Has the dissector read messages until one is incomplete. Returns how many bytes
+/// it is done with, perhaps more than there are, or `None` if it gives up.
+fn read(
+    dissector: &mut dyn StreamDissector,
+    context: &mut StreamContext<'_>,
+    bytes: &[u8],
+    offset: u64,
+) -> Option<usize> {
+    let mut at = 0;
+    while at < bytes.len() {
+        // Only for this call.
+        let mut context = StreamContext {
+            declared: context.declared,
+            wanted: context.wanted,
+            direction: context.direction,
+            offset: offset + at as u64,
+            data: &bytes[at..],
+            emit: context.emit,
+            stopped: context.stopped,
+        };
+        let used = dissector.data(&bytes[at..], &mut context).ok()?;
+        at = at.saturating_add(used);
+        if used == 0 || *context.stopped {
+            break;
+        }
+    }
+    Some(at)
+}
+
+impl Side {
+    /// Keeps the start of a message. Returns whether there was room.
+    fn keep(&mut self, bytes: &[u8], room: &mut Room) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let len = self.left.len() + bytes.len();
+        if len > room.per_direction || room.held + bytes.len() > room.total {
+            return false;
+        }
+        if self.left.capacity() == 0 {
+            self.left = room.spare.pop().unwrap_or_default();
+        }
+        room.held += bytes.len();
+        self.left.extend_from_slice(bytes);
+        true
+    }
+
+    fn clear(&mut self, room: &mut Room) {
+        room.give_back(std::mem::take(&mut self.left));
+        self.skip = 0;
+    }
+}

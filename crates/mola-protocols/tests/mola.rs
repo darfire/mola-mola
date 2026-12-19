@@ -212,7 +212,7 @@ fn fragments_are_judged_once_whole() {
         .on(udp::LAYER, |log, layer| {
             let pieces = match &layer.origin {
                 Origin::Reassembled(pieces) => pieces.len(),
-                Origin::Packet => 0,
+                _ => 0,
             };
             log.push(format!("{} udp {} {pieces}", layer.packet, layer.len));
         })

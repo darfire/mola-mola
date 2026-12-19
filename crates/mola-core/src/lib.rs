@@ -15,6 +15,7 @@ mod filter;
 mod hash;
 mod id;
 mod keys;
+mod messages;
 mod mola;
 mod packet;
 mod parallel;
@@ -27,7 +28,7 @@ pub use connections::{ConnectionLimits, ConnectionStats};
 pub use dissect::{
     Carries, Connections, Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext,
     Layout, Next, NextProtocol, PacketDissector, Probe, ProbeContext, Probes, Require, Resync,
-    Selector, Signal, StreamDissector, StreamProtocol,
+    Selector, Signal, StreamContext, StreamDissector, StreamProtocol,
 };
 pub use event::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, DiscardReason, EndReason, Field, Layer,
