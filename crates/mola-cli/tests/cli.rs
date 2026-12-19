@@ -43,10 +43,116 @@ fn lists_packets_as_json() {
     let file = file("list.pcap", &capture());
     let (code, out, err) = mola(&["--json"], Some(&file));
     assert_eq!((code, err.as_str()), (Some(0), ""));
+    // Three bytes are too few for Ethernet, so its layer is cut short.
     let expected = "{\"packet\":1,\"timestamp\":\"1.000005000\",\"interface\":0,\
-                    \"link_type\":1,\"captured_len\":3,\"original_len\":9}";
+                    \"link_type\":1,\"captured_len\":3,\"original_len\":9,\
+                    \"layers\":[{\"protocol\":\"ethernet\",\"offset\":0,\"len\":3,\
+                    \"error\":\"data ended early\",\"fields\":[]}],\"undissected\":null}";
     assert_eq!(out.lines().count(), 2);
     assert_eq!(out.lines().next(), Some(expected));
+}
+
+/// An Ethernet frame with an IPv4 packet with a UDP datagram for port 53.
+fn query() -> Vec<u8> {
+    let mut frame = vec![0xff; 6];
+    frame.extend([2, 0, 0, 0, 0, 1, 0x08, 0x00]);
+    frame.extend([0x45, 0, 0, 31, 0x12, 0x34, 0, 0, 64, 17, 0xab, 0xcd]);
+    frame.extend([10, 0, 0, 1, 10, 0, 0, 2]);
+    frame.extend([0xc3, 0x50, 0, 53, 0, 11, 0, 0]);
+    frame.extend(b"abc");
+    let mut bytes = Vec::new();
+    for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65535, 1, 1, 5] {
+        bytes.extend(word.to_le_bytes());
+    }
+    for _ in 0..2 {
+        bytes.extend((frame.len() as u32).to_le_bytes());
+    }
+    bytes.extend(frame);
+    bytes
+}
+
+#[test]
+fn shows_each_layer_with_its_keys() {
+    let file = file("query.pcap", &query());
+    let (code, out, err) = mola(&[], Some(&file));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let expected = "1  1.000005000  45 of 45 bytes  \
+                    ethernet(src=02:00:00:00:00:01 dst=ff:ff:ff:ff:ff:ff)  \
+                    ipv4(src=10.0.0.1 dst=10.0.0.2)  \
+                    udp(src_port=50000 dst_port=53)  +3 bytes (no dissector)\n";
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn full_shows_every_field_with_its_bytes() {
+    let file = file("query-full.pcap", &query());
+    let (code, out, _) = mola(&["--full"], Some(&file));
+    assert_eq!(code, Some(0));
+    for line in [
+        "  ipv4  [14..45]",
+        "    ttl = 64  [22..23]",
+        "    checksum = 43981  [24..26]",
+        "    dst_port = 53  [36..38]",
+        "  3 bytes not dissected (no dissector)  [42..45]",
+    ] {
+        assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
+    }
+}
+
+#[test]
+fn json_has_every_layer_and_field() {
+    let file = file("query-json.pcap", &query());
+    let (code, out, _) = mola(&["--json"], Some(&file));
+    assert_eq!(code, Some(0));
+    for part in [
+        "{\"protocol\":\"udp\",\"offset\":34,\"len\":11,\"error\":null,\"fields\":[",
+        "{\"name\":\"dst_port\",\"value\":53,\"range\":[36,38]}",
+        "{\"name\":\"src\",\"value\":\"10.0.0.1\",\"range\":[26,30]}",
+        "{\"name\":\"dst\",\"value\":\"ff:ff:ff:ff:ff:ff\",\"range\":[0,6]}",
+        "\"undissected\":{\"reason\":\"no_dissector\",\"offset\":42,\"len\":3}}",
+    ] {
+        assert!(out.contains(part), "{part} in {out}");
+    }
+    // Details only with --full.
+    assert!(!out.contains("\"checksum\""));
+    let (_, full, _) = mola(&["--json", "--full"], Some(&file));
+    assert!(full.contains("{\"name\":\"checksum\",\"value\":43981,"));
+}
+
+#[test]
+fn depth_can_be_chosen() {
+    let file = file("query-depth.pcap", &query());
+    let line = |args: &[&str]| mola(args, Some(&file)).1;
+    let stopped = line(&["--stop-after", "vlan,ipv4"]);
+    assert!(
+        stopped
+            .trim_end()
+            .ends_with("ipv4(src=10.0.0.1 dst=10.0.0.2)"),
+        "{stopped}"
+    );
+    let identified = line(&["--level", "udp=identify"]);
+    assert!(identified.contains("  udp  +3 bytes"), "{identified}");
+    let skipped = line(&["--level", "ipv4=skip"]);
+    assert!(
+        skipped.trim_end().ends_with("dst=ff:ff:ff:ff:ff:ff)"),
+        "{skipped}"
+    );
+}
+
+#[test]
+fn unknown_protocols_and_levels_exit_with_2() {
+    let file = file("query-wrong.pcap", &query());
+    for args in [
+        &["--stop-after", "nope"][..],
+        &["--level", "nope=full"],
+        &["--level", "udp=deep"],
+        &["--level", "udp"],
+    ] {
+        let (code, out, err) = mola(args, Some(&file));
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
+    }
+    let (_, _, err) = mola(&["--stop-after", "nope"], Some(&file));
+    assert!(err.contains("known: ethernet,"), "{err}");
 }
 
 #[test]
@@ -83,6 +189,7 @@ fn wrong_arguments_exit_with_2() {
         &["bench", "--time", "0"],
         &["bench", "--time", "x"],
         &["--nope"],
+        &["bench", "--full"],
     ] {
         let (code, out, err) = mola(args, Some(&file));
         assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");

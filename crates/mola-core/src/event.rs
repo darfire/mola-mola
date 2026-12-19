@@ -71,6 +71,16 @@ pub enum UndissectedReason {
     LayerLimit,
 }
 
+impl fmt::Display for UndissectedReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoDissector => "no dissector",
+            Self::Fragment => "fragment",
+            Self::LayerLimit => "layer limit",
+        })
+    }
+}
+
 /// One protocol layer within a packet.
 ///
 /// Its fields are only looked at when asked for. Those with a fixed position are
@@ -394,6 +404,24 @@ impl Value<'_> {
     }
 }
 
+/// Numbers in decimal, bytes in hexadecimal, and addresses in their usual
+/// notation.
+impl fmt::Display for Value<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bool(v) => write!(f, "{v}"),
+            Self::Unsigned(v) => write!(f, "{v}"),
+            Self::Signed(v) => write!(f, "{v}"),
+            Self::Text(v) => f.write_str(v),
+            Self::Bytes(v) => v.iter().try_for_each(|byte| write!(f, "{byte:02x}")),
+            Self::Ip(v) => write!(f, "{v}"),
+            Self::Mac([a, b, c, d, e, g]) => {
+                write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
+            }
+        }
+    }
+}
+
 macro_rules! value_from {
     ($($from:ty => |$v:ident| $value:expr;)*) => {$(
         impl<'a> From<$from> for Value<'a> {
@@ -418,4 +446,21 @@ value_from! {
     Vec<u8> => |v| Self::Bytes(v.into());
     IpAddr => |v| Self::Ip(v);
     [u8; 6] => |v| Self::Mac(v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_read_as_people_expect() {
+        let shown = |value: Value<'_>| value.to_string();
+        assert_eq!(shown(true.into()), "true");
+        assert_eq!(shown(1500u16.into()), "1500");
+        assert_eq!(shown(Value::Signed(-3)), "-3");
+        assert_eq!(shown(Value::Text("a b".into())), "a b");
+        assert_eq!(shown(b"\x00\xab"[..].into()), "00ab");
+        assert_eq!(shown(IpAddr::from([10, 0, 0, 1]).into()), "10.0.0.1");
+        assert_eq!(shown([2, 0, 0xab, 0, 0, 9].into()), "02:00:ab:00:00:09");
+    }
 }
