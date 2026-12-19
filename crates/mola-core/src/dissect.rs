@@ -67,8 +67,9 @@ pub struct ProbeContext<'a> {
 
 /// Dissects a protocol whose units each fit in one packet.
 ///
-/// `'p` is the lifetime of the packet. Fields refer to its bytes, and nothing is
-/// copied.
+/// The work is in two parts. [`parse_frame`](Self::parse_frame) runs for every layer and
+/// does only what the engine needs. [`parse_fields`](Self::parse_fields) runs if the caller
+/// wants to see the fields.
 ///
 /// One instance serves every flow, so it holds no per-flow state.
 pub trait PacketDissector: Send + Sync {
@@ -81,40 +82,41 @@ pub trait PacketDissector: Send + Sync {
         Probe::No
     }
 
-    /// Dissects the layer at the start of `data`.
+    /// Checks the layer at the start of `data`, reports its keys, and finds what
+    /// it carries.
     ///
-    /// `data` may include trailing bytes such as link-layer padding. Fields
-    /// recorded before an error are still reported.
-    fn dissect<'p>(
+    /// `data` may include trailing bytes such as link-layer padding. Keys
+    /// reported before an error still count.
+    fn parse_frame(
         &self,
-        data: &'p [u8],
-        context: &mut LayerContext<'_, 'p>,
+        data: &[u8],
+        context: &mut LayerContext<'_, '_>,
     ) -> Result<Next, DissectError>;
+
+    /// Lists the fields of the layer at the start of `data`, in order, keys
+    /// included.
+    ///
+    /// Also called for layers that [`parse_frame`](Self::parse_frame) rejected, so
+    /// nothing about `data` can be taken for granted. There is no need to check
+    /// ranges, though: fields that do not fit are left out.
+    fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>);
 }
 
-/// A dissector's view of the one layer it is working on, and where it reports.
+/// What a dissector knows about the one layer it is working on, and where it
+/// reports to the engine.
 ///
 /// Holds nothing from earlier packets.
 #[derive(Debug)]
 pub struct LayerContext<'a, 'p> {
-    pub(crate) level: Level,
-    pub(crate) eager: bool,
     pub(crate) data: &'p [u8],
     /// Where `data` starts in the packet.
     pub(crate) offset: usize,
     pub(crate) timestamp: Option<Timestamp>,
     pub(crate) keys: &'a mut Keys<'p>,
-    pub(crate) fields: &'a mut Vec<Field<'p>>,
     pub(crate) selectors: &'a mut Vec<Selector>,
 }
 
 impl<'p> LayerContext<'_, 'p> {
-    /// The level requested for this protocol. Check it to avoid costly work;
-    /// [`header`](Self::header) and [`detail`](Self::detail) already do.
-    pub fn level(&self) -> Level {
-        self.level
-    }
-
     /// Capture time, if known.
     pub fn timestamp(&self) -> Option<Timestamp> {
         self.timestamp
@@ -125,33 +127,14 @@ impl<'p> LayerContext<'_, 'p> {
         self.keys
     }
 
-    /// Reports where a main header field is, if the level is [`Level::Headers`]
-    /// or more.
+    /// Reports where a [key](FieldId::key) is, for [`Depth`](crate::Depth) rules.
     ///
-    /// `range` is relative to the bytes given to the dissector. The value is
-    /// normally decoded only if someone asks for it, so check its validity here if it
-    /// matters.
-    ///
-    /// The engine takes note of a [key](FieldId::key) at every level, so always
-    /// report those.
-    pub fn header(&mut self, id: FieldId, range: Range<usize>) {
-        self.field(Level::Headers, id, range);
-    }
-
-    /// Reports where a finer detail is, if the level is [`Level::Full`].
-    /// Otherwise works like [`header`](Self::header).
-    pub fn detail(&mut self, id: FieldId, range: Range<usize>) {
-        self.field(Level::Full, id, range);
-    }
-
-    fn field(&mut self, level: Level, id: FieldId, range: Range<usize>) {
-        let field = Field::encoded(id, self.data, self.offset, range);
-        if id.is_key() {
-            self.keys.push(field.clone());
-        }
-        if self.level >= level {
-            self.fields
-                .push(if self.eager { field.decoded() } else { field });
+    /// `range` is relative to the bytes given to the dissector. A key that does
+    /// not fit is ignored.
+    pub fn key(&mut self, id: FieldId, range: Range<usize>) {
+        debug_assert!(id.is_key(), "`{id}` was not declared as a key");
+        if let Some(field) = Field::encoded(id, self.data, self.offset, range) {
+            self.keys.push(field);
         }
     }
 
@@ -159,6 +142,45 @@ impl<'p> LayerContext<'_, 'p> {
     /// alternatives; the first that leads to a registered dissector is used.
     pub fn select(&mut self, selector: Selector) {
         self.selectors.push(selector);
+    }
+}
+
+/// Where a dissector lists its fields.
+///
+/// Every `range` is relative to the bytes given to the dissector. The values are
+/// decoded only if someone reads them.
+pub struct FieldList<'a> {
+    pub(crate) level: Level,
+    pub(crate) visit: &'a mut dyn FnMut(&FieldId, Range<usize>),
+}
+
+impl FieldList<'_> {
+    /// The level requested for this protocol. Check it to avoid costly work;
+    /// [`header`](Self::header) and [`detail`](Self::detail) already do.
+    pub fn level(&self) -> Level {
+        self.level
+    }
+
+    /// Lists a main header field, if the level is [`Level::Headers`] or more.
+    pub fn header(&mut self, id: FieldId, range: Range<usize>) {
+        if self.level >= Level::Headers {
+            (self.visit)(&id, range);
+        }
+    }
+
+    /// Lists a finer detail, if the level is [`Level::Full`].
+    pub fn detail(&mut self, id: FieldId, range: Range<usize>) {
+        if self.level >= Level::Full {
+            (self.visit)(&id, range);
+        }
+    }
+}
+
+impl fmt::Debug for FieldList<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FieldList")
+            .field("level", &self.level)
+            .finish_non_exhaustive()
     }
 }
 
@@ -184,7 +206,7 @@ pub enum Resync {
 /// A protocol carried over a reassembled byte stream.
 ///
 /// The engine does not drive stream protocols yet; that comes with TCP
-/// reassembly.
+/// reassembly, and so does a way for them to report fields.
 pub trait StreamProtocol: Send + Sync {
     /// The protocol this dissects.
     fn protocol(&self) -> ProtocolId;
@@ -205,11 +227,11 @@ pub trait StreamDissector: Send {
     /// consumed. The rest is offered again, followed by newer data.
     ///
     /// Consuming everything avoids a copy, since leftovers must be stored.
-    fn data<'p>(
+    fn data(
         &mut self,
         direction: Direction,
-        data: &'p [u8],
-        context: &mut LayerContext<'_, 'p>,
+        data: &[u8],
+        context: &mut LayerContext<'_, '_>,
     ) -> Result<usize, DissectError>;
 
     /// Reports missing data, with its length if known. Unconsumed bytes from

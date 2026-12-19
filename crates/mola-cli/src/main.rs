@@ -25,10 +25,10 @@ Options:
   -V, --version     Print the version
 
 Benchmark modes:
-  capture     Find the packets in the capture, without analyzing them
-  lazy        Analyze, without reading any field values
-  lazy-read   Analyze, and read every value once
-  eager-read  The same, with values decoded up front
+  capture  Find the packets in the capture, without analyzing them
+  layers   Analyze, without looking at any fields
+  fields   Analyze, and find every field
+  values   Analyze, and decode every field
 
 Exit status: 0 on success, 1 if the capture could not be fully read, 2 if the
 arguments are wrong. Errors go to standard error.

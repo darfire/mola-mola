@@ -1,5 +1,6 @@
+use crate::event::FieldSource;
 use crate::{
-    Depth, DissectError, Event, EventKind, Field, Keys, Layer, LayerContext, Level, Next, Packet,
+    Depth, DissectError, Event, EventKind, Keys, Layer, LayerContext, Level, Next, Packet,
     ProbeContext, Registry, Selector, UndissectedReason,
 };
 
@@ -13,7 +14,6 @@ pub struct Engine {
     registry: Registry,
     depth: Depth,
     /// Scratch space, always left empty. Kept to avoid allocating per packet.
-    fields: Vec<Field<'static>>,
     keys: Keys<'static>,
     selectors: Vec<Selector>,
 }
@@ -24,7 +24,6 @@ impl Engine {
         Self {
             registry,
             depth,
-            fields: Vec::new(),
             selectors: Vec::new(),
             keys: Keys::new(),
         }
@@ -34,20 +33,17 @@ impl Engine {
     /// first.
     ///
     /// Copies no packet data, and allocates nothing once its buffers fit the
-    /// traffic. Decodes only the fields that depth rules ask about, unless
-    /// [`Settings::eager`](crate::Settings::eager) is set.
+    /// traffic. Leaves fields alone, except for keys that depth rules ask about,
+    /// until `sink` asks a [`Layer`] for them.
     pub fn process(&mut self, packet: &Packet<'_>, sink: impl FnMut(Event<'_>)) {
-        let mut fields = recycle(std::mem::take(&mut self.fields));
         let mut keys = Keys(recycle(std::mem::take(&mut self.keys.0)));
-        self.walk(packet, &mut fields, &mut keys, sink);
-        self.fields = recycle(fields);
+        self.walk(packet, &mut keys, sink);
         self.keys = Keys(recycle(keys.0));
     }
 
     fn walk<'p>(
         &mut self,
         packet: &Packet<'p>,
-        fields: &mut Vec<Field<'p>>,
         keys: &mut Keys<'p>,
         mut sink: impl FnMut(Event<'_>),
     ) {
@@ -90,19 +86,15 @@ impl Engine {
             }
 
             self.selectors.clear();
-            fields.clear();
             let mut context = LayerContext {
-                level,
-                eager: self.depth.is_eager(keys),
                 data,
                 offset: range.start,
                 timestamp: packet.timestamp,
                 keys,
-                fields,
                 selectors: &mut self.selectors,
             };
             // Dissectors can come from outside this crate, so check the range.
-            let result = match dissector.dissect(data, &mut context) {
+            let result = match dissector.parse_frame(data, &mut context) {
                 Ok(Next::Payload(p)) if data.get(p.clone()).is_none() => {
                     Err(DissectError::Truncated)
                 }
@@ -113,8 +105,8 @@ impl Engine {
                 level,
                 offset: range.start,
                 len: range.len(),
-                fields: fields.as_slice().into(),
                 error: result.as_ref().err().copied(),
+                source: FieldSource::Dissector { dissector, data },
             }));
 
             let Ok(Next::Payload(payload)) = result else {

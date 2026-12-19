@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use mola_core::bench::Benchmark;
-use mola_core::{Depth, Engine, EventKind, Packet, Settings};
+use mola_core::{Depth, Engine, EventKind, Layer, Packet};
 use mola_io::CaptureSlice;
 
 use crate::{Failure, allocations, in_file};
@@ -48,26 +48,35 @@ pub fn run(file: &Path, json: bool, time: Duration) -> Result<(), Failure> {
             let _ = black_box(packet);
         }
     })?;
-    for (name, eager, read) in [
-        ("lazy", false, false),
-        ("lazy-read", false, true),
-        ("eager-read", true, true),
-    ] {
-        let depth = Depth::new(Settings::new().eager(eager));
-        let mut engine = Engine::new(mola_protocols::registry(), depth);
-        bench.mode(name, |packets| analyze(&mut engine, packets, read))?;
-    }
+    let mut engine = Engine::new(mola_protocols::registry(), Depth::default());
+    bench.mode("layers", |packets| {
+        analyze(&mut engine, packets, |layer| {
+            black_box(layer);
+        });
+    })?;
+    bench.mode("fields", |packets| {
+        analyze(&mut engine, packets, |layer| {
+            layer.visit_fields(|field| {
+                black_box(field);
+            });
+        });
+    })?;
+    bench.mode("values", |packets| {
+        analyze(&mut engine, packets, |layer| {
+            layer.visit_fields(|field| {
+                black_box(field.value());
+            });
+        });
+    })?;
     Ok(())
 }
 
-fn analyze(engine: &mut Engine, packets: &[Packet<'_>], read: bool) {
+fn analyze(engine: &mut Engine, packets: &[Packet<'_>], look: impl Fn(&Layer<'_>)) {
     for packet in packets {
-        engine.process(packet, |event| {
-            let event = black_box(event);
-            if let (true, EventKind::Layer(layer)) = (read, &event.kind) {
-                for field in layer.fields.iter() {
-                    black_box(field.value());
-                }
+        engine.process(packet, |event| match &event.kind {
+            EventKind::Layer(layer) => look(layer),
+            other => {
+                black_box(other);
             }
         });
     }

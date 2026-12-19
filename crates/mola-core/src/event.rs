@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::net::IpAddr;
-use std::ops::{Deref, Range};
+use std::ops::Range;
 
-use crate::{DissectError, FieldId, Level, ProtocolId, Timestamp};
+use crate::{DissectError, FieldId, FieldList, Level, PacketDissector, ProtocolId, Timestamp};
 
 /// Something the engine learned from a packet.
 ///
@@ -70,7 +70,9 @@ pub enum UndissectedReason {
 }
 
 /// One protocol layer within a packet.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Its fields are only looked for when asked for. Each call does so again.
+#[derive(Clone)]
 pub struct Layer<'a> {
     /// The protocol.
     pub protocol: ProtocolId,
@@ -80,83 +82,122 @@ pub struct Layer<'a> {
     pub offset: usize,
     /// Length of the layer, including everything it carries.
     pub len: usize,
-    /// The fields, in the order the dissector produced them.
-    pub fields: Fields<'a>,
-    /// Set if dissection failed. `fields` then holds what was found first.
+    /// Set if dissection failed. There can still be fields.
     pub error: Option<DissectError>,
+    pub(crate) source: FieldSource<'a>,
+}
+
+/// Where a layer's fields come from.
+#[derive(Clone)]
+pub(crate) enum FieldSource<'a> {
+    Dissector {
+        dissector: &'a dyn PacketDissector,
+        data: &'a [u8],
+    },
+    Owned(Vec<Field<'static>>),
 }
 
 impl Layer<'_> {
+    /// Passes each field to `visit`, in the protocol's order. Allocates nothing.
+    pub fn visit_fields<'s>(&'s self, mut visit: impl FnMut(Field<'s>)) {
+        self.search(|_| true, &mut visit);
+    }
+
+    /// Every field, in the protocol's order. Use
+    /// [`visit_fields`](Self::visit_fields) to avoid allocating.
+    pub fn fields(&self) -> Vec<Field<'_>> {
+        let mut fields = Vec::new();
+        self.visit_fields(|field| fields.push(field));
+        fields
+    }
+
     /// The first field with this identity.
-    pub fn field(&self, id: FieldId) -> Option<&Field<'_>> {
-        self.fields.iter().find(|f| f.id() == id)
+    pub fn field(&self, id: FieldId) -> Option<Field<'_>> {
+        let mut found = None;
+        self.search(|candidate| *candidate == id, &mut |field| {
+            found.get_or_insert(field);
+        });
+        found
+    }
+
+    /// The value of the first field with this identity.
+    pub fn value(&self, id: FieldId) -> Option<Value<'_>> {
+        self.field(id).map(Field::into_value)
+    }
+
+    /// Visits the fields that are `wanted`, which is cheaper than visiting all
+    /// and ignoring some.
+    fn search<'s>(&'s self, wanted: impl Fn(&FieldId) -> bool, visit: &mut impl FnMut(Field<'s>)) {
+        match &self.source {
+            FieldSource::Dissector { dissector, data } => {
+                if self.level < Level::Headers {
+                    return;
+                }
+                let mut consider = |id: &FieldId, range| {
+                    if wanted(id) {
+                        if let Some(field) = Field::encoded(*id, data, self.offset, range) {
+                            visit(field);
+                        }
+                    }
+                };
+                let mut list = FieldList {
+                    level: self.level,
+                    visit: &mut consider,
+                };
+                dissector.parse_fields(data, &mut list);
+            }
+            FieldSource::Owned(fields) => {
+                for field in fields.iter().filter(|f| wanted(&f.id)) {
+                    visit(field.borrowed());
+                }
+            }
+        }
     }
 
     /// Decodes every field and copies whatever is borrowed.
     pub fn into_owned(self) -> Layer<'static> {
+        let fields = match self.source {
+            FieldSource::Owned(fields) => fields,
+            _ => self.fields().into_iter().map(Field::into_owned).collect(),
+        };
         Layer {
             protocol: self.protocol,
             level: self.level,
             offset: self.offset,
             len: self.len,
-            fields: self.fields.into_owned(),
             error: self.error,
+            source: FieldSource::Owned(fields),
         }
     }
 }
 
-/// A layer's fields. Use it as a slice of [`Field`].
-// Not a `Cow`, which would be invariant over `'a` and so make events awkward to
-// borrow from.
-#[derive(Debug, Clone)]
-pub struct Fields<'a>(Storage<'a>);
-
-#[derive(Debug, Clone)]
-enum Storage<'a> {
-    Borrowed(&'a [Field<'a>]),
-    Owned(Vec<Field<'a>>),
-}
-
-impl Fields<'_> {
-    /// Decodes every field and copies whatever is borrowed.
-    pub fn into_owned(self) -> Fields<'static> {
-        let fields = match self.0 {
-            Storage::Borrowed(fields) => fields.to_vec(),
-            Storage::Owned(fields) => fields,
-        };
-        Fields(Storage::Owned(
-            fields.into_iter().map(Field::into_owned).collect(),
-        ))
-    }
-}
-
-impl<'a> Deref for Fields<'a> {
-    type Target = [Field<'a>];
-
-    fn deref(&self) -> &Self::Target {
-        match &self.0 {
-            Storage::Borrowed(fields) => fields,
-            Storage::Owned(fields) => fields,
-        }
-    }
-}
-
-impl<'a> From<&'a [Field<'a>]> for Fields<'a> {
-    fn from(fields: &'a [Field<'a>]) -> Self {
-        Self(Storage::Borrowed(fields))
-    }
-}
-
-impl PartialEq for Fields<'_> {
+impl PartialEq for Layer<'_> {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        self.protocol == other.protocol
+            && self.level == other.level
+            && self.offset == other.offset
+            && self.len == other.len
+            && self.error == other.error
+            && self.fields() == other.fields()
+    }
+}
+
+impl fmt::Debug for Layer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Layer")
+            .field("protocol", &self.protocol)
+            .field("level", &self.level)
+            .field("offset", &self.offset)
+            .field("len", &self.len)
+            .field("error", &self.error)
+            .field("fields", &self.fields())
+            .finish()
     }
 }
 
 /// A field found in a packet.
 ///
-/// Its value is decoded each time it is asked for, and not before, unless
-/// [`Settings::eager`](crate::Settings::eager) is set.
+/// Its value is decoded each time it is asked for, and not before.
 #[derive(Clone)]
 pub struct Field<'a> {
     id: FieldId,
@@ -184,21 +225,19 @@ impl<'a> Field<'a> {
         }
     }
 
-    /// Creates a field from its layer and its range there. The range is cut to
-    /// fit the layer.
+    /// Creates a field from its layer and its range there, if that fits.
     pub(crate) fn encoded(
         id: FieldId,
         layer: &'a [u8],
         offset: usize,
         range: Range<usize>,
-    ) -> Self {
-        let end = range.end.min(layer.len());
-        let start = range.start.min(end);
-        Self {
+    ) -> Option<Self> {
+        layer.get(range.clone())?;
+        Some(Self {
             id,
-            range: offset + start..offset + end,
+            range: offset + range.start..offset + range.end,
             content: Content::Encoded { layer, offset },
-        }
+        })
     }
 
     /// Which field of the protocol this is.
@@ -212,7 +251,7 @@ impl<'a> Field<'a> {
         self.range.clone()
     }
 
-    /// The value, decoded now if it was not before.
+    /// The decoded value.
     pub fn value(&self) -> Value<'_> {
         match &self.content {
             Content::Encoded { layer, offset } => self.decode(layer, *offset),
@@ -220,16 +259,11 @@ impl<'a> Field<'a> {
         }
     }
 
-    /// Decodes the value for good.
-    pub(crate) fn decoded(self) -> Self {
-        let value = match self.content {
+    /// The decoded value, which can outlive the field.
+    pub fn into_value(self) -> Value<'a> {
+        match self.content {
             Content::Encoded { layer, offset } => self.decode(layer, offset),
             Content::Decoded(value) => value,
-        };
-        Self {
-            id: self.id,
-            range: self.range,
-            content: Content::Decoded(value),
         }
     }
 
@@ -238,16 +272,27 @@ impl<'a> Field<'a> {
         self.id.decoder()(layer, range)
     }
 
+    /// The same field, borrowing from this one instead of copying.
+    fn borrowed(&self) -> Field<'_> {
+        Field {
+            id: self.id,
+            range: self.range(),
+            content: match &self.content {
+                Content::Encoded { layer, offset } => Content::Encoded {
+                    layer,
+                    offset: *offset,
+                },
+                Content::Decoded(value) => Content::Decoded(value.borrowed()),
+            },
+        }
+    }
+
     /// Decodes the value and copies whatever is borrowed.
     pub fn into_owned(self) -> Field<'static> {
-        let field = self.decoded();
-        let Content::Decoded(value) = field.content else {
-            unreachable!("just decoded");
-        };
         Field {
-            id: field.id,
-            range: field.range,
-            content: Content::Decoded(value.into_owned()),
+            id: self.id,
+            range: self.range(),
+            content: Content::Decoded(self.into_value().into_owned()),
         }
     }
 }

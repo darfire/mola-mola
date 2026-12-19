@@ -62,7 +62,8 @@ impl FieldId {
     }
 
     /// Like [`new`](Self::new), for a field that tells traffic apart, such as an
-    /// address or a port. The engine remembers it for the rest of the packet, at every level, so that [`Depth`](crate::Depth) rules can use it.
+    /// address or a port. [`Depth`](crate::Depth) rules can use it, so the
+    /// dissector must report it with [`LayerContext::key`](crate::LayerContext::key).
     pub const fn key(protocol: ProtocolId, name: &'static str, decode: Decoder) -> Self {
         Self {
             key: true,

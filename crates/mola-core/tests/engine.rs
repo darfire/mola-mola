@@ -19,21 +19,26 @@ impl PacketDissector for Outer {
         OUTER
     }
 
-    fn dissect<'p>(
+    fn parse_frame(
         &self,
-        data: &'p [u8],
-        context: &mut LayerContext<'_, 'p>,
+        data: &[u8],
+        context: &mut LayerContext<'_, '_>,
     ) -> Result<Next, DissectError> {
         if data.len() < 2 {
             return Err(DissectError::Truncated);
         }
-        context.header(SOURCE, 0..1);
-        context.header(DESTINATION, 1..2);
+        context.key(SOURCE, 0..1);
+        context.key(DESTINATION, 1..2);
         let &selector = data.get(2).ok_or(DissectError::Truncated)?;
-        context.detail(SELECTOR, 2..3);
         context.select(Selector::Protocol(OUTER, 99));
         context.select(Selector::Protocol(OUTER, selector.into()));
         Ok(Next::Payload(3..data.len()))
+    }
+
+    fn parse_fields(&self, _data: &[u8], list: &mut FieldList<'_>) {
+        list.header(SOURCE, 0..1);
+        list.header(DESTINATION, 1..2);
+        list.detail(SELECTOR, 2..3);
     }
 }
 
@@ -53,17 +58,20 @@ impl PacketDissector for Inner {
         }
     }
 
-    fn dissect<'p>(
+    fn parse_frame(
         &self,
-        data: &'p [u8],
-        context: &mut LayerContext<'_, 'p>,
+        data: &[u8],
+        _context: &mut LayerContext<'_, '_>,
     ) -> Result<Next, DissectError> {
-        context.header(TEXT, 0..data.len());
         if data[0] == b'!' {
-            context.header(OVERRUN, 1..usize::MAX);
             return Ok(Next::Payload(0..data.len() + 1));
         }
         Ok(Next::Done)
+    }
+
+    fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {
+        list.header(TEXT, 0..data.len());
+        list.header(OVERRUN, 1..usize::MAX);
     }
 }
 
@@ -144,8 +152,8 @@ fn levels_control_fields_and_traversal() {
     assert!(at(Level::Skip).is_empty());
     let identify = at(Level::Identify);
     assert_eq!(protocols(&identify), [OUTER, INNER]);
-    assert!(layer(&identify[0]).fields.is_empty());
-    assert_eq!(layer(&at(Level::Full)[0]).fields.len(), 3);
+    assert!(layer(&identify[0]).fields().is_empty());
+    assert_eq!(layer(&at(Level::Full)[0]).fields().len(), 3);
 }
 
 #[test]
@@ -162,19 +170,22 @@ fn a_key_rule_can_lift_a_stop_even_when_fields_are_not_reported() {
 }
 
 #[test]
-fn errors_keep_the_fields_decoded_so_far() {
-    let events = run(Depth::default(), b"\x05\x06");
+fn fields_that_fit_survive_an_error() {
+    let depth = Depth::new(Settings::new().default_level(Level::Full));
+    let events = run(depth, b"\x05\x06");
     let outer = layer(&events[0]);
     assert_eq!(outer.error, Some(DissectError::Truncated));
-    assert_eq!(outer.fields.len(), 2);
+    let ids: Vec<_> = outer.fields().iter().map(Field::id).collect();
+    assert_eq!(ids, [SOURCE, DESTINATION]);
 }
 
 #[test]
-fn a_payload_out_of_range_is_an_error_not_a_panic() {
+fn ranges_out_of_bounds_do_not_panic() {
     let events = run(Depth::default(), b"\x05\x06\x01!");
     let inner = layer(&events[1]);
     assert_eq!(inner.error, Some(DissectError::Truncated));
-    assert_eq!(inner.field(OVERRUN).unwrap().range(), 4..4);
+    assert_eq!(inner.field(OVERRUN), None);
+    assert_eq!(inner.value(TEXT), Some("!".into()));
 }
 
 #[test]

@@ -63,7 +63,7 @@ fn bench_reports_every_mode() {
     let file = file("bench.pcap", &capture());
     let (code, out, _) = mola(&["bench", "--json", "--time", "0.01"], Some(&file));
     assert_eq!(code, Some(0));
-    let modes = ["capture", "lazy", "lazy-read", "eager-read"];
+    let modes = ["capture", "layers", "fields", "values"];
     assert_eq!(out.lines().count(), modes.len());
     for (line, mode) in out.lines().zip(modes) {
         let start = format!("{{\"mode\":\"{mode}\",\"packets\":2,\"bytes\":6,");

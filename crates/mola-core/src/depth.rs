@@ -9,9 +9,9 @@ pub enum Level {
     Skip,
     /// Report that the protocol is present, without fields.
     Identify,
-    /// Also report its main header fields.
+    /// Also make its main header fields available.
     Headers,
-    /// Report everything the dissector can decode.
+    /// Make everything available that the dissector can decode.
     Full,
 }
 
@@ -22,7 +22,6 @@ pub struct Settings {
     default_level: Option<Level>,
     levels: HashMap<ProtocolId, Level>,
     stop_after: Option<HashSet<ProtocolId>>,
-    eager: Option<bool>,
 }
 
 impl Settings {
@@ -50,14 +49,6 @@ impl Settings {
         self
     }
 
-    /// Sets whether field values are decoded as they are found, rather than each
-    /// time they are read. Worthwhile if most values are read, or the same ones
-    /// repeatedly. Fields that the level leaves out are not decoded either way.
-    pub fn eager(mut self, eager: bool) -> Self {
-        self.eager = Some(eager);
-        self
-    }
-
     fn level_for(&self, protocol: ProtocolId) -> Option<Level> {
         self.levels.get(&protocol).copied().or(self.default_level)
     }
@@ -65,8 +56,7 @@ impl Settings {
 
 /// How deep to analyze: up the protocol stack, and within each protocol.
 ///
-/// The default is [`Level::Headers`] for every protocol, with no stop and lazy
-/// decoding.
+/// The default is [`Level::Headers`] for every protocol, with no stop.
 ///
 /// Rules override the base settings for matching traffic. They are tried in
 /// the order they were added, and for each choice the first matching rule that
@@ -129,11 +119,6 @@ impl Depth {
         self.applicable(keys)
             .find_map(|s| s.stop_after.as_ref())
             .is_some_and(|stop| stop.contains(&protocol))
-    }
-
-    /// Whether to decode field values as they are found.
-    pub fn is_eager(&self, keys: &Keys<'_>) -> bool {
-        self.applicable(keys).find_map(|s| s.eager).unwrap_or(false)
     }
 
     fn applicable<'a>(&'a self, keys: &'a Keys<'_>) -> impl Iterator<Item = &'a Settings> {
