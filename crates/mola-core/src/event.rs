@@ -3,23 +3,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::ops::Range;
 
-use crate::{DissectError, FieldId, FieldList, Level, PacketDissector, ProtocolId, Timestamp};
-
-/// Something the engine learned from a packet.
-///
-/// Events borrow from the packet and the engine. Use
-/// [`into_owned`](Self::into_owned) to keep one for longer.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Event<'a> {
-    /// The packet's [`number`](crate::Packet::number).
-    pub packet: u64,
-    /// Capture time of the packet, if known.
-    pub timestamp: Option<Timestamp>,
-    /// Which bytes the offsets and ranges in `kind` refer to.
-    pub origin: Origin<'a>,
-    /// What was learned.
-    pub kind: EventKind<'a>,
-}
+use crate::{DissectError, FieldId, FieldList, PacketDissector, ProtocolId, Timestamp};
 
 /// The bytes that an event's offsets and ranges refer to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,69 +38,6 @@ pub struct Piece {
     /// How many bytes there are. Bytes that an earlier piece already supplied
     /// are counted again.
     pub len: usize,
-}
-
-impl Event<'_> {
-    /// Decodes every field and copies whatever is borrowed.
-    pub fn into_owned(self) -> Event<'static> {
-        Event {
-            packet: self.packet,
-            timestamp: self.timestamp,
-            origin: self.origin.into_owned(),
-            kind: match self.kind {
-                EventKind::Layer(layer) => EventKind::Layer(layer.into_owned()),
-                EventKind::Undissected {
-                    reason,
-                    offset,
-                    len,
-                } => EventKind::Undissected {
-                    reason,
-                    offset,
-                    len,
-                },
-                EventKind::Discarded(discard) => EventKind::Discarded(discard),
-                EventKind::Connection(info) => EventKind::Connection(info),
-                EventKind::StreamData(data) => EventKind::StreamData(StreamData {
-                    bytes: Cow::Owned(data.bytes.into_owned()),
-                    ..data
-                }),
-                EventKind::StreamGap(gap) => EventKind::StreamGap(gap),
-                EventKind::StreamEnd(end) => EventKind::StreamEnd(end),
-                EventKind::ConnectionEnded(end) => EventKind::ConnectionEnded(end),
-            },
-        }
-    }
-}
-
-/// The kinds of [`Event`].
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum EventKind<'a> {
-    /// One protocol layer was recognized.
-    Layer(Layer<'a>),
-    /// Bytes were left over that the engine could not analyze. Not reported
-    /// where [`Depth`](crate::Depth) asked it to stop.
-    Undissected {
-        /// Why analysis ended here.
-        reason: UndissectedReason,
-        /// Where the bytes start; see [`Event::origin`].
-        offset: usize,
-        /// How many bytes there are.
-        len: usize,
-    },
-    /// The engine gave up on putting a fragmented payload together.
-    Discarded(Discard),
-    /// The packet belongs to a connection. Comes right after the layer of the
-    /// protocol that carries it, such as TCP.
-    Connection(ConnectionInfo),
-    /// A connection is over, or the capture ended while it was open.
-    ConnectionEnded(ConnectionEnd),
-    /// The next bytes of one direction of a connection's stream, in order.
-    StreamData(StreamData<'a>),
-    /// Bytes of a stream that will never be seen.
-    StreamGap(StreamGap),
-    /// One direction of a stream is closed.
-    StreamEnd(StreamEnd),
 }
 
 /// The next bytes of a stream. Borrowed from the packet if they arrived in
@@ -157,7 +78,7 @@ pub struct StreamEnd {
     pub offset: u64,
 }
 
-/// Tells connections apart, within one run of an engine or of all workers.
+/// Tells connections apart, within one run, also across workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectionId(pub u64);
 
@@ -298,10 +219,8 @@ impl fmt::Display for UndissectedReason {
 pub struct Layer<'a> {
     /// The protocol.
     pub protocol: ProtocolId,
-    /// The level it was analyzed at.
-    pub level: Level,
     /// Where the layer starts in the packet, or in the reassembled payload; see
-    /// [`Event::origin`].
+    /// [`Notice::origin`](crate::Notice::origin).
     pub offset: usize,
     /// Length of the layer, including everything it carries.
     pub len: usize,
@@ -381,12 +300,9 @@ impl Layer<'_> {
         self.field(id).map(Field::into_value)
     }
 
-    /// A field with a fixed position, if it has one and is available.
+    /// A field with a fixed position, if it has one and fits.
     fn fixed<'s>(&self, id: &FieldId, data: &'s [u8]) -> Option<Field<'s>> {
         let position = id.position()?;
-        if self.level < id.level() {
-            return None;
-        }
         Field::encoded(*id, data, self.offset, position)
     }
 
@@ -397,14 +313,11 @@ impl Layer<'_> {
         data: &[u8],
         mut visit: impl FnMut(&FieldId, Range<usize>) -> bool,
     ) {
-        if self.level >= Level::Headers {
-            let mut list = FieldList {
-                level: self.level,
-                visit: &mut visit,
-                done: false,
-            };
-            dissector.parse_fields(data, &mut list);
-        }
+        let mut list = FieldList {
+            visit: &mut visit,
+            done: false,
+        };
+        dissector.parse_fields(data, &mut list);
     }
 
     /// Decodes every field and copies whatever is borrowed.
@@ -415,7 +328,6 @@ impl Layer<'_> {
         };
         Layer {
             protocol: self.protocol,
-            level: self.level,
             offset: self.offset,
             len: self.len,
             error: self.error,
@@ -427,7 +339,6 @@ impl Layer<'_> {
 impl PartialEq for Layer<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.protocol == other.protocol
-            && self.level == other.level
             && self.offset == other.offset
             && self.len == other.len
             && self.error == other.error
@@ -439,7 +350,6 @@ impl fmt::Debug for Layer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Layer")
             .field("protocol", &self.protocol)
-            .field("level", &self.level)
             .field("offset", &self.offset)
             .field("len", &self.len)
             .field("error", &self.error)

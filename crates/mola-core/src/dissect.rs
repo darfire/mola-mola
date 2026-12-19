@@ -2,7 +2,7 @@ use std::fmt;
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::{EventId, Field, FieldId, Keys, Level, LinkType, ProtocolId, Timestamp, Value};
+use crate::{EventId, Field, FieldId, Keys, LinkType, ProtocolId, Timestamp, Value};
 
 /// A key that leads to the protocol of a payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,7 +202,7 @@ pub trait PacketDissector: Send + Sync {
     fn fields(&self) -> &'static [FieldId];
 
     /// The fields that tell the protocol's traffic apart, such as addresses or
-    /// ports. [`Depth`](crate::Depth) rules can use them.
+    /// ports. A [`Filter`](crate::Filter) can use them.
     ///
     /// They are located in every packet, so list only what is needed.
     fn keys(&self) -> &'static [FieldId] {
@@ -366,7 +366,7 @@ impl<'p> LayerContext<'_, 'p> {
         self.keys
     }
 
-    /// Reports where a [key](PacketDissector::keys) is, for [`Depth`](crate::Depth) rules.
+    /// Reports where a [key](PacketDissector::keys) is.
     /// Only for those without a fixed position, since the engine finds the rest.
     ///
     /// `range` is relative to the bytes given to the dissector. A key that does
@@ -437,7 +437,6 @@ impl<'p> LayerContext<'_, 'p> {
 
 /// Where a dissector lists the fields that have no fixed position.
 pub struct FieldList<'a> {
-    pub(crate) level: Level,
     /// Returns whether it has seen enough.
     pub(crate) visit: &'a mut dyn FnMut(&FieldId, Range<usize>) -> bool,
     pub(crate) done: bool,
@@ -446,11 +445,10 @@ pub struct FieldList<'a> {
 impl FieldList<'_> {
     /// Lists a field. `range` is relative to the bytes given to the dissector.
     ///
-    /// Fields above the requested level are ignored, and values are decoded only
-    /// if someone reads them.
+    /// Values are decoded only if someone reads them.
     pub fn add(&mut self, id: FieldId, range: Range<usize>) {
         debug_assert!(id.position().is_none(), "`{id}` has a fixed position");
-        if !self.done && self.level >= id.level() {
+        if !self.done {
             self.done = (self.visit)(&id, range);
         }
     }
@@ -460,17 +458,11 @@ impl FieldList<'_> {
     pub fn is_done(&self) -> bool {
         self.done
     }
-
-    /// The level requested for this protocol.
-    pub fn level(&self) -> Level {
-        self.level
-    }
 }
 
 impl fmt::Debug for FieldList<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FieldList")
-            .field("level", &self.level)
             .field("done", &self.done)
             .finish_non_exhaustive()
     }

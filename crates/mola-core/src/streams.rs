@@ -50,7 +50,7 @@ pub(crate) struct StreamCounts {
     pub conflicts: u64,
 }
 
-/// Memory for early data, shared by every stream of an engine.
+/// Memory for early data, shared by every stream of a worker.
 #[derive(Debug)]
 pub(crate) struct Buffers {
     /// Emptied buffers, kept to avoid allocating.

@@ -1,4 +1,4 @@
-//! Checks that the engine neither copies packet data, nor decodes fields nobody
+//! Checks that analysis neither copies packet data, nor decodes fields nobody
 //! reads, nor allocates per packet.
 
 #![allow(unsafe_code)] // Counting allocations takes a custom allocator.
@@ -88,20 +88,35 @@ impl PacketDissector for Chunk {
     }
 }
 
+/// How many packets [`run`] analyzes.
+const RUNS: usize = 2 * 3;
+
 /// Runs `look` on each layer of a few packets, and returns how many allocations
-/// the later ones took.
-fn run(look: impl Fn(&Layer<'_>, &[u8])) -> usize {
+/// the later ones took. Does so twice: with layers found when the callback asks,
+/// and with layers that had to be found before.
+fn run(look: impl Fn(&Layer<'_>, &[u8]) + Copy + Send + Sync + 'static) -> usize {
     let mut registry = Registry::new();
     registry.register(Chunk);
-    // A rule, since those look at keys.
-    let depth = Depth::default().rule(
-        Filter::Field(BYTES, b"only".to_vec().into()),
-        Settings::new().level(CHUNK, Level::Full),
-    );
-    let mut engine = Engine::new(registry, depth);
+    let builder = || {
+        Mola::new(registry.clone())
+            // Looks at keys.
+            .filter(Filter::Field(BYTES, b"only".to_vec().into()))
+            .on(PACKET, move |count, event| {
+                let data = event.packet.data;
+                for layer in event.layers() {
+                    look(&layer, data);
+                    *count += 1;
+                }
+            })
+    };
+    run_with(builder()) + run_with(builder().defragment())
+}
+
+fn run_with(builder: Builder<usize>) -> usize {
+    let mut mola = builder.build(0).unwrap();
     let mut allocations = 0;
     for round in 0..3 {
-        // New each time, to show that the engine keeps no hold on a packet.
+        // New each time, to show that nothing keeps hold of a packet.
         let data = b"onlyfourwordhere".to_vec();
         let packet = Packet {
             number: 7,
@@ -111,20 +126,13 @@ fn run(look: impl Fn(&Layer<'_>, &[u8])) -> usize {
             original_len: data.len() as u32,
             data: &data,
         };
-        let mut layers = 0;
         let before = ALLOCATIONS.get();
-        engine.process(&packet, |event| {
-            let EventKind::Layer(layer) = event.kind else {
-                panic!("expected a layer");
-            };
-            look(&layer, &data);
-            layers += 1;
-        });
-        // The first packet fills the engine's buffers.
+        mola.process(&packet);
+        // The first packet makes the buffers grow.
         if round > 0 {
             allocations += ALLOCATIONS.get() - before;
         }
-        assert_eq!(layers, 4);
+        assert_eq!(std::mem::take(mola.state_mut()), 4);
     }
     allocations
 }
@@ -135,7 +143,7 @@ fn nothing_is_listed_or_decoded_unless_asked_for() {
     assert_eq!((LISTED.take(), DECODED.take()), (0, 0));
 
     run(|layer, _| layer.visit_fields(|_| {}));
-    assert_eq!((LISTED.take(), DECODED.take()), (3 * 4, 0));
+    assert_eq!((LISTED.take(), DECODED.take()), (RUNS * 4, 0));
     assert!(!ONLY_TEXT.get());
 
     // Fixed positions need no searching.
@@ -153,7 +161,7 @@ fn nothing_is_listed_or_decoded_unless_asked_for() {
         }
     };
     assert_eq!(run(look), 0);
-    assert_eq!((LISTED.take(), DECODED.take()), (3, 3));
+    assert_eq!((LISTED.take(), DECODED.take()), (RUNS, RUNS));
     assert!(ONLY_TEXT.get(), "the dissector can stop once it is found");
 }
 

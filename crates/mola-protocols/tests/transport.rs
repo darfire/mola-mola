@@ -1,4 +1,4 @@
-//! UDP, TCP and ICMP, through the engine.
+//! UDP, TCP and ICMP, through `Mola`.
 
 mod common;
 
@@ -48,7 +48,7 @@ fn segment(flags: u8, options: &[u8], payload: &[u8]) -> Vec<u8> {
     data
 }
 
-fn no_dissector(offset: usize, len: usize) -> EventKind<'static> {
+fn no_dissector(offset: usize, len: usize) -> EventKind {
     EventKind::Undissected {
         reason: UndissectedReason::NoDissector,
         offset,
@@ -60,7 +60,7 @@ fn no_dissector(offset: usize, len: usize) -> EventKind<'static> {
 fn udp_fields_and_payload() {
     // The last byte is outside the datagram.
     let data = v4(17, &datagram(50000, 53, 11, b"abc!"));
-    let events = run_on(V4, full(), &data);
+    let events = run_on(V4, &data);
     assert_eq!(names(&events), ["ipv4", "udp"]);
     assert_eq!(
         fields(layers(&events)[1]),
@@ -76,7 +76,7 @@ fn udp_fields_and_payload() {
 
 #[test]
 fn udp_lengths() {
-    let run = |length| run_on(V4, full(), &v4(17, &datagram(1, 2, length, b"abc")));
+    let run = |length| run_on(V4, &v4(17, &datagram(1, 2, length, b"abc")));
     let error = layers(&run(7))[1].error;
     assert!(matches!(error, Some(DissectError::Invalid(_))));
     assert_eq!(run(8).len(), 2, "an empty datagram carries nothing");
@@ -85,25 +85,17 @@ fn udp_lengths() {
 }
 
 #[test]
-fn port_rules_match_either_side() {
-    let stopped = |filter: Filter, protocol, payload: &[u8]| {
-        let stop = Settings::new().stop_after([udp::UDP, tcp::TCP]);
-        let events = run_on(
-            V4,
-            Depth::default().rule(filter, stop),
-            &v4(protocol, payload),
-        );
-        events.len() == 2
-    };
+fn port_filters_match_either_side() {
+    let passes = |filter, protocol, payload: &[u8]| passes(filter, V4, &v4(protocol, payload));
     let datagram = datagram(50000, 53, 11, b"abc");
-    assert!(stopped(udp::port(53), 17, &datagram));
-    assert!(stopped(udp::port(50000), 17, &datagram));
-    assert!(!stopped(udp::port(54), 17, &datagram));
-    assert!(!stopped(tcp::port(53), 17, &datagram));
+    assert!(passes(udp::port(53), 17, &datagram));
+    assert!(passes(udp::port(50000), 17, &datagram));
+    assert!(!passes(udp::port(54), 17, &datagram));
+    assert!(!passes(tcp::port(53), 17, &datagram));
     let segment = segment(0x10, &[], b"abc");
-    assert!(stopped(tcp::port(80), 6, &segment));
-    assert!(stopped(tcp::port(0xc000), 6, &segment));
-    assert!(!stopped(udp::port(80), 6, &segment));
+    assert!(passes(tcp::port(80), 6, &segment));
+    assert!(passes(tcp::port(0xc000), 6, &segment));
+    assert!(!passes(udp::port(80), 6, &segment));
 }
 
 #[test]
@@ -144,14 +136,14 @@ fn services_are_found_by_port() {
             original_len: data.len() as u32,
             data: &data,
         };
-        let mut last = None;
-        let mut engine = Engine::new(registry, Depth::default()).connections(None);
-        engine.process(&packet, |event| {
-            if let EventKind::Layer(layer) = event.kind {
-                last = Some(layer.protocol);
-            }
-        });
-        last.unwrap()
+        let mut mola = Mola::new(registry)
+            .on(PACKET, |last, packet| {
+                *last = packet.layers().last().map(|layer| layer.protocol);
+            })
+            .build(None)
+            .unwrap();
+        mola.process(&packet);
+        mola.finish().unwrap()
     };
     assert_eq!(last(17, &datagram(9, 53, 9, b"a")), LOW);
     assert_eq!(last(17, &datagram(5000, 9, 9, b"a")), HIGH);
@@ -169,7 +161,7 @@ const OPTIONS: &[u8] = &[
 
 #[test]
 fn tcp_fields_and_payload() {
-    let events = run_on(V4, full(), &v4(6, &segment(0x52, OPTIONS, b"abc")));
+    let events = run_on(V4, &v4(6, &segment(0x52, OPTIONS, b"abc")));
     assert_eq!(names(&events), ["ipv4", "tcp"]);
     assert_eq!(
         fields(layers(&events)[1]),
@@ -209,7 +201,7 @@ fn tcp_fields_and_payload() {
 #[test]
 fn tcp_options_that_cannot_be_right_hide_the_rest() {
     let mss = |options: &[u8]| {
-        let events = run_on(V4, full(), &v4(6, &segment(2, options, b"")));
+        let events = run_on(V4, &v4(6, &segment(2, options, b"")));
         layers(&events)[1].value(tcp::MSS).map(Value::into_owned)
     };
     assert_eq!(mss(&[1, 1, 1, 1, 2, 4, 0, 9]), Some(9u8.into()));
@@ -225,7 +217,7 @@ fn tcp_header_lengths() {
     let error = |offset| {
         let mut data = segment(2, &[], b"abc");
         data[12] = offset;
-        layers(&run_on(V4, full(), &v4(6, &data)))[1].error
+        layers(&run_on(V4, &v4(6, &data)))[1].error
     };
     assert!(matches!(error(0x40), Some(DissectError::Invalid(_))));
     assert_eq!(error(0x60), Some(DissectError::Truncated));
@@ -235,7 +227,7 @@ fn tcp_header_lengths() {
 #[test]
 fn icmp_echo() {
     let data = v4(1, &[8, 0, 0xab, 0xcd, 0, 7, 0, 9, b'h', b'i']);
-    let events = run_on(V4, full(), &data);
+    let events = run_on(V4, &data);
     assert_eq!(events.len(), 2);
     assert_eq!(
         fields(layers(&events)[1]),
@@ -260,7 +252,7 @@ fn icmp_errors_quote_the_packet_at_fault() {
         message.extend(&quote);
         v4(1, &message)
     };
-    let run = |kind, code| run_on(V4, full(), &error(kind, code));
+    let run = |kind, code| run_on(V4, &error(kind, code));
     let detail = |kind, code, id| layers(&run(kind, code))[1].value(id).map(Value::into_owned);
 
     assert_eq!(names(&run(11, 0)), ["ipv4", "icmp", "ipv4", "udp"]);
@@ -270,12 +262,9 @@ fn icmp_errors_quote_the_packet_at_fault() {
     let gateway = IpAddr::from(Ipv4Addr::new(10, 0, 5, 0xdc));
     assert_eq!(detail(5, 1, icmp::GATEWAY), Some(gateway.into()));
 
-    // A rule on the port covers errors about it.
-    let depth = Depth::default().rule(
-        udp::port(53),
-        Settings::new().level(udp::UDP, Level::Identify),
-    );
-    assert_eq!(names(&run_on(V4, depth, &error(3, 3))).len(), 4);
+    // A filter on the port covers errors about it.
+    assert!(passes(udp::port(53), V4, &error(3, 3)));
+    assert!(!passes(udp::port(54), V4, &error(3, 3)));
 }
 
 #[test]
@@ -286,13 +275,13 @@ fn extensions_after_a_quote_are_not_part_of_it() {
     message.extend([0x20, 0, 0, 0]);
     // Claims more than was quoted, as the original did.
     message[8 + 3] = 200;
-    let events = run_on(V4, full(), &v4(1, &message));
+    let events = run_on(V4, &v4(1, &message));
     assert_eq!(events.last(), Some(&no_dissector(56, 4)));
 }
 
 #[test]
 fn icmpv6_messages() {
-    let run = |message: &[u8]| run_on(V6, full(), &v6(58, message));
+    let run = |message: &[u8]| run_on(V6, &v6(58, message));
     let echo = run(&[128, 0, 0, 0, 0, 7, 0, 9]);
     assert_eq!(names(&echo), ["ipv6", "icmpv6"]);
     assert_eq!(layers(&echo)[1].value(icmpv6::ID), Some(7u8.into()));

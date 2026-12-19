@@ -2,7 +2,6 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use crate::Level;
 use crate::decode::Decoder;
 
 /// A protocol's identity, made from its stable, lowercase name, such as `tcp`.
@@ -85,7 +84,7 @@ pub struct FieldId {
     name: &'static str,
     decode: Decoder,
     position: Option<(u16, u16)>,
-    level: Level,
+    detail: bool,
 }
 
 impl FieldId {
@@ -98,7 +97,7 @@ impl FieldId {
             name,
             decode,
             position: None,
-            level: Level::Headers,
+            detail: false,
         }
     }
 
@@ -119,10 +118,10 @@ impl FieldId {
         }
     }
 
-    /// Makes this a finer detail, available only at [`Level::Full`].
+    /// Marks this as a finer detail, which a summary would leave out.
     pub const fn detail(self) -> Self {
         Self {
-            level: Level::Full,
+            detail: true,
             ..self
         }
     }
@@ -145,9 +144,9 @@ impl FieldId {
         }
     }
 
-    /// The lowest level at which the field is available.
-    pub const fn level(self) -> Level {
-        self.level
+    /// Whether this is a [`detail`](Self::detail), not a main header field.
+    pub const fn is_detail(self) -> bool {
+        self.detail
     }
 
     /// Whether the field belongs to this protocol.
@@ -262,12 +261,12 @@ mod tests {
     use crate::decode::{bytes, unsigned};
 
     #[test]
-    fn declarations_carry_position_and_level() {
+    fn declarations_carry_position_and_detail() {
         const UDP: ProtocolId = ProtocolId::new("udp");
         const LENGTH: FieldId = FieldId::new(UDP, "length", unsigned);
-        assert_eq!((LENGTH.position(), LENGTH.level()), (None, Level::Headers));
+        assert_eq!((LENGTH.position(), LENGTH.is_detail()), (None, false));
         const FIXED: FieldId = LENGTH.at(4..6).detail();
-        assert_eq!((FIXED.position(), FIXED.level()), (Some(4..6), Level::Full));
+        assert_eq!((FIXED.position(), FIXED.is_detail()), (Some(4..6), true));
         assert_eq!(FIXED, LENGTH);
         assert!(FIXED.is_of(UDP) && !FIXED.is_of(ProtocolId::new("tcp")));
     }

@@ -1,4 +1,4 @@
-//! Ethernet, VLAN and ARP, through the engine.
+//! Ethernet, VLAN and ARP, through `Mola`.
 
 mod common;
 
@@ -33,7 +33,7 @@ fn arp_over_stacked_vlans_with_padding() {
         ARP_REQUEST,
         &[0; 10],
     ]);
-    let events = run(full(), &data);
+    let events = run(&data);
     let [ethernet, outer, inner, arp] = layers(&events)[..] else {
         panic!("{events:?}");
     };
@@ -85,7 +85,7 @@ fn arp_over_stacked_vlans_with_padding() {
 #[test]
 fn a_length_in_place_of_a_type_excludes_padding() {
     let data = frame(&[&[0, 3], b"llc", &[0; 43]]);
-    let events = run(Depth::default(), &data);
+    let events = run(&data);
     let length = layers(&events)[0].value(ethernet::LENGTH);
     assert_eq!(length, Some(3u8.into()));
     let rest = EventKind::Undissected {
@@ -95,37 +95,33 @@ fn a_length_in_place_of_a_type_excludes_padding() {
     };
     assert_eq!(events[1], rest);
     // A capture that cut the payload short still yields what there is.
-    let events = run(Depth::default(), &data[..16]);
+    let events = run(&data[..16]);
     assert!(matches!(events[1], EventKind::Undissected { len: 2, .. }));
 }
 
 #[test]
 fn numbers_between_lengths_and_types_are_invalid() {
-    let events = run(Depth::default(), &frame(&[&[0x05, 0xdd], b"abc"]));
+    let events = run(&frame(&[&[0x05, 0xdd], b"abc"]));
     let error = layers(&events)[0].error;
     assert!(matches!(error, Some(DissectError::Invalid(_))));
 }
 
 #[test]
-fn rules_match_addresses_and_vlans() {
+fn filters_match_addresses_and_vlans() {
     let data = frame(&[&[0x81, 0, 0, 7, 0x08, 0x06], ARP_REQUEST]);
-    let level = |filter| {
-        let settings = Settings::new().level(arp::ARP, Level::Identify);
-        let events = run(Depth::default().rule(filter, settings), &data);
-        layers(&events)[2].level
-    };
+    let passes = |filter| passes(filter, LinkType::ETHERNET, &data);
     for matching in [ethernet::address(SRC), ethernet::address(DST), vlan::id(7)] {
-        assert_eq!(level(matching), Level::Identify);
+        assert!(passes(matching));
     }
     for other in [ethernet::address([9; 6]), vlan::id(8)] {
-        assert_eq!(level(other), Level::Headers);
+        assert!(!passes(other));
     }
 }
 
 #[test]
 fn arp_with_other_address_sizes_gives_bytes() {
     let message = [&[0, 1, 8, 0, 2, 1, 0, 2][..], b"mmpMMP"].concat();
-    let events = run(Depth::default(), &frame(&[&[8, 6], &message]));
+    let events = run(&frame(&[&[8, 6], &message]));
     let arp = layers(&events)[1];
     assert_eq!(arp.error, None);
     let value = |id| arp.value(id);
@@ -141,10 +137,11 @@ fn arp_addresses_are_typed_only_when_declared() {
         let mut message = ARP_REQUEST.to_vec();
         message[0..2].copy_from_slice(&hardware.to_be_bytes());
         message[2..4].copy_from_slice(&protocol.to_be_bytes());
-        let events = run(Depth::default(), &frame(&[&[8, 6], &message]));
+        let events = run(&frame(&[&[8, 6], &message]));
         let names: Vec<_> = layers(&events)[1]
             .fields()
             .iter()
+            .filter(|f| !f.id().is_detail())
             .map(|f| f.id().name())
             .collect();
         names[1..].to_vec()
@@ -174,7 +171,7 @@ fn arp_addresses_are_typed_only_when_declared() {
 fn every_cut_point_is_reported_and_never_panics() {
     let data = frame(&[&[0x81, 0, 0, 7, 0x08, 0x06], ARP_REQUEST]);
     for cut in 1..data.len() {
-        let events = run(full(), &data[..cut]);
+        let events = run(&data[..cut]);
         let layers = layers(&events);
         let last = layers.last().unwrap();
         // A cut exactly between two layers leaves nothing to complain about.

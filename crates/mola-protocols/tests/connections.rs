@@ -1,8 +1,11 @@
 //! Telling which connection each packet belongs to.
 
-use std::collections::HashMap;
+mod common;
+
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use common::{Event, EventKind, keep_connections};
 use mola_core::*;
 use mola_protocols::tcp;
 
@@ -80,37 +83,38 @@ fn packets(datas: &[(i64, Vec<u8>)]) -> Vec<Packet<'_>> {
         .collect()
 }
 
-fn engine() -> Engine {
-    Engine::new(mola_protocols::registry(), Depth::default())
+fn engine() -> Mola<Vec<Event>> {
+    limited(ConnectionLimits::default())
 }
 
-/// Connection events only, per packet number.
-fn run(engine: &mut Engine, packets: &[Packet<'_>]) -> Vec<(u64, EventKind<'static>)> {
-    let mut events = Vec::new();
-    let mut keep = |event: Event<'_>| {
-        if matches!(
-            event.kind,
-            EventKind::Connection(_) | EventKind::ConnectionEnded(_)
-        ) {
-            events.push((event.packet, event.into_owned().kind));
-        }
-    };
-    for packet in packets {
-        engine.process(packet, &mut keep);
-    }
-    events
+fn limited(limits: ConnectionLimits) -> Mola<Vec<Event>> {
+    let builder = keep_connections(Mola::new(mola_protocols::registry()));
+    builder.connection_limits(limits).build(Vec::new()).unwrap()
 }
 
-fn infos(events: &[(u64, EventKind<'static>)]) -> Vec<ConnectionInfo> {
-    let info = |(_, event): &(u64, EventKind<'static>)| match event {
+/// The events of these packets, per packet number.
+fn run(engine: &mut Mola<Vec<Event>>, packets: &[Packet<'_>]) -> Vec<(u64, EventKind)> {
+    packets.iter().for_each(|packet| engine.process(packet));
+    let events = std::mem::take(engine.state_mut());
+    events.into_iter().map(|e| (e.packet, e.kind)).collect()
+}
+
+/// Protocols and reasons of the connections that ended.
+fn ended(events: Vec<Event>) -> Vec<ConnectionEnd> {
+    let events: Vec<_> = events.into_iter().map(|e| (e.packet, e.kind)).collect();
+    ends(&events).into_iter().map(|(_, end)| end).collect()
+}
+
+fn infos(events: &[(u64, EventKind)]) -> Vec<ConnectionInfo> {
+    let info = |(_, event): &(u64, EventKind)| match event {
         EventKind::Connection(info) => Some(*info),
         _ => None,
     };
     events.iter().filter_map(info).collect()
 }
 
-fn ends(events: &[(u64, EventKind<'static>)]) -> Vec<(u64, ConnectionEnd)> {
-    let end = |(packet, event): &(u64, EventKind<'static>)| match event {
+fn ends(events: &[(u64, EventKind)]) -> Vec<(u64, ConnectionEnd)> {
+    let end = |(packet, event): &(u64, EventKind)| match event {
         EventKind::ConnectionEnded(end) => Some((*packet, *end)),
         _ => None,
     };
@@ -204,13 +208,10 @@ fn silent_connections_time_out_each_as_its_protocol_says() {
     let mut engine = engine();
     run(&mut engine, &packets(&datas));
     let mut after = |seconds: i64| {
-        let mut ended = Vec::new();
-        engine.tick(Timestamp::from_nanos(seconds * 1_000_000_000), |event| {
-            if let EventKind::ConnectionEnded(end) = event.kind {
-                ended.push((end.protocol.name(), end.reason));
-            }
-        });
-        ended
+        engine.tick(Timestamp::from_nanos(seconds * 1_000_000_000));
+        let ended = ended(std::mem::take(engine.state_mut()));
+        let summary = ended.iter().map(|e| (e.protocol.name(), e.reason));
+        summary.collect::<Vec<_>>()
     };
     assert_eq!(after(61), [("udp", EndReason::Timeout)]);
     assert!(after(299).is_empty());
@@ -237,13 +238,7 @@ fn finishing_reports_what_is_still_open() {
     ];
     let mut engine = engine();
     run(&mut engine, &packets(&datas));
-    let mut ended = Vec::new();
-    engine.finish(|event| {
-        if let EventKind::ConnectionEnded(end) = event.kind {
-            ended.push(end);
-        }
-    });
-    let summary: Vec<_> = ended
+    let summary: Vec<_> = ended(engine.finish())
         .iter()
         .map(|e| (e.protocol.name(), e.reason, e.packets, e.bytes))
         .collect();
@@ -254,7 +249,6 @@ fn finishing_reports_what_is_still_open() {
             ("udp", EndReason::Unfinished, [1, 1], [13, 15]),
         ]
     );
-    assert_eq!(engine.connection_stats().open, 0);
 }
 
 #[test]
@@ -263,7 +257,7 @@ fn the_oldest_makes_room_at_the_limit() {
         connections: 1,
         ..ConnectionLimits::default()
     };
-    let mut engine = engine().connections(Some(limits));
+    let mut engine = limited(limits);
     let datas = vec![(0, tcp_from(A, SYN, b"")), (1, udp_from(A, b"query"))];
     let events = run(&mut engine, &packets(&datas));
     let ends = ends(&events);
@@ -304,14 +298,6 @@ fn reassembled_datagrams_and_quotes() {
 }
 
 #[test]
-fn tracking_can_be_off() {
-    let datas = vec![(0, tcp_from(A, SYN, b""))];
-    let mut engine = engine().connections(None);
-    assert!(run(&mut engine, &packets(&datas)).is_empty());
-    assert_eq!(engine.connection_stats(), ConnectionStats::default());
-}
-
-#[test]
 fn workers_number_connections_apart() {
     let datas: Vec<_> = (0..200u16)
         .flat_map(|port| {
@@ -321,29 +307,21 @@ fn workers_number_connections_apart() {
         })
         .collect();
     let packets = packets(&datas);
-    let owners = std::sync::Mutex::new(HashMap::<ConnectionId, (usize, u32)>::new());
-    Parallel::new(mola_protocols::registry(), Depth::default())
+    let counts = Mola::new(mola_protocols::registry())
+        .on(CONNECTION_PACKET, |counts: &mut HashMap<_, _>, info| {
+            *counts.entry(info.id).or_insert(0) += 1;
+        })
+        .parallel()
+        .unwrap()
         .workers(4)
         .flow_keys(mola_protocols::flow_keys())
-        .run(packets.iter().copied(), |worker| {
-            let owners = &owners;
-            move |event: Event<'_>| {
-                if let EventKind::Connection(info) = event.kind {
-                    let mut owners = owners.lock().unwrap();
-                    let entry = owners.entry(info.id).or_insert((worker, 0));
-                    assert_eq!(entry.0, worker, "a connection on two workers");
-                    entry.1 += 1;
-                }
-            }
-        })
+        .run(packets.iter().copied(), |_| HashMap::new())
         .unwrap();
-    let owners = owners.into_inner().unwrap();
-    assert_eq!(
-        owners.len(),
-        200,
-        "one connection per port, numbers not shared"
-    );
-    assert!(owners.values().all(|(_, packets)| *packets == 2));
+    let connections: usize = counts.iter().map(HashMap::len).sum();
+    assert_eq!(connections, 200, "one per port");
+    let ids: HashSet<ConnectionId> = counts.iter().flat_map(HashMap::keys).copied().collect();
+    assert_eq!(ids.len(), 200, "numbers not shared");
+    assert!(counts.iter().flat_map(HashMap::values).all(|n| *n == 2));
 }
 
 #[test]
@@ -353,7 +331,7 @@ fn ids_are_stable_within_a_run_and_time_is_capture_time() {
         ..ConnectionLimits::default()
     };
     let datas = vec![(0, udp_from(A, b"q")), (5, udp_from(A, b"q"))];
-    let events = run(&mut engine().connections(Some(limits)), &packets(&datas));
+    let events = run(&mut limited(limits), &packets(&datas));
     let ends = ends(&events);
     assert_eq!(
         (ends.len(), ends[0].0, ends[0].1.reason),

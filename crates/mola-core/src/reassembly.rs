@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::{Discard, DiscardReason, FragmentKey, Piece, ProtocolId, Timestamp};
 
-/// How much an [`Engine`](crate::Engine) may hold while it puts fragmented
-/// payloads back together, and for how long.
+/// How much may be held while putting fragmented payloads back together, and
+/// for how long. Workers share it out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReassemblyLimits {
     /// Bytes held for incomplete payloads, in all. 4 MiB by default.
@@ -40,7 +40,7 @@ impl Default for ReassemblyLimits {
     }
 }
 
-/// What an engine's reassembly has done so far.
+/// What putting fragments together has done so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReassemblyStats {
     /// Incomplete payloads held now.

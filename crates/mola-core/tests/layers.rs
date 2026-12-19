@@ -1,4 +1,4 @@
-//! Drives the engine with toy protocols, through the public API only.
+//! Finds layers with toy protocols, through the public API only.
 
 use mola_core::*;
 
@@ -102,7 +102,14 @@ impl PacketDissector for Inner {
     }
 }
 
-fn run(depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
+/// What was found in a packet.
+#[derive(Debug, PartialEq)]
+enum Found {
+    Layer(Layer<'static>),
+    Rest(Undissected),
+}
+
+fn registry() -> Registry {
     let mut registry = Registry::new();
     registry
         .register(Outer)
@@ -110,96 +117,108 @@ fn run(depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
         .bind(Selector::LinkType(LinkType::ETHERNET), OUTER)
         .bind(Selector::Protocol(OUTER, 1), INNER)
         .bind(Selector::Protocol(OUTER, 2), OUTER);
-    let packet = Packet {
+    registry
+}
+
+fn mola() -> Builder<Vec<Found>> {
+    let keep = |found: &mut Vec<Found>, layer: &mut Notice<'_, Layer<'_>>| {
+        assert_eq!(layer.packet, 7);
+        found.push(Found::Layer(layer.what.clone().into_owned()));
+    };
+    Mola::new(registry())
+        .on(OnLayer::new(OUTER), keep)
+        .on(OnLayer::new(INNER), keep)
+        .on(UNDISSECTED, |found, rest| {
+            found.push(Found::Rest(rest.what))
+        })
+}
+
+fn run_with<S>(builder: Builder<S>, state: S, data: &[u8]) -> S {
+    let mut mola = builder.build(state).unwrap();
+    mola.process(&Packet {
         number: 7,
         timestamp: None,
         link_type: LinkType::ETHERNET,
         interface: 0,
         original_len: data.len() as u32,
         data,
-    };
-    let mut events = Vec::new();
-    Engine::new(registry, depth).process(&packet, |e| {
-        assert_eq!(e.packet, 7);
-        events.push(e.into_owned().kind);
     });
-    events
+    mola.finish()
 }
 
-fn layer<'a>(event: &'a EventKind<'a>) -> &'a Layer<'a> {
-    match event {
-        EventKind::Layer(layer) => layer,
+fn run(data: &[u8]) -> Vec<Found> {
+    run_with(mola(), Vec::new(), data)
+}
+
+fn layer(found: &Found) -> &Layer<'static> {
+    match found {
+        Found::Layer(layer) => layer,
         other => panic!("expected a layer, got {other:?}"),
     }
 }
 
-fn protocols(events: &[EventKind<'_>]) -> Vec<ProtocolId> {
-    events.iter().map(|e| layer(e).protocol).collect()
+fn protocols(found: &[Found]) -> Vec<ProtocolId> {
+    found.iter().map(|f| layer(f).protocol).collect()
 }
 
 #[test]
 fn follows_selectors_and_reports_positions() {
-    let events = run(Depth::default(), b"\x05\x06\x01hello");
+    let events = run(b"\x05\x06\x01hello");
     assert_eq!(protocols(&events), [OUTER, INNER]);
     let (outer, inner) = (layer(&events[0]), layer(&events[1]));
     assert_eq!((outer.offset, outer.len), (0, 8));
     assert_eq!((inner.offset, inner.len), (3, 5));
     let port = outer.field(SOURCE).unwrap();
     assert_eq!((port.value(), port.range()), (5u8.into(), 0..1));
-    assert_eq!(outer.field(SELECTOR), None, "a detail needs Level::Full");
+    assert_eq!(outer.value(SELECTOR), Some(1u8.into()));
     let text = inner.field(TEXT).unwrap();
     assert_eq!((text.value(), text.range()), ("hello".into(), 3..8));
 }
 
 #[test]
 fn probes_when_no_selector_is_bound() {
-    let events = run(Depth::default(), b"\x05\x06\x07ink");
+    let events = run(b"\x05\x06\x07ink");
     assert_eq!(protocols(&events), [OUTER, INNER]);
 }
 
 #[test]
 fn reports_bytes_nobody_claims() {
-    let events = run(Depth::default(), b"\x05\x06\x07xyz");
+    let events = run(b"\x05\x06\x07xyz");
     assert_eq!(
         events[1],
-        EventKind::Undissected {
+        Found::Rest(Undissected {
             reason: UndissectedReason::NoDissector,
             offset: 3,
             len: 3
-        }
+        })
     );
 }
 
 #[test]
-fn levels_control_fields_and_traversal() {
-    let at = |outer| {
-        let settings = Settings::new().level(OUTER, outer);
-        run(Depth::new(settings), b"\x05\x06\x01hello")
+fn payloads_can_be_left_alone() {
+    let data = b"\x05\x06\x01hello";
+    let found = run_with(mola().stop_after([OUTER]), Vec::new(), data);
+    assert_eq!(protocols(&found), [OUTER], "and nothing left over");
+
+    let count = |builder: Builder<usize>| {
+        let builder = builder.on(PACKET, |count, packet| *count += packet.layers().count());
+        run_with(builder, 0, data)
     };
-    assert!(at(Level::Skip).is_empty());
-    let identify = at(Level::Identify);
-    assert_eq!(protocols(&identify), [OUTER, INNER]);
-    assert!(layer(&identify[0]).fields().is_empty());
-    assert_eq!(layer(&at(Level::Full)[0]).fields().len(), 3);
-}
+    assert_eq!(count(Mola::new(registry())), 2);
+    assert_eq!(count(Mola::new(registry()).stop_after([OUTER])), 1);
+    // A filter sees no further either.
+    let inside = || Mola::new(registry()).filter(Filter::Field(LAST, b'o'.into()));
+    assert_eq!(count(inside()), 2);
+    assert_eq!(count(inside().stop_after([OUTER])), 0);
 
-#[test]
-fn a_key_rule_can_lift_a_stop_even_when_fields_are_not_reported() {
-    let settings = Settings::new().default_level(Level::Identify);
-    let depth = Depth::new(settings.stop_after([OUTER])).rule(
-        Filter::Field(DESTINATION, 6u16.into()),
-        Settings::new().stop_after([]),
-    );
-    let other = run(depth.clone(), b"\x05\x07\x01hello");
-    assert_eq!(protocols(&other), [OUTER]);
-    let matching = run(depth, b"\x05\x06\x01hello");
-    assert_eq!(protocols(&matching), [OUTER, INNER]);
+    let elsewhere = ProtocolId::new("elsewhere");
+    let refused = mola().stop_after([elsewhere]).build(Vec::new()).err();
+    assert_eq!(refused, Some(BuildError::UnknownProtocol(elsewhere)));
 }
 
 #[test]
 fn fields_that_fit_survive_an_error() {
-    let depth = Depth::new(Settings::new().default_level(Level::Full));
-    let events = run(depth, b"\x05\x06");
+    let events = run(b"\x05\x06");
     let outer = layer(&events[0]);
     assert_eq!(outer.error, Some(DissectError::Truncated));
     let ids: Vec<_> = outer.fields().iter().map(Field::id).collect();
@@ -208,7 +227,7 @@ fn fields_that_fit_survive_an_error() {
 
 #[test]
 fn ranges_out_of_bounds_do_not_panic() {
-    let events = run(Depth::default(), b"\x05\x06\x01!");
+    let events = run(b"\x05\x06\x01!");
     let inner = layer(&events[1]);
     assert_eq!(inner.error, Some(DissectError::Truncated));
     assert_eq!(inner.field(OVERRUN), None);
@@ -217,41 +236,25 @@ fn ranges_out_of_bounds_do_not_panic() {
 
 #[test]
 fn nesting_is_bounded() {
-    let events = run(Depth::default(), &[2; 3 * (MAX_LAYERS + 5)]);
+    let events = run(&[2; 3 * (MAX_LAYERS + 5)]);
     assert_eq!(events.len(), MAX_LAYERS + 1);
     assert!(matches!(
         events[MAX_LAYERS],
-        EventKind::Undissected {
+        Found::Rest(Undissected {
             reason: UndissectedReason::LayerLimit,
             ..
-        }
+        })
     ));
 }
 
 #[test]
-fn rules_on_an_outer_layer_hold_inside_a_tunnel() {
-    let depth = Depth::default().rule(
-        Filter::Field(DESTINATION, 6u16.into()),
-        Settings::new().level(INNER, Level::Full),
-    );
-    let events = run(depth.clone(), b"\x05\x06\x02\x07\x08\x01hello");
-    assert_eq!(protocols(&events), [OUTER, OUTER, INNER]);
-    assert_eq!(layer(&events[2]).level, Level::Full);
-    // Without the outer match, the rule does not apply.
-    let events = run(depth, b"\x05\x09\x02\x07\x08\x01hello");
-    assert_eq!(layer(&events[2]).level, Level::Headers);
-}
-
-#[test]
-fn keys_without_a_fixed_position_work_in_rules() {
-    let depth = Depth::default().rule(
-        Filter::Field(LAST, b'x'.into()),
-        Settings::new().stop_after([INNER]),
-    );
-    assert_eq!(run(depth.clone(), b"\x05\x06\x01>abx").len(), 2);
-    let events = run(depth, b"\x05\x06\x01>aby");
-    assert_eq!(events.len(), 3, "the rest is reported as undissected");
-    assert_eq!(layer(&events[1]).value(LAST), Some(b'y'.into()));
+fn filters_can_use_keys_without_a_fixed_position() {
+    let count = |data: &[u8]| {
+        let builder = mola().filter(Filter::Field(LAST, b'x'.into()));
+        run_with(builder, Vec::new(), data).len()
+    };
+    assert_eq!(count(b"\x05\x06\x01>abx"), 3);
+    assert_eq!(count(b"\x05\x06\x01>aby"), 0);
 }
 
 #[test]
@@ -264,37 +267,17 @@ fn fields_of_another_protocol_are_not_read() {
     assert_eq!(registry.fields(INNER), None);
 
     let elsewhere = FieldId::new(INNER, "first", decode::unsigned).at(0..1);
-    let packet = Packet {
-        number: 1,
-        timestamp: None,
-        link_type: LinkType::ETHERNET,
-        interface: 0,
-        original_len: 3,
-        data: &[5, 6, 7],
-    };
-    Engine::new(registry, Depth::default()).process(&packet, |event| {
-        assert_eq!(layer(&event.kind).value(SOURCE), Some(5u8.into()));
-        assert_eq!(layer(&event.kind).value(elsewhere), None);
-    });
+    let found = run(b"\x05\x06\x07");
+    assert_eq!(layer(&found[0]).value(SOURCE), Some(5u8.into()));
+    assert_eq!(layer(&found[0]).value(elsewhere), None);
 }
 
 #[test]
-#[should_panic(expected = "`selector`, which is not a key")]
-fn a_rule_that_could_never_match_is_refused() {
+fn a_filter_that_could_never_match_is_refused() {
     let selector = Filter::Field(SELECTOR, 1u8.into());
-    let filter = Filter::Any(vec![
-        Filter::Field(SOURCE, 5u8.into()),
-        Filter::Not(Box::new(selector)),
-    ]);
-    run(Depth::default().rule(filter, Settings::new()), b"\x05");
-}
-
-#[test]
-fn rules_on_unregistered_protocols_are_accepted() {
-    let elsewhere = FieldId::new(ProtocolId::new("elsewhere"), "port", decode::unsigned);
-    let filter = Filter::Field(elsewhere, 1u8.into());
-    let depth = Depth::default().rule(filter, Settings::new().stop_after([OUTER]));
-    assert_eq!(run(depth, b"\x05\x06\x01ab").len(), 2);
+    let filter = Filter::Field(SOURCE, 5u8.into()).or(selector.not());
+    let refused = mola().filter(filter).build(Vec::new()).err();
+    assert_eq!(refused, Some(BuildError::NotAKey(SELECTOR)));
 }
 
 /// Registers a protocol that has nothing but these tables.

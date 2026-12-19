@@ -1,4 +1,4 @@
-//! IPv4, IPv6 and extension headers, through the engine.
+//! IPv4, IPv6 and extension headers, through `Mola`.
 
 mod common;
 
@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv6Addr};
 
 use common::*;
 use mola_core::*;
-use mola_protocols::{ip, ipv4, ipv6, ipv6_ext};
+use mola_protocols::{ip, ipv4, ipv6_ext};
 
 /// A protocol number reserved for experiments, so nothing dissects it.
 const UNUSED: u8 = 253;
@@ -42,7 +42,7 @@ fn v4_address(last: u8) -> IpAddr {
     [10, 0, 0, last].into()
 }
 
-fn undissected(reason: UndissectedReason, offset: usize, len: usize) -> EventKind<'static> {
+fn undissected(reason: UndissectedReason, offset: usize, len: usize) -> EventKind {
     EventKind::Undissected {
         reason,
         offset,
@@ -54,7 +54,7 @@ fn undissected(reason: UndissectedReason, offset: usize, len: usize) -> EventKin
 fn ipv4_fields_and_payload_without_padding() {
     let mut data = v4(UNUSED, 0x4000, &[1, 1, 1, 0], b"payload");
     data.extend([0; 9]);
-    let events = run_on(LinkType::IPV4, full(), &data);
+    let events = run_on(LinkType::IPV4, &data);
     assert_eq!(
         fields(layers(&events)[0]),
         [
@@ -86,7 +86,7 @@ fn ipv4_lengths_that_cannot_be_right() {
     let error = |change: fn(&mut Vec<u8>)| {
         let mut data = v4(UNUSED, 0, &[], b"payload");
         change(&mut data);
-        layers(&run_on(LinkType::IPV4, full(), &data))[0].error
+        layers(&run_on(LinkType::IPV4, &data))[0].error
     };
     let invalid = |error| matches!(error, Some(DissectError::Invalid(_)));
     assert!(invalid(error(|d| d[0] = 0x55)), "version");
@@ -100,21 +100,15 @@ fn ipv4_lengths_that_cannot_be_right() {
 }
 
 #[test]
-fn without_reassembly_only_the_first_fragment_is_analyzed_further() {
+fn fragments_are_left_until_whole() {
     const MORE: u16 = 0x2000;
-    let last =
-        |fragment| run_apart(LinkType::IPV4, full(), &v4(UNUSED, fragment, &[], b"part")).remove(1);
-    let no_dissector = undissected(UndissectedReason::NoDissector, 20, 4);
+    let last = |fragment| run_on(LinkType::IPV4, &v4(UNUSED, fragment, &[], b"part")).remove(1);
     let fragment = undissected(UndissectedReason::Fragment, 20, 4);
-    assert_eq!(last(MORE), no_dissector);
-    assert_eq!(last(MORE | 1), fragment);
-    assert_eq!(last(185), fragment);
+    for flags_and_offset in [MORE, MORE | 1, 185] {
+        assert_eq!(last(flags_and_offset), fragment);
+    }
 
-    let events = run_on(
-        LinkType::IPV4,
-        full(),
-        &v4(UNUSED, MORE | 185, &[], b"part"),
-    );
+    let events = run_on(LinkType::IPV4, &v4(UNUSED, MORE | 185, &[], b"part"));
     let offset = layers(&events)[0].value(ipv4::FRAGMENT_OFFSET);
     assert_eq!(offset, Some(1480u16.into()));
 
@@ -124,17 +118,41 @@ fn without_reassembly_only_the_first_fragment_is_analyzed_further() {
         header.extend(offset_and_more.to_be_bytes());
         header.extend([0, 0, 0, 9]);
         header.extend(b"part");
-        run_apart(LinkType::IPV6, full(), &v6(44, &header)).remove(2)
+        run_on(LinkType::IPV6, &v6(44, &header)).remove(2)
     };
-    assert_eq!(last(1), undissected(UndissectedReason::NoDissector, 48, 4));
-    assert_eq!(last(8), undissected(UndissectedReason::Fragment, 48, 4));
+    for offset_and_more in [1, 8] {
+        let fragment = undissected(UndissectedReason::Fragment, 48, 4);
+        assert_eq!(last(offset_and_more), fragment);
+    }
+}
+
+#[test]
+fn a_packet_alone_shows_what_its_first_fragment_starts_with() {
+    let count = |fragment| {
+        let data = v4(4, fragment, &[], &v4(UNUSED, 0, &[], b"part"));
+        let mut mola = Mola::new(mola_protocols::registry())
+            .on(PACKET, |count, packet| *count = packet.layers().count())
+            .build(0)
+            .unwrap();
+        mola.process(&Packet {
+            number: 1,
+            timestamp: None,
+            link_type: LinkType::IPV4,
+            interface: 0,
+            original_len: data.len() as u32,
+            data: &data,
+        });
+        mola.finish()
+    };
+    assert_eq!(count(0x2000), 2);
+    assert_eq!(count(0x2001), 1, "the middle of something");
 }
 
 #[test]
 fn ipv6_fields() {
     let mut data = v6(UNUSED, b"payload");
     data.extend([0; 9]);
-    let events = run_on(LinkType::IPV6, full(), &data);
+    let events = run_on(LinkType::IPV6, &data);
     assert_eq!(
         fields(layers(&events)[0]),
         [
@@ -170,7 +188,7 @@ fn extensions(last: u8) -> Vec<u8> {
 fn ipv6_extension_headers_are_followed() {
     let mut payload = extensions(UNUSED);
     payload.extend(b"payload");
-    let events = run_on(LinkType::IPV6, full(), &v6(0, &payload));
+    let events = run_on(LinkType::IPV6, &v6(0, &payload));
     assert_eq!(
         names(&events),
         [
@@ -212,38 +230,32 @@ fn ipv6_extension_headers_are_followed() {
 fn no_next_header_ends_the_packet() {
     let mut payload = extensions(59);
     payload.extend(b"ignored");
-    let events = run_on(LinkType::IPV6, full(), &v6(0, &payload));
+    let events = run_on(LinkType::IPV6, &v6(0, &payload));
     assert_eq!(events.len(), 5, "{events:?}");
 }
 
 #[test]
 fn raw_captures_tell_the_version_from_the_data() {
-    let first = |data: &[u8]| run_on(LinkType::RAW_IP, full(), data).remove(0);
+    let first = |data: &[u8]| run_on(LinkType::RAW_IP, data).remove(0);
     let name = |event| names(&[event]).first().copied();
     assert_eq!(name(first(&v4(UNUSED, 0, &[], b""))), Some("ipv4"));
     assert_eq!(name(first(&v6(UNUSED, b""))), Some("ipv6"));
     assert_eq!(name(first(&[0x50; 40])), None);
     // Nowhere else is that enough to go by.
-    let events = run_on(LinkType(999), full(), &v4(UNUSED, 0, &[], b""));
+    let events = run_on(LinkType(999), &v4(UNUSED, 0, &[], b""));
     assert_eq!(names(&events), [""; 0]);
 }
 
 #[test]
-fn address_rules_match_either_end_of_any_nested_packet() {
+fn address_filters_match_either_end_of_any_nested_packet() {
     let data = v4(41, 0, &[], &v6(4, &v4(UNUSED, 0, &[], b"payload")));
-    let stopped = |address: IpAddr| {
-        let depth = Depth::default().rule(
-            ip::address(address),
-            Settings::new().stop_after([ipv6::IPV6]),
-        );
-        names(&run_on(LinkType::IPV4, depth, &data)) == ["ipv4", "ipv6"]
-    };
-    assert!(stopped(v4_address(1)));
-    assert!(stopped(v4_address(2)));
-    assert!(stopped(v6_address(1).into()));
-    assert!(stopped(v6_address(2).into()));
-    assert!(!stopped(v4_address(3)));
-    assert!(!stopped(v6_address(3).into()));
+    let passes = |address: IpAddr| passes(ip::address(address), LinkType::IPV4, &data);
+    assert!(passes(v4_address(1)));
+    assert!(passes(v4_address(2)));
+    assert!(passes(v6_address(1).into()));
+    assert!(passes(v6_address(2).into()));
+    assert!(!passes(v4_address(3)));
+    assert!(!passes(v6_address(3).into()));
 }
 
 #[test]

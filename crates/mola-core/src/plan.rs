@@ -59,6 +59,8 @@ pub(crate) struct Plan {
     pub track: Set,
     /// Whether stream events matter.
     pub streams: bool,
+    /// Protocols whose payload is left alone.
+    pub stop: Set,
     /// Whether packets must be analyzed to the end.
     pub all: bool,
 }
@@ -71,6 +73,8 @@ pub(crate) struct Needs {
     pub events: Vec<EventId>,
     pub connections: bool,
     pub streams: bool,
+    /// Protocols whose payload is left alone.
+    pub stop: Vec<ProtocolId>,
     pub all: bool,
 }
 
@@ -81,7 +85,17 @@ impl Plan {
         needs: &Needs,
     ) -> Result<Self, BuildError> {
         let count = registry.entries().len();
-        let followers: Vec<_> = (0..count).map(|i| registry.followers(i)).collect();
+        let mut stop = vec![false; count].into_boxed_slice();
+        for protocol in &needs.stop {
+            let index = registry.index(*protocol);
+            stop[index.ok_or(BuildError::UnknownProtocol(*protocol))?] = true;
+        }
+        let followers: Vec<_> = (0..count)
+            .map(|i| match stop[i] {
+                true => Vec::new(),
+                false => registry.followers(i),
+            })
+            .collect();
         let after: Box<[Set]> = (0..count)
             .map(|from| {
                 let mut seen = vec![false; count].into_boxed_slice();
@@ -144,6 +158,7 @@ impl Plan {
             wanted_from,
             track,
             streams: needs.streams,
+            stop,
             all: needs.all,
         })
     }

@@ -1,7 +1,7 @@
 //! Built-in protocol dissectors, implemented on the traits in `mola-core`.
 //!
 //! Each module has the protocol's identifier, its fields, its dissector, and
-//! shorthands for depth rules.
+//! shorthands for filters.
 
 pub mod arp;
 pub mod ethernet;

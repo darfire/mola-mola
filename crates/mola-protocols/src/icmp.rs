@@ -1,8 +1,8 @@
 //! The Internet Control Message Protocol, for IPv4.
 //!
 //! An error message quotes the start of the packet that caused it, which shows
-//! up as further layers. [`Depth`](mola_core::Depth) rules see those too, so
-//! that a rule on an address or port also covers the errors about it. Quotes are
+//! up as further layers. A [`Filter`](mola_core::Filter) sees those too, so
+//! that one on an address or port also covers the errors about it. Quotes are
 //! often cut short, so errors in those layers are normal.
 
 use mola_core::{

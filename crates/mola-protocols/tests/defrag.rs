@@ -1,4 +1,4 @@
-//! Putting IPv4 and IPv6 fragments back together, through the engine.
+//! Putting IPv4 and IPv6 fragments back together, through `Mola`.
 
 #![allow(unsafe_code)] // Counting allocations takes a custom allocator.
 
@@ -8,7 +8,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::time::Duration;
 
-use common::{full, layers, names};
+use common::{Event, EventKind, keep_layers, layers, names};
 use mola_core::*;
 use mola_protocols::{ipv4, udp};
 
@@ -90,13 +90,13 @@ fn pieces<'a>(
         .map(move |(start, end)| (start, end < payload.len(), &payload[start..end]))
 }
 
-fn engine() -> Engine {
-    Engine::new(mola_protocols::registry(), full()).connections(None)
+fn engine() -> Mola<Vec<Event>> {
+    let builder = keep_layers(mola_protocols::registry());
+    builder.build(Vec::new()).unwrap()
 }
 
 /// Analyzes packets in turn, one second apart, and returns all events.
-fn run(engine: &mut Engine, link_type: LinkType, packets: &[Vec<u8>]) -> Vec<Event<'static>> {
-    let mut events = Vec::new();
+fn run(engine: &mut Mola<Vec<Event>>, link_type: LinkType, packets: &[Vec<u8>]) -> Vec<Event> {
     for (i, data) in packets.iter().enumerate() {
         let packet = Packet {
             number: i as u64 + 1,
@@ -106,18 +106,18 @@ fn run(engine: &mut Engine, link_type: LinkType, packets: &[Vec<u8>]) -> Vec<Eve
             original_len: data.len() as u32,
             data,
         };
-        engine.process(&packet, |event| events.push(event.into_owned()));
+        engine.process(&packet);
     }
-    events
+    std::mem::take(engine.state_mut())
 }
 
-fn kinds(events: &[Event<'static>]) -> Vec<EventKind<'static>> {
+fn kinds(events: &[Event]) -> Vec<EventKind> {
     events.iter().map(|e| e.kind.clone()).collect()
 }
 
 /// The layers found in reassembled payloads.
-fn reassembled(events: &[Event<'static>]) -> Vec<EventKind<'static>> {
-    let inside = |e: &&Event<'static>| matches!(e.origin, Origin::Reassembled(_));
+fn reassembled(events: &[Event]) -> Vec<EventKind> {
+    let inside = |e: &&Event| matches!(e.origin, Origin::Reassembled(_));
     events
         .iter()
         .filter(inside)
@@ -125,8 +125,8 @@ fn reassembled(events: &[Event<'static>]) -> Vec<EventKind<'static>> {
         .collect()
 }
 
-fn discards(events: &[Event<'static>]) -> Vec<DiscardReason> {
-    let reason = |e: &Event<'static>| match e.kind {
+fn discards(events: &[Event]) -> Vec<DiscardReason> {
+    let reason = |e: &Event| match e.kind {
         EventKind::Discarded(discard) => Some(discard.reason),
         _ => None,
     };
@@ -151,7 +151,7 @@ fn ipv4_fragments_in_any_order_are_put_together() {
         };
         assert_eq!(inside[1], rest);
         // Every fragment is still reported as one.
-        let fragment = |e: &EventKind<'_>| {
+        let fragment = |e: &EventKind| {
             matches!(
                 e,
                 EventKind::Undissected {
@@ -211,7 +211,7 @@ fn ipv6_fragments_are_put_together() {
         layers(&inside)[0].value(udp::SRC_PORT),
         Some(50000u16.into())
     );
-    assert_eq!(engine().reassembly_stats(), ReassemblyStats::default());
+    assert_eq!(engine().fragment_stats(), ReassemblyStats::default());
 }
 
 #[test]
@@ -245,7 +245,7 @@ fn conflicting_fragments_are_refused() {
     let events = run(&mut engine, LinkType::IPV4, &packets);
     assert_eq!(discards(&events), [DiscardReason::Conflict]);
     assert!(reassembled(&events).is_empty());
-    assert_eq!(engine.reassembly_stats().conflicts, 1);
+    assert_eq!(engine.fragment_stats().conflicts, 1);
 }
 
 #[test]
@@ -291,12 +291,9 @@ fn missing_fragments_time_out() {
     // Time also passes without packets.
     let mut engine = self::engine();
     run(&mut engine, LinkType::IPV4, &[fragments[0].clone()]);
-    let mut ticked = Vec::new();
-    engine.tick(Timestamp::from_nanos(31_000_000_000), |e| {
-        ticked.push(e.into_owned())
-    });
-    assert_eq!(discards(&ticked), [DiscardReason::Timeout]);
-    assert_eq!(engine.reassembly_stats().open, 0);
+    engine.tick(Timestamp::from_nanos(31_000_000_000));
+    assert_eq!(discards(engine.state()), [DiscardReason::Timeout]);
+    assert_eq!(engine.fragment_stats().open, 0);
 }
 
 #[test]
@@ -314,16 +311,14 @@ fn ipv6_waits_longer_than_ipv4() {
                 original_len: data.len() as u32,
                 data,
             };
-            engine.process(&packet, |_| {});
+            engine.process(&packet);
         }
-        let mut gone = Vec::new();
-        let now = Timestamp::from_nanos(seconds * 1_000_000_000);
-        engine.tick(now, |e| {
-            if let EventKind::Discarded(discard) = e.kind {
-                gone.push(discard.protocol.name());
-            }
-        });
-        gone
+        engine.tick(Timestamp::from_nanos(seconds * 1_000_000_000));
+        let gone = |e: &Event| match e.kind {
+            EventKind::Discarded(discard) => Some(discard.protocol.name()),
+            _ => None,
+        };
+        engine.state().iter().filter_map(gone).collect::<Vec<_>>()
     };
     assert_eq!(timed_out(31), ["ipv4"]);
     assert_eq!(timed_out(61), ["ipv4", "ipv6_fragment"]);
@@ -338,21 +333,22 @@ fn limits_are_settings() {
     };
     let a = v4_fragments(7, &datagram(), &[16]);
     let b = v4_fragments(8, &datagram(), &[16]);
-    let mut engine = engine().reassembly(Some(limits));
+    let builder = keep_layers(mola_protocols::registry()).fragment_limits(limits);
+    let mut engine = builder.build(Vec::new()).unwrap();
     let events = run(&mut engine, LinkType::IPV4, &[a[0].clone(), b[0].clone()]);
     assert_eq!(discards(&events), [DiscardReason::Evicted]);
-    let stats = engine.reassembly_stats();
+    let stats = engine.fragment_stats();
     assert_eq!((stats.open, stats.bytes_held, stats.evicted), (1, 16, 1));
 }
 
 #[test]
 fn stopping_below_the_payload_skips_reassembly() {
     let fragments = v4_fragments(7, &datagram(), &[16]);
-    let depth = Depth::new(Settings::new().stop_after([ipv4::IPV4]));
-    let mut engine = Engine::new(mola_protocols::registry(), depth);
+    let builder = keep_layers(mola_protocols::registry()).stop_after([ipv4::IPV4]);
+    let mut engine = builder.build(Vec::new()).unwrap();
     let events = run(&mut engine, LinkType::IPV4, &fragments);
-    assert!(reassembled(&events).is_empty());
-    assert_eq!(engine.reassembly_stats(), ReassemblyStats::default());
+    assert_eq!(events.len(), 2, "a layer each, and nothing left over");
+    assert_eq!(engine.fragment_stats(), ReassemblyStats::default());
 }
 
 #[test]
@@ -364,7 +360,7 @@ fn fragments_cut_short_by_the_capture_are_left_apart() {
     assert!(reassembled(&events).is_empty());
     assert!(discards(&events).is_empty());
     assert_eq!(
-        engine.reassembly_stats().open,
+        engine.fragment_stats().open,
         1,
         "still waiting for the whole last piece"
     );
@@ -372,14 +368,16 @@ fn fragments_cut_short_by_the_capture_are_left_apart() {
 
 #[test]
 fn reassembly_allocates_nothing_once_warmed_up() {
-    let mut engine = engine();
+    let mut mola = Mola::new(mola_protocols::registry())
+        .on(udp::LAYER, |count, _| *count += 1)
+        .build(0)
+        .unwrap();
     let mut sets = Vec::new();
     for id in 0..50u16 {
         sets.push(v4_fragments(id, &datagram(), &[16, 32]));
         sets.push(v6_fragments(u32::from(id), &datagram(), &[24]));
     }
-    let mut count = 0;
-    let mut round = |engine: &mut Engine| {
+    let round = |mola: &mut Mola<i32>| {
         let before = ALLOCATIONS.get();
         for set in &sets {
             let link_type = if set[0][0] >> 4 == 4 {
@@ -396,16 +394,12 @@ fn reassembly_allocates_nothing_once_warmed_up() {
                     original_len: data.len() as u32,
                     data,
                 };
-                engine.process(&packet, |event| {
-                    if let EventKind::Layer(layer) = &event.kind {
-                        count += usize::from(layer.protocol == udp::UDP);
-                    }
-                });
+                mola.process(&packet);
             }
         }
         ALLOCATIONS.get() - before
     };
-    round(&mut engine);
-    assert_eq!(round(&mut engine), 0);
-    assert_eq!(count, 200);
+    round(&mut mola);
+    assert_eq!(round(&mut mola), 0);
+    assert_eq!(mola.finish(), 200);
 }

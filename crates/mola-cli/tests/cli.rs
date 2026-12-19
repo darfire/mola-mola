@@ -200,7 +200,7 @@ fn several_workers_print_the_same_in_packet_order() {
 }
 
 #[test]
-fn depth_can_be_chosen() {
+fn payloads_can_be_left_alone() {
     let file = file("query-depth.pcap", &query());
     let line = |args: &[&str]| mola(args, Some(&file)).1;
     let stopped = line(&["--stop-after", "vlan,ipv4"]);
@@ -210,28 +210,13 @@ fn depth_can_be_chosen() {
             .ends_with("ipv4(src=10.0.0.1 dst=10.0.0.2)"),
         "{stopped}"
     );
-    let identified = line(&["--level", "udp=identify"]);
-    assert!(identified.contains("  udp  +3 bytes"), "{identified}");
-    let skipped = line(&["--level", "ipv4=skip"]);
-    assert!(
-        skipped.trim_end().ends_with("dst=ff:ff:ff:ff:ff:ff)"),
-        "{skipped}"
-    );
 }
 
 #[test]
-fn unknown_protocols_and_levels_exit_with_2() {
+fn unknown_protocols_exit_with_2() {
     let file = file("query-wrong.pcap", &query());
-    for args in [
-        &["--stop-after", "nope"][..],
-        &["--level", "nope=full"],
-        &["--level", "udp=deep"],
-        &["--level", "udp"],
-    ] {
-        let (code, out, err) = mola(args, Some(&file));
-        assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
-    }
-    let (_, _, err) = mola(&["--stop-after", "nope"], Some(&file));
+    let (code, out, err) = mola(&["--stop-after", "nope"], Some(&file));
+    assert_eq!((code, out.as_str()), (Some(2), ""));
     assert!(err.contains("known: ethernet,"), "{err}");
 }
 
@@ -249,7 +234,14 @@ fn bench_reports_every_mode() {
     let file = file("bench.pcap", &capture());
     let (code, out, _) = mola(&["bench", "--json", "--time", "0.01"], Some(&file));
     assert_eq!(code, Some(0));
-    let modes = ["capture", "layers", "fields", "values"];
+    let modes = [
+        "capture",
+        "layers",
+        "fields",
+        "values",
+        "connections",
+        "streams",
+    ];
     assert_eq!(out.lines().count(), modes.len());
     for (line, mode) in out.lines().zip(modes) {
         let start = format!("{{\"mode\":\"{mode}\",\"packets\":2,\"bytes\":6,");

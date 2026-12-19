@@ -11,7 +11,8 @@ use crate::{
     Timestamp,
 };
 
-/// How many connections an [`Engine`](crate::Engine) keeps track of.
+/// How many connections to keep track of. Workers share out the number of
+/// connections and the memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionLimits {
     /// Connections at once; the one silent longest makes room for a new one.
@@ -43,7 +44,7 @@ impl Default for ConnectionLimits {
     }
 }
 
-/// What an engine's connection tracking has done so far.
+/// What connection tracking has done so far.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConnectionStats {
     /// Connections open now.
@@ -278,7 +279,7 @@ impl Tracker {
     }
 
     /// Numbers connections `first`, `first + step`, and so on, so that several
-    /// engines never share a number.
+    /// workers never share a number.
     pub fn number_from(&mut self, first: u64, step: u64) {
         self.next_id = first;
         self.id_step = step.max(1);

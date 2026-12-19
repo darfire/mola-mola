@@ -9,8 +9,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
 use mola_core::{
-    Depth, Discard, Engine, Event, EventKind, Field, Layer, Level, Origin, Packet, PacketBlock,
-    Parallel, Piece, ProtocolId, Registry, Settings, Sink, UndissectedReason, Value,
+    Builder, DISCARDED, Discard, Field, Layer, Mola, OnLayer, Origin, PACKET, Packet, PacketBlock,
+    Piece, ProtocolId, Registry, UNDISSECTED, Undissected, UndissectedReason, Value,
 };
 use mola_io::{CaptureReader, ChunkReader};
 
@@ -21,8 +21,6 @@ pub struct Options {
     pub json: bool,
     /// Every field, not just the main ones.
     pub full: bool,
-    /// Levels for single protocols, by name.
-    pub levels: Vec<(String, String)>,
     /// Protocols whose payload is left alone, by name.
     pub stop_after: Vec<String>,
     /// Threads that analyze packets.
@@ -34,22 +32,22 @@ const MAX_TEXT_BYTES: usize = 32;
 
 pub fn run(file: &Path, options: &Options) -> Result<(), Failure> {
     let registry = mola_protocols::registry();
-    let depth = depth(&registry, options).map_err(Failure::Usage)?;
+    let stops = stops(&registry, options).map_err(Failure::Usage)?;
     if options.workers > 1 {
-        return run_parallel(file, options, registry, depth);
+        return run_parallel(file, options, registry, stops);
     }
     let mut reader = CaptureReader::open(file).map_err(|e| in_file(file, e))?;
-    let mut engine = Engine::new(registry.clone(), depth);
-    let mut printer = Printer::new(registry, options);
+    let mut mola = events(&registry, stops)
+        .build(Printer::new(registry.clone(), options))
+        .expect("only registered protocols are asked for");
     let mut out = BufWriter::new(io::stdout().lock());
     let mut last = 0;
     loop {
         match reader.next_packet() {
             Ok(Some(packet)) => {
                 last = packet.number;
-                printer.start(&packet);
-                engine.process(&packet, |event| printer.event(event));
-                if let Some((_, text)) = printer.finish() {
+                mola.process(&packet);
+                if let Some((_, text)) = mola.state_mut().finish() {
                     out.write_all(text.as_bytes())?;
                 }
             }
@@ -60,6 +58,33 @@ pub fn run(file: &Path, options: &Options) -> Result<(), Failure> {
             }
         }
     }
+}
+
+/// What events are printed to.
+trait Print: 'static {
+    /// The printer, ready for events of this packet.
+    fn at(&mut self, packet: u64) -> &mut Printer;
+}
+
+/// Prints every layer, what is left over, and the packets themselves.
+fn events<S: Print>(registry: &Registry, stops: Vec<ProtocolId>) -> Builder<S> {
+    let mut builder = Mola::new(registry.clone())
+        .stop_after(stops)
+        .on(UNDISSECTED, |state: &mut S, rest| {
+            state.at(rest.packet).undissected(&rest.origin, &rest.what);
+        })
+        .on(DISCARDED, |state, discard| {
+            state.at(discard.packet).discarded(&discard.what);
+        })
+        .on(PACKET, |state, event| {
+            state.at(event.packet.number).packet(event.packet);
+        });
+    for protocol in registry.protocols() {
+        builder = builder.on(OnLayer::new(protocol), |state, layer| {
+            state.at(layer.packet).layer(&layer.origin, &layer.what);
+        });
+    }
+    builder
 }
 
 /// Packets per batch of text that a worker hands to the writer.
@@ -73,10 +98,12 @@ fn run_parallel(
     file: &Path,
     options: &Options,
     registry: Registry,
-    depth: Depth,
+    stops: Vec<ProtocolId>,
 ) -> Result<(), Failure> {
     let mut reader = ChunkReader::open(file).map_err(|e| in_file(file, e))?;
-    let parallel = Parallel::new(registry.clone(), depth)
+    let parallel = events(&registry, stops)
+        .parallel()
+        .expect("only registered protocols are asked for")
         .workers(options.workers)
         .flow_keys(mola_protocols::flow_keys());
     let (send, receive) = sync_channel::<Batch>(options.workers * 4);
@@ -108,14 +135,14 @@ fn run_parallel(
             }
         }
     });
-    let make_sink = |_| Output {
+    let make_output = |_| Output {
         printer: Printer::new(registry.clone(), options),
         batch: Batch::default(),
         send: send.clone(),
         pool: Arc::clone(&pool),
     };
-    let sinks = parallel.run_blocks(blocks, make_sink);
-    let result = sinks.map(|sinks| sinks.into_iter().for_each(Output::close));
+    let outputs = parallel.run_blocks(blocks, make_output);
+    let result = outputs.map(|outputs| outputs.into_iter().for_each(Output::close));
     drop(send);
     let written = writer.join().expect("the writer does not panic");
     if let Err(panic) = result {
@@ -135,7 +162,7 @@ struct Batch {
     ends: Vec<(u64, usize)>,
 }
 
-/// A worker's sink: prints each packet into a batch for the writer.
+/// A worker's state: prints each packet into a batch for the writer.
 struct Output {
     printer: Printer,
     batch: Batch,
@@ -167,17 +194,16 @@ impl Output {
     }
 }
 
-impl Sink for Output {
-    fn start(&mut self, packet: &Packet<'_>) {
-        self.keep_last();
-        if self.batch.ends.len() >= BATCH {
-            self.send();
+impl Print for Output {
+    fn at(&mut self, packet: u64) -> &mut Printer {
+        // Timeouts after a packet still belong to its text.
+        if self.printer.number.is_some_and(|last| last != packet) {
+            self.keep_last();
+            if self.batch.ends.len() >= BATCH {
+                self.send();
+            }
         }
-        self.printer.start(packet);
-    }
-
-    fn event(&mut self, event: Event<'_>) {
-        self.printer.event(event);
+        self.printer.at(packet)
     }
 }
 
@@ -262,42 +288,16 @@ fn recycle(batches: &mut [Option<(Batch, usize)>], slot: usize, pool: &Mutex<Vec
     }
 }
 
-fn depth(registry: &Registry, options: &Options) -> Result<Depth, String> {
-    let protocol = |name: &str| -> Result<ProtocolId, String> {
-        registry
-            .protocols()
-            .find(|p| p.name() == name)
-            .ok_or_else(|| {
-                let known: Vec<_> = registry.protocols().map(ProtocolId::name).collect();
-                format!("unknown protocol {name}; known: {}", known.join(", "))
-            })
+/// The protocols to stop after.
+fn stops(registry: &Registry, options: &Options) -> Result<Vec<ProtocolId>, String> {
+    let protocol = |name: &String| {
+        let found = registry.protocols().find(|p| p.name() == name);
+        found.ok_or_else(|| {
+            let known: Vec<_> = registry.protocols().map(ProtocolId::name).collect();
+            format!("unknown protocol {name}; known: {}", known.join(", "))
+        })
     };
-    let default = if options.full {
-        Level::Full
-    } else {
-        Level::Headers
-    };
-    let mut settings = Settings::new().default_level(default);
-    for (name, level) in &options.levels {
-        settings = settings.level(protocol(name)?, parse_level(level)?);
-    }
-    if !options.stop_after.is_empty() {
-        let stops: Result<Vec<_>, _> = options.stop_after.iter().map(|n| protocol(n)).collect();
-        settings = settings.stop_after(stops?);
-    }
-    Ok(Depth::new(settings))
-}
-
-fn parse_level(level: &str) -> Result<Level, String> {
-    match level {
-        "skip" => Ok(Level::Skip),
-        "identify" => Ok(Level::Identify),
-        "headers" => Ok(Level::Headers),
-        "full" => Ok(Level::Full),
-        _ => Err(format!(
-            "unknown level {level}; known: skip, identify, headers, full"
-        )),
-    }
+    options.stop_after.iter().map(protocol).collect()
 }
 
 /// Turns one packet's events into text or JSON, one packet at a time.
@@ -307,15 +307,27 @@ struct Printer {
     full: bool,
     /// The packet being printed, if any.
     number: Option<u64>,
+    /// What is known of the packet itself, which comes last.
+    head: String,
     out: String,
     details: String,
+    /// All of it, once finished.
+    whole: String,
     /// The reassembled payload being printed.
     group: Option<(usize, Option<Piece>)>,
     // For JSON.
-    first: bool,
     undissected: String,
     groups: Vec<Group>,
     discarded: Vec<String>,
+}
+
+impl Print for Printer {
+    fn at(&mut self, packet: u64) -> &mut Printer {
+        if self.number != Some(packet) {
+            self.start(packet);
+        }
+        self
+    }
 }
 
 impl Printer {
@@ -325,179 +337,178 @@ impl Printer {
             json: options.json,
             full: options.full,
             number: None,
+            head: String::new(),
             out: String::new(),
             details: String::new(),
+            whole: String::new(),
             group: None,
-            first: true,
             undissected: String::new(),
             groups: Vec::new(),
             discarded: Vec::new(),
         }
     }
 
-    fn start(&mut self, packet: &Packet<'_>) {
-        self.number = Some(packet.number);
+    fn start(&mut self, packet: u64) {
+        self.number = Some(packet);
+        self.head.clear();
         self.out.clear();
         self.details.clear();
         self.group = None;
-        self.first = true;
         self.undissected.clear();
         self.undissected.push_str("null");
         self.groups.clear();
         self.discarded.clear();
-        if self.json {
-            json_start(&mut self.out, packet);
-        } else {
-            text_start(&mut self.out, packet);
-        }
-    }
-
-    fn event(&mut self, event: Event<'_>) {
-        if self.json {
-            self.json_event(&event);
-        } else {
-            self.text_event(&event);
-        }
     }
 
     /// The packet's number and text, unless none was started.
     fn finish(&mut self) -> Option<(u64, &str)> {
         let number = self.number.take()?;
+        self.whole.clear();
+        self.whole.push_str(&self.head);
+        self.whole.push_str(&self.out);
         if self.json {
             json_finish(
-                &mut self.out,
+                &mut self.whole,
                 &self.undissected,
                 &self.groups,
                 &self.discarded,
             );
         } else {
-            self.out.push('\n');
-            self.out.push_str(&self.details);
+            self.whole.push('\n');
+            self.whole.push_str(&self.details);
         }
-        Some((number, &self.out))
+        Some((number, &self.whole))
     }
 
-    fn text_event(&mut self, event: &Event<'_>) {
-        let (out, details, full) = (&mut self.out, &mut self.details, self.full);
-        if let Origin::Reassembled(pieces) = &event.origin {
-            if self.group != Some(identity(pieces)) {
-                self.group = Some(identity(pieces));
-                let packets = packets(pieces);
-                let _ = write!(out, "  [reassembled from packets {packets}]");
-                if full {
-                    let len = pieces.iter().map(|p| p.start + p.len).max().unwrap_or(0);
-                    let _ = writeln!(details, "  reassembled from packets {packets}  [0..{len}]");
-                }
-            }
-        }
-        match &event.kind {
-            EventKind::Layer(layer) => {
-                let _ = write!(out, "  {}", layer.protocol);
-                let keys = self.registry.keys(layer.protocol).unwrap_or_default();
-                let mut separator = '(';
-                for field in keys.iter().filter_map(|id| layer.field(*id)) {
-                    let _ = write!(out, "{separator}{}=", field.id().name());
-                    text(out, &field.value());
-                    separator = ' ';
-                }
-                if let Some(error) = layer.error {
-                    let _ = write!(out, "{separator}{error}");
-                    separator = ' ';
-                }
-                if separator == ' ' {
-                    out.push(')');
-                }
-                if full {
-                    describe(details, layer);
-                }
-            }
-            EventKind::Undissected {
-                reason,
-                offset,
-                len,
-            } => {
-                let _ = write!(out, "  +{len} bytes ({reason})");
-                if full {
-                    let end = offset + len;
-                    let _ = writeln!(
-                        details,
-                        "  {len} bytes not dissected ({reason})  [{offset}..{end}]"
-                    );
-                }
-            }
-            EventKind::Discarded(discard) => {
-                let Discard {
-                    reason,
-                    protocol,
-                    first_packet,
-                    fragments,
-                    bytes,
-                    ..
-                } = discard;
-                let _ = write!(
-                    out,
-                    "  [{protocol} payload discarded: {reason}, {fragments} fragments, \
-                     {bytes} bytes, first in packet {first_packet}]"
-                );
-            }
-            _ => {}
+    fn packet(&mut self, packet: &Packet<'_>) {
+        if self.json {
+            json_start(&mut self.head, packet);
+        } else {
+            text_start(&mut self.head, packet);
         }
     }
 
-    fn json_event(&mut self, event: &Event<'_>) {
-        let group = match &event.origin {
-            Origin::Reassembled(pieces) => {
-                if self
-                    .groups
-                    .last()
-                    .is_none_or(|g| g.identity != identity(pieces))
-                {
-                    self.groups.push(Group::new(pieces));
-                }
-                self.groups.last_mut()
+    fn layer(&mut self, origin: &Origin<'_>, layer: &Layer<'_>) {
+        if self.json {
+            let full = self.full;
+            let out = match self.json_group(origin) {
+                Some(group) => &mut group.layers,
+                None => &mut self.out,
+            };
+            if !out.is_empty() {
+                out.push(',');
             }
-            _ => None,
+            json_layer(out, layer, full);
+            return;
+        }
+        self.text_group(origin);
+        let out = &mut self.out;
+        let _ = write!(out, "  {}", layer.protocol);
+        let keys = self.registry.keys(layer.protocol).unwrap_or_default();
+        let mut separator = '(';
+        for field in keys.iter().filter_map(|id| layer.field(*id)) {
+            let _ = write!(out, "{separator}{}=", field.id().name());
+            text(out, &field.value());
+            separator = ' ';
+        }
+        if let Some(error) = layer.error {
+            let _ = write!(out, "{separator}{error}");
+            separator = ' ';
+        }
+        if separator == ' ' {
+            out.push(')');
+        }
+        if self.full {
+            describe(&mut self.details, layer);
+        }
+    }
+
+    fn undissected(&mut self, origin: &Origin<'_>, rest: &Undissected) {
+        let Undissected {
+            reason,
+            offset,
+            len,
+        } = rest;
+        if self.json {
+            let text = match self.json_group(origin) {
+                Some(group) => &mut group.undissected,
+                None => &mut self.undissected,
+            };
+            text.clear();
+            let reason = match reason {
+                UndissectedReason::NoDissector => "no_dissector",
+                UndissectedReason::Fragment => "fragment",
+                UndissectedReason::LayerLimit => "layer_limit",
+                _ => "other",
+            };
+            let _ = write!(
+                text,
+                "{{\"reason\":\"{reason}\",\"offset\":{offset},\"len\":{len}}}"
+            );
+            return;
+        }
+        self.text_group(origin);
+        let _ = write!(self.out, "  +{len} bytes ({reason})");
+        if self.full {
+            let end = offset + len;
+            let _ = writeln!(
+                self.details,
+                "  {len} bytes not dissected ({reason})  [{offset}..{end}]"
+            );
+        }
+    }
+
+    fn discarded(&mut self, discard: &Discard) {
+        if self.json {
+            self.discarded.push(json_discard(discard));
+            return;
+        }
+        let Discard {
+            reason,
+            protocol,
+            first_packet,
+            fragments,
+            bytes,
+            ..
+        } = discard;
+        let _ = write!(
+            self.out,
+            "  [{protocol} payload discarded: {reason}, {fragments} fragments, \
+             {bytes} bytes, first in packet {first_packet}]"
+        );
+    }
+
+    /// Says where what follows comes from, if it is a reassembled payload that
+    /// was not announced yet.
+    fn text_group(&mut self, origin: &Origin<'_>) {
+        let Origin::Reassembled(pieces) = origin else {
+            return;
         };
-        match (&event.kind, group) {
-            (EventKind::Layer(layer), None) => {
-                if !std::mem::take(&mut self.first) {
-                    self.out.push(',');
-                }
-                json_layer(&mut self.out, layer);
-            }
-            (EventKind::Layer(layer), Some(group)) => {
-                if !group.layers.is_empty() {
-                    group.layers.push(',');
-                }
-                json_layer(&mut group.layers, layer);
-            }
-            (
-                EventKind::Undissected {
-                    reason,
-                    offset,
-                    len,
-                },
-                group,
-            ) => {
-                let text = match group {
-                    Some(group) => &mut group.undissected,
-                    None => &mut self.undissected,
-                };
-                text.clear();
-                let reason = match reason {
-                    UndissectedReason::NoDissector => "no_dissector",
-                    UndissectedReason::Fragment => "fragment",
-                    UndissectedReason::LayerLimit => "layer_limit",
-                    _ => "other",
-                };
-                let _ = write!(
-                    text,
-                    "{{\"reason\":\"{reason}\",\"offset\":{offset},\"len\":{len}}}"
-                );
-            }
-            (EventKind::Discarded(discard), _) => self.discarded.push(json_discard(discard)),
-            _ => {}
+        if self.group == Some(identity(pieces)) {
+            return;
         }
+        self.group = Some(identity(pieces));
+        let packets = packets(pieces);
+        let _ = write!(self.out, "  [reassembled from packets {packets}]");
+        if self.full {
+            let len = pieces.iter().map(|p| p.start + p.len).max().unwrap_or(0);
+            let _ = writeln!(
+                self.details,
+                "  reassembled from packets {packets}  [0..{len}]"
+            );
+        }
+    }
+
+    /// Where to put what comes from a reassembled payload.
+    fn json_group(&mut self, origin: &Origin<'_>) -> Option<&mut Group> {
+        let Origin::Reassembled(pieces) = origin else {
+            return None;
+        };
+        let last = self.groups.last();
+        if last.is_none_or(|group| group.identity != identity(pieces)) {
+            self.groups.push(Group::new(pieces));
+        }
+        self.groups.last_mut()
     }
 }
 
@@ -632,7 +643,7 @@ fn json_discard(discard: &Discard) -> String {
     )
 }
 
-fn json_layer(out: &mut String, layer: &Layer<'_>) {
+fn json_layer(out: &mut String, layer: &Layer<'_>, full: bool) {
     let error = layer
         .error
         .map_or("null".to_owned(), |e| json_string(&e.to_string()));
@@ -643,6 +654,9 @@ fn json_layer(out: &mut String, layer: &Layer<'_>) {
     );
     let mut first = true;
     layer.visit_fields(|field| {
+        if field.id().is_detail() && !full {
+            return;
+        }
         if !std::mem::take(&mut first) {
             out.push(',');
         }

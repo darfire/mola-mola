@@ -4,55 +4,139 @@
 
 use mola_core::*;
 
-/// Analyzes one packet with every built-in protocol.
-pub fn run_on(link_type: LinkType, depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
-    run_with(
-        Engine::new(mola_protocols::registry(), depth),
-        link_type,
-        data,
-    )
+/// An event, copied so that it can be kept and compared.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub packet: u64,
+    pub timestamp: Option<Timestamp>,
+    pub origin: Origin<'static>,
+    pub kind: EventKind,
 }
 
-/// Like [`run_on`], with fragments left apart.
-pub fn run_apart(link_type: LinkType, depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
-    let engine = Engine::new(mola_protocols::registry(), depth).reassembly(None);
-    run_with(engine, link_type, data)
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventKind {
+    Layer(Layer<'static>),
+    Undissected {
+        reason: UndissectedReason,
+        offset: usize,
+        len: usize,
+    },
+    Discarded(Discard),
+    Connection(ConnectionInfo),
+    ConnectionEnded(ConnectionEnd),
+    StreamData(StreamData<'static>),
+    StreamGap(StreamGap),
+    StreamEnd(StreamEnd),
 }
 
-/// Analyzes one packet. Connections are not tracked: these tests are about
-/// layers, and connections have tests of their own.
-fn run_with(engine: Engine, link_type: LinkType, data: &[u8]) -> Vec<EventKind<'static>> {
-    let mut engine = engine.connections(None);
-    let packet = Packet {
+fn keep<T>(events: &mut Vec<Event>, notice: &Notice<'_, T>, kind: EventKind) {
+    events.push(Event {
+        packet: notice.packet,
+        timestamp: notice.timestamp,
+        origin: notice.origin.clone().into_owned(),
+        kind,
+    });
+}
+
+/// Keeps what is found in packets: layers, leftovers and discarded payloads.
+pub fn keep_layers(registry: Registry) -> Builder<Vec<Event>> {
+    let mut builder = Mola::new(registry.clone())
+        .on(UNDISSECTED, |events: &mut Vec<Event>, e| {
+            let Undissected {
+                reason,
+                offset,
+                len,
+            } = e.what;
+            let kind = EventKind::Undissected {
+                reason,
+                offset,
+                len,
+            };
+            keep(events, e, kind);
+        })
+        .on(DISCARDED, |events, e| {
+            keep(events, e, EventKind::Discarded(e.what));
+        });
+    for protocol in registry.protocols() {
+        builder = builder.on(OnLayer::new(protocol), |events, e| {
+            keep(events, e, EventKind::Layer(e.what.clone().into_owned()));
+        });
+    }
+    builder
+}
+
+/// Keeps what happens to connections.
+pub fn keep_connections(builder: Builder<Vec<Event>>) -> Builder<Vec<Event>> {
+    builder
+        .on(CONNECTION_PACKET, |events, e| {
+            keep(events, e, EventKind::Connection(e.what));
+        })
+        .on(CONNECTION_END, |events, e| {
+            keep(events, e, EventKind::ConnectionEnded(e.what));
+        })
+}
+
+/// Keeps what streams carry.
+pub fn keep_streams(builder: Builder<Vec<Event>>) -> Builder<Vec<Event>> {
+    builder
+        .on(STREAM_DATA, |events, e| {
+            let data = StreamData {
+                bytes: e.bytes.to_vec().into(),
+                ..e.what
+            };
+            keep(events, e, EventKind::StreamData(data));
+        })
+        .on(STREAM_GAP, |events, e| {
+            keep(events, e, EventKind::StreamGap(e.what));
+        })
+        .on(STREAM_END, |events, e| {
+            keep(events, e, EventKind::StreamEnd(e.what));
+        })
+}
+
+fn packet(link_type: LinkType, data: &[u8]) -> Packet<'_> {
+    Packet {
         number: 1,
         timestamp: None,
         link_type,
         interface: 0,
         original_len: data.len() as u32,
         data,
-    };
-    let mut events = Vec::new();
-    engine.process(&packet, |event| events.push(event.into_owned().kind));
-    events
+    }
 }
 
-pub fn run(depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
-    run_on(LinkType::ETHERNET, depth, data)
+/// Analyzes one packet with every built-in protocol.
+pub fn run_on(link_type: LinkType, data: &[u8]) -> Vec<EventKind> {
+    let builder = keep_layers(mola_protocols::registry());
+    let mut mola = builder.build(Vec::new()).unwrap();
+    mola.process(&packet(link_type, data));
+    mola.finish().into_iter().map(|e| e.kind).collect()
 }
 
-pub fn full() -> Depth {
-    Depth::new(Settings::new().default_level(Level::Full))
+pub fn run(data: &[u8]) -> Vec<EventKind> {
+    run_on(LinkType::ETHERNET, data)
 }
 
-pub fn layers<'a>(events: &'a [EventKind<'a>]) -> Vec<&'a Layer<'a>> {
-    let layer = |event: &'a EventKind<'a>| match event {
+/// Whether a packet passes a filter.
+pub fn passes(filter: Filter, link_type: LinkType, data: &[u8]) -> bool {
+    let mut mola = Mola::new(mola_protocols::registry())
+        .filter(filter)
+        .on(PACKET, |passed, _| *passed = true)
+        .build(false)
+        .unwrap();
+    mola.process(&packet(link_type, data));
+    mola.finish()
+}
+
+pub fn layers<'a>(events: &'a [EventKind]) -> Vec<&'a Layer<'static>> {
+    let layer = |event: &'a EventKind| match event {
         EventKind::Layer(layer) => Some(layer),
         _ => None,
     };
     events.iter().filter_map(layer).collect()
 }
 
-pub fn names(events: &[EventKind<'_>]) -> Vec<&'static str> {
+pub fn names(events: &[EventKind]) -> Vec<&'static str> {
     layers(events).iter().map(|l| l.protocol.name()).collect()
 }
 
@@ -66,7 +150,7 @@ pub fn fields(layer: &Layer<'_>) -> Vec<(&'static str, Value<'static>)> {
 /// Panics if a dissector does, or if a field lies outside the packet.
 pub fn torture(link_type: LinkType, packet: &[u8]) {
     let check = |data: &[u8]| {
-        for layer in layers(&run_on(link_type, full(), data)) {
+        for layer in layers(&run_on(link_type, data)) {
             for field in layer.fields() {
                 assert!(field.range().end <= data.len());
             }

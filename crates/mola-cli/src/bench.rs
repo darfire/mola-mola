@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use mola_core::bench::Benchmark;
-use mola_core::{Depth, Engine, Event, EventKind, Layer, Packet, Parallel};
+use mola_core::{Builder, CONNECTION_PACKET, Layer, Mola, PACKET, Packet, Parallel, STREAM_DATA};
 use mola_io::CaptureSlice;
 
 use crate::{Failure, allocations, in_file};
@@ -55,26 +55,14 @@ pub fn run(file: &Path, json: bool, time: Duration, workers: usize) -> Result<()
             let _ = black_box(packet);
         }
     })?;
-    let mut engine = Engine::new(mola_protocols::registry(), Depth::default());
-    bench.mode("layers", |packets| {
-        analyze(&mut engine, packets, |layer| {
-            black_box(layer);
-        });
-    })?;
-    bench.mode("fields", |packets| {
-        analyze(&mut engine, packets, |layer| {
-            layer.visit_fields(|field| {
-                black_box(field);
-            });
-        });
-    })?;
-    bench.mode("values", |packets| {
-        analyze(&mut engine, packets, |layer| {
-            layer.visit_fields(|field| {
-                black_box(field.value());
-            });
-        });
-    })?;
+    for (name, setup) in modes() {
+        let mut mola = setup.build(()).expect("nothing unregistered is asked for");
+        bench.mode(name, |packets| {
+            for packet in packets {
+                mola.process(packet);
+            }
+        })?;
+    }
     Ok(())
 }
 
@@ -87,10 +75,14 @@ fn run_parallel(
 ) -> Result<(), Failure> {
     let repeats = MIN_PARALLEL_PASS.div_ceil(packets.len());
     let many: Vec<Packet<'_>> = (0..repeats).flat_map(|_| packets.iter().copied()).collect();
-    let parallel = Parallel::new(mola_protocols::registry(), Depth::default())
-        .workers(workers)
-        .flow_keys(mola_protocols::flow_keys());
-    let shares = parallel.distribution(many.iter().copied());
+    let parallel = |setup: Builder<()>| -> Parallel<()> {
+        let parallel = setup.parallel().expect("nothing unregistered is asked for");
+        parallel
+            .workers(workers)
+            .flow_keys(mola_protocols::flow_keys())
+    };
+    let distributor = parallel(Mola::new(mola_protocols::registry()));
+    let shares = distributor.distribution(many.iter().copied());
     let mean = many.len() as f64 / workers as f64;
     let busiest = shares.iter().copied().max().unwrap_or(0) as f64;
     let mut out = io::stdout();
@@ -126,43 +118,61 @@ fn run_parallel(
         json,
     };
     bench.mode("distribute", |packets| {
-        black_box(parallel.distribution(packets.iter().copied()));
+        black_box(distributor.distribution(packets.iter().copied()));
     })?;
-    let run = |packets: &[Packet<'_>], look: fn(&Layer<'_>)| {
-        let sinks = parallel.run(packets.iter().copied(), |_| {
-            move |event: Event<'_>| match &event.kind {
-                EventKind::Layer(layer) => look(layer),
-                other => {
-                    black_box(other);
-                }
-            }
-        });
-        black_box(sinks.is_ok());
-    };
-    bench.mode("layers", |packets| {
-        run(packets, |layer| {
-            black_box(layer);
-        });
-    })?;
-    bench.mode("values", |packets| {
-        run(packets, |layer| {
-            layer.visit_fields(|field| {
-                black_box(field.value());
-            });
-        });
-    })?;
+    for (name, setup) in modes() {
+        let parallel = parallel(setup);
+        bench.mode(name, |packets| {
+            let _ = black_box(parallel.run(packets.iter().copied(), |_| ()));
+        })?;
+    }
     Ok(())
 }
 
-fn analyze(engine: &mut Engine, packets: &[Packet<'_>], look: impl Fn(&Layer<'_>)) {
-    for packet in packets {
-        engine.process(packet, |event| match &event.kind {
-            EventKind::Layer(layer) => look(layer),
-            other => {
-                black_box(other);
-            }
-        });
-    }
+/// What to measure, by name: a setup for each.
+fn modes() -> [(&'static str, Builder<()>); 5] {
+    let setup = || Mola::new(mola_protocols::registry());
+    let each_layer = |look: fn(&Layer<'_>)| {
+        setup().defragment().on(PACKET, move |(), packet| {
+            packet.layers().for_each(|layer| look(&layer));
+        })
+    };
+    [
+        (
+            "layers",
+            each_layer(|layer| {
+                black_box(layer);
+            }),
+        ),
+        (
+            "fields",
+            each_layer(|layer| {
+                layer.visit_fields(|field| {
+                    black_box(field);
+                });
+            }),
+        ),
+        (
+            "values",
+            each_layer(|layer| {
+                layer.visit_fields(|field| {
+                    black_box(field.value());
+                });
+            }),
+        ),
+        (
+            "connections",
+            setup().on(CONNECTION_PACKET, |(), connection| {
+                black_box(&connection.what);
+            }),
+        ),
+        (
+            "streams",
+            setup().on(STREAM_DATA, |(), data| {
+                black_box(&data.bytes);
+            }),
+        ),
+    ]
 }
 
 struct Bench<'a> {

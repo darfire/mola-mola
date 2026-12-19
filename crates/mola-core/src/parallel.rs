@@ -1,5 +1,5 @@
 //! Analysis on several threads. One thread distributes packets by flow, and
-//! each worker analyzes its share with an engine of its own.
+//! each worker analyzes its share.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -9,12 +9,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::Duration;
 
-use crate::engine::recycle;
 use crate::event::FieldSource;
+use crate::mola::{Live, Setup, recycle};
 use crate::{
-    Depth, Engine, Event, Field, FieldId, Fragment, FragmentKey, Keys, Layer, LayerContext, Layout,
-    Level, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext, ProtocolId,
-    ReassemblyLimits, Registry, Selector, Timestamp, Value,
+    Field, FieldId, Fragment, FragmentKey, Keys, Layer, LayerContext, Layout, LinkType, MAX_LAYERS,
+    Next, NextProtocol, Packet, ProbeContext, ProtocolId, Registry, Selector, Timestamp, Value,
 };
 
 /// Which fields decide the worker that a packet goes to. Packets with the same
@@ -596,22 +595,6 @@ impl Program {
     }
 }
 
-/// Receives a worker's events. Closures that take an [`Event`] are sinks; a
-/// struct can be one too, to keep results that are merged after the run.
-pub trait Sink: Send {
-    /// Called before the events of each packet, even one that has none.
-    fn start(&mut self, _packet: &Packet<'_>) {}
-
-    /// Handles one event.
-    fn event(&mut self, event: Event<'_>);
-}
-
-impl<F: FnMut(Event<'_>) + Send> Sink for F {
-    fn event(&mut self, event: Event<'_>) {
-        self(event);
-    }
-}
-
 /// Packets that share one buffer, such as a chunk read from a file. Workers
 /// read them from the block itself, so nothing is copied. See
 /// [`Parallel::run_blocks`].
@@ -628,28 +611,29 @@ pub trait PacketBlock: Send + Sync {
     fn packet(&self, index: usize) -> Packet<'_>;
 }
 
-/// Runs analysis on several threads.
+/// A [`Mola`](crate::Mola) on several threads, made by
+/// [`Builder::parallel`](crate::Builder::parallel).
 ///
 /// A distributor on the calling thread decides each packet's worker by its
-/// [`FlowKey`]. Every worker has an engine of its own and a [`Sink`] made for
-/// it. Each worker sees its packets in capture order, except that a fragment
+/// [`FlowKey`]. Workers call the same callbacks, each with a state of its own, so
+/// nothing needs a lock; the states are merged after the run. The limits hold for
+/// all workers together.
+///
+/// Each worker sees its packets in capture order, except that a fragment
 /// which arrived before the first piece of its payload waits for that piece.
 /// Across workers there is no order.
 ///
 /// The pieces of a fragmented payload go where its first piece goes, which is
 /// where the first piece's key says: the same worker as the rest of its
 /// conversation.
-#[derive(Debug, Clone)]
-pub struct Parallel {
-    registry: Registry,
-    depth: Depth,
+pub struct Parallel<S> {
+    setup: Setup<S>,
     workers: usize,
     keys: Vec<FlowKey>,
     /// The stack keys among `keys`, compiled.
     programs: Vec<Option<Program>>,
     fast: bool,
     seed: Option<u64>,
-    reassembly: Option<ReassemblyLimits>,
 }
 
 /// Packets handed to a worker at once.
@@ -707,24 +691,17 @@ impl PacketBlock for NoBlock {
     }
 }
 
-impl Parallel {
-    /// Prepares a run with one worker per processor and an empty flow key.
-    ///
-    /// # Panics
-    ///
-    /// Like [`Engine::new`], if a depth rule uses a field that is not a key.
-    pub fn new(registry: Registry, depth: Depth) -> Self {
-        drop(Engine::new(registry.clone(), depth.clone()));
+impl<S> Parallel<S> {
+    /// One worker per processor, and an empty flow key.
+    pub(crate) fn new(setup: Setup<S>) -> Self {
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self {
-            registry,
-            depth,
+            setup,
             workers,
             keys: Vec::new(),
             programs: Vec::new(),
             fast: true,
             seed: None,
-            reassembly: Some(ReassemblyLimits::default()),
         }
     }
 
@@ -756,7 +733,7 @@ impl Parallel {
         for key in &keys {
             for id in key.ids() {
                 assert!(
-                    !self.registry.rules_out(id),
+                    !self.setup.registry.rules_out(id),
                     "flow key on `{id}`, which is not a key"
                 );
             }
@@ -766,7 +743,7 @@ impl Parallel {
             .map(|key| {
                 key.stack
                     .as_ref()
-                    .map(|stack| Program::compile(&self.registry, stack))
+                    .map(|stack| Program::compile(&self.setup.registry, stack))
             })
             .collect();
         self.keys = keys;
@@ -803,32 +780,27 @@ impl Parallel {
             .collect()
     }
 
-    /// Sets the limits for putting fragments back together, shared out among
-    /// the workers, or turns it off. See [`Engine::reassembly`].
-    pub fn reassembly(mut self, limits: Option<ReassemblyLimits>) -> Self {
-        self.reassembly = limits;
-        self
-    }
-
-    /// Analyzes `packets`, calling `make_sink(worker)` once in each worker for
-    /// the [`Sink`] that gets its events. Returns the sinks, in worker order, so
-    /// that their results can be merged.
+    /// Analyzes `packets`, calling `make_state(worker)` once in each worker for
+    /// the state that its callbacks work with. Returns the states, in worker order,
+    /// so that their results can be merged.
     ///
     /// Packets are passed by reference: nothing is copied.
-    pub fn run<'p, S: Sink>(
+    pub fn run<'p>(
         &self,
         packets: impl IntoIterator<Item = Packet<'p>>,
-        make_sink: impl Fn(usize) -> S + Sync,
-    ) -> Result<Vec<S>, WorkerPanicked> {
+        make_state: impl Fn(usize) -> S + Sync,
+    ) -> Result<Vec<S>, WorkerPanicked>
+    where
+        S: Send,
+    {
         if self.workers == 1 {
-            let (mut engine, mut sink) = (self.engine(0), make_sink(0));
+            let mut live = self.live(0, make_state(0));
             for packet in packets {
-                analyze(&mut engine, &mut sink, &packet);
+                live.process(&self.setup, &packet);
             }
-            engine.finish(|event| sink.event(event));
-            return Ok(vec![sink]);
+            return Ok(vec![live.finish(&self.setup)]);
         }
-        self.spawn::<NoBlock, S>(make_sink, |feeder| {
+        self.spawn::<NoBlock>(make_state, |feeder| {
             for packet in packets {
                 if feeder.packet(packet).is_err() {
                     return;
@@ -840,22 +812,24 @@ impl Parallel {
     /// Like [`run`](Self::run), for packets that come in blocks, such as chunks
     /// read from a file. Workers read packets from the blocks, and each block
     /// is dropped once every worker is done with it.
-    pub fn run_blocks<B: PacketBlock, S: Sink>(
+    pub fn run_blocks<B: PacketBlock>(
         &self,
         blocks: impl IntoIterator<Item = B>,
-        make_sink: impl Fn(usize) -> S + Sync,
-    ) -> Result<Vec<S>, WorkerPanicked> {
+        make_state: impl Fn(usize) -> S + Sync,
+    ) -> Result<Vec<S>, WorkerPanicked>
+    where
+        S: Send,
+    {
         if self.workers == 1 {
-            let (mut engine, mut sink) = (self.engine(0), make_sink(0));
+            let mut live = self.live(0, make_state(0));
             for block in blocks {
                 for index in 0..block.len() {
-                    analyze(&mut engine, &mut sink, &block.packet(index));
+                    live.process(&self.setup, &block.packet(index));
                 }
             }
-            engine.finish(|event| sink.event(event));
-            return Ok(vec![sink]);
+            return Ok(vec![live.finish(&self.setup)]);
         }
-        self.spawn::<B, S>(make_sink, |feeder| {
+        self.spawn::<B>(make_state, |feeder| {
             for block in blocks {
                 if feeder.block(block).is_err() {
                     return;
@@ -886,20 +860,12 @@ impl Parallel {
         counts
     }
 
-    fn engine(&self, worker: usize) -> Engine {
-        let share = |n: usize| (n / self.workers).max(1);
-        let limits = self.reassembly.map(|limits| ReassemblyLimits {
-            memory: share(limits.memory),
-            payloads: share(limits.payloads),
-            ..limits
-        });
-        let mut engine = Engine::new(self.registry.clone(), self.depth.clone()).reassembly(limits);
-        engine.number_connections(worker as u64, self.workers as u64);
-        engine
+    fn live(&self, worker: usize, state: S) -> Live<S> {
+        Live::new(&self.setup, state, worker, self.workers)
     }
 
     fn distributor<H>(&self) -> Distributor<'_, H> {
-        let timeout = self.reassembly.and_then(|l| l.timeout);
+        let timeout = self.setup.fragment_limits.timeout;
         let seed = self
             .seed
             .unwrap_or_else(|| RandomState::new().hash_one(std::process::id()));
@@ -907,24 +873,25 @@ impl Parallel {
     }
 
     /// Starts the workers, lets `feed` hand them packets, then collects their
-    /// sinks.
-    fn spawn<'p, B: PacketBlock, S: Sink>(
+    /// states.
+    fn spawn<'p, B: PacketBlock>(
         &self,
-        make_sink: impl Fn(usize) -> S + Sync,
+        make_state: impl Fn(usize) -> S + Sync,
         feed: impl FnOnce(&mut Feeder<'_, 'p, B>),
-    ) -> Result<Vec<S>, WorkerPanicked> {
+    ) -> Result<Vec<S>, WorkerPanicked>
+    where
+        S: Send,
+    {
         std::thread::scope(|scope| {
             let mut queues = Vec::new();
             let mut handles = Vec::new();
             for worker in 0..self.workers {
                 let (send, receive) = sync_channel::<Message<'p, B>>(QUEUE);
                 let (give_back, take_back) = channel::<Vec<Packet<'p>>>();
-                let mut engine = self.engine(worker);
-                let make_sink = &make_sink;
+                let make_state = &make_state;
                 handles.push(scope.spawn(move || {
-                    let mut sink = make_sink(worker);
-                    work(&mut engine, &mut sink, receive, give_back);
-                    sink
+                    let live = self.live(worker, make_state(worker));
+                    work(&self.setup, live, receive, give_back)
                 }));
                 queues.push(Queue {
                     send,
@@ -943,10 +910,10 @@ impl Parallel {
             let _ = feeder.finish();
             // Closing the queues lets the workers finish.
             drop(feeder);
-            let mut sinks = Vec::new();
+            let mut states = Vec::new();
             for (worker, handle) in handles.into_iter().enumerate() {
                 match handle.join() {
-                    Ok(sink) => sinks.push(sink),
+                    Ok(state) => states.push(state),
                     Err(panic) => {
                         let message = panic
                             .downcast_ref::<&str>()
@@ -957,27 +924,23 @@ impl Parallel {
                     }
                 }
             }
-            Ok(sinks)
+            Ok(states)
         })
     }
 }
 
-fn analyze(engine: &mut Engine, sink: &mut impl Sink, packet: &Packet<'_>) {
-    sink.start(packet);
-    engine.process(packet, |event| sink.event(event));
-}
-
-fn work<'p, B: PacketBlock>(
-    engine: &mut Engine,
-    sink: &mut impl Sink,
+/// One worker's share of a run. Returns its state.
+fn work<'p, S, B: PacketBlock>(
+    setup: &Setup<S>,
+    mut live: Live<S>,
     receive: Receiver<Message<'p, B>>,
     give_back: Sender<Vec<Packet<'p>>>,
-) {
+) -> S {
     for message in receive {
         match message {
             Message::Packets(mut batch) => {
                 for packet in &batch {
-                    analyze(engine, sink, packet);
+                    live.process(setup, packet);
                 }
                 batch.clear();
                 // The distributor may be gone already.
@@ -985,14 +948,14 @@ fn work<'p, B: PacketBlock>(
             }
             Message::Block(block, indices) => {
                 for index in indices {
-                    analyze(engine, sink, &block.packet(index as usize));
+                    live.process(setup, &block.packet(index as usize));
                 }
             }
-            Message::Tick(now) => engine.tick(now, |event| sink.event(event)),
+            Message::Tick(now) => live.tick(setup, now),
         }
     }
     // Connections still open get their totals.
-    engine.finish(|event| sink.event(event));
+    live.finish(setup)
 }
 
 /// The worker is gone.
@@ -1163,7 +1126,7 @@ struct Distributor<'r, H> {
 }
 
 impl<'r, H> Distributor<'r, H> {
-    fn new(parallel: &'r Parallel, seed: u64, timeout: Duration) -> Self {
+    fn new<S>(parallel: &'r Parallel<S>, seed: u64, timeout: Duration) -> Self {
         let deepest = parallel
             .keys
             .iter()
@@ -1177,7 +1140,7 @@ impl<'r, H> Distributor<'r, H> {
             .iter()
             .any(|key| key.stack.is_none() && (key.custom.is_some() || key.stop_after.is_empty()));
         Self {
-            registry: &parallel.registry,
+            registry: &parallel.setup.registry,
             keys: &parallel.keys,
             programs: &parallel.programs,
             fast: parallel.fast,
@@ -1362,7 +1325,6 @@ impl<'r, H> Distributor<'r, H> {
             if !self.custom.is_empty() {
                 let layer = Layer {
                     protocol,
-                    level: Level::Full,
                     offset: range.start,
                     len: range.len(),
                     error: result.as_ref().err().copied(),

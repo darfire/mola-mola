@@ -22,8 +22,6 @@ Usage:
 Options:
   --json                    Print one JSON object per line
   --full                    Show every field, not just the main ones
-  --level <PROTO>=<LEVEL>   Decode one protocol at its own level: skip,
-                            identify, headers or full. Can be repeated
   --stop-after <PROTO,...>  Leave the payload of these protocols alone
   --workers <N>             Analyze on N threads, spread by addresses and
                             ports [default: 1]. Output stays in packet order
@@ -36,10 +34,12 @@ traffic, such as addresses and ports. --full adds every field, with the bytes
 of the packet that it comes from. JSON has every layer and field either way.
 
 Benchmark modes:
-  capture  Find the packets in the capture, without analyzing them
-  layers   Analyze, without looking at any fields
-  fields   Analyze, and find every field
-  values   Analyze, and decode every field
+  capture      Find the packets in the capture, without analyzing them
+  layers       Find every layer, without looking at any fields
+  fields       Find every field
+  values       Decode every field
+  connections  Tell connections apart, without looking at layers
+  streams      Put the streams of connections in order
 
 Exit status: 0 on success, 1 if the capture could not be fully read, 2 if the
 arguments are wrong, such as an unknown protocol. Errors go to standard error.
@@ -112,7 +112,6 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
     let mut list = list::Options {
         json: false,
         full: false,
-        levels: Vec::new(),
         stop_after: Vec::new(),
         workers: 1,
     };
@@ -122,14 +121,6 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
         match arg.to_str() {
             Some("--json") => list.json = true,
             Some("--full") if !bench => list.full = true,
-            Some("--level") if !bench => {
-                let value = args.next().ok_or("--level needs <PROTO>=<LEVEL>")?;
-                let value = value.to_str().unwrap_or_default();
-                let (protocol, level) = value
-                    .split_once('=')
-                    .ok_or_else(|| format!("--level needs <PROTO>=<LEVEL>, not {value}"))?;
-                list.levels.push((protocol.to_owned(), level.to_owned()));
-            }
             Some("--stop-after") if !bench => {
                 let value = args.next().ok_or("--stop-after needs protocols")?;
                 let names = value.to_str().unwrap_or_default().split(',');

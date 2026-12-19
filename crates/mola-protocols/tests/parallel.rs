@@ -1,7 +1,10 @@
 //! Analysis on several threads gives the same events as on one.
 
+mod common;
+
 use std::collections::HashMap;
 
+use common::{Event, EventKind, keep_connections, keep_layers, keep_streams};
 use mola_core::*;
 use mola_protocols::{ipv4, tcp, udp};
 
@@ -95,41 +98,29 @@ fn packets(frames: &[Vec<u8>]) -> Vec<Packet<'_>> {
         .collect()
 }
 
-fn parallel(workers: usize) -> Parallel {
-    let depth = Depth::new(Settings::new().default_level(Level::Full));
-    Parallel::new(mola_protocols::registry(), depth)
+/// Workers that keep every event.
+fn parallel(workers: usize) -> Parallel<Vec<Event>> {
+    keep_streams(keep_connections(keep_layers(mola_protocols::registry())))
+        .parallel()
+        .unwrap()
         .workers(workers)
         .flow_keys(mola_protocols::flow_keys())
 }
 
-/// Keeps the events it is given, and which worker it is.
-struct Collector {
-    worker: usize,
-    events: Vec<Event<'static>>,
+/// Each worker's events.
+fn events(parallel: Parallel<Vec<Event>>, packets: &[Packet<'_>]) -> Vec<Vec<Event>> {
+    parallel
+        .run(packets.iter().copied(), |_| Vec::new())
+        .unwrap()
 }
 
-impl Sink for Collector {
-    fn event(&mut self, event: Event<'_>) {
-        self.events.push(event.into_owned());
-    }
-}
-
-fn collectors(parallel: Parallel, packets: &[Packet<'_>]) -> Vec<Collector> {
-    let make = |worker| Collector {
-        worker,
-        events: Vec::new(),
-    };
-    parallel.run(packets.iter().copied(), make).unwrap()
-}
-
-/// Every worker's events, in packet order.
 /// Every worker's events, in packet order, comparable between runs: workers
 /// number connections differently, so they are numbered again in order of
 /// first appearance; and each worker reports its unfinished connections at
 /// its own end, so those come last, in that order.
-fn merged(collectors: Vec<Collector>) -> Vec<Event<'static>> {
-    let mut all: Vec<_> = collectors.into_iter().flat_map(|c| c.events).collect();
-    let unfinished = |event: &Event<'_>| matches!(&event.kind, EventKind::ConnectionEnded(end) if end.reason == EndReason::Unfinished);
+fn merged(events: Vec<Vec<Event>>) -> Vec<Event> {
+    let mut all: Vec<_> = events.into_iter().flatten().collect();
+    let unfinished = |event: &Event| matches!(&event.kind, EventKind::ConnectionEnded(end) if end.reason == EndReason::Unfinished);
     let (mut ends, mut all): (Vec<_>, Vec<_>) = all.drain(..).partition(unfinished);
     // A packet's events all come from one worker, in order.
     all.sort_by_key(|event| event.packet);
@@ -166,7 +157,7 @@ fn merged(collectors: Vec<Collector>) -> Vec<Event<'static>> {
 fn several_workers_give_the_same_events_as_one() {
     let frames = traffic();
     let packets = packets(&frames);
-    let one = merged(collectors(parallel(1), &packets));
+    let one = merged(events(parallel(1), &packets));
     assert!(
         one.iter()
             .any(|e| matches!(e.origin, Origin::Reassembled(_)))
@@ -177,7 +168,7 @@ fn several_workers_give_the_same_events_as_one() {
     );
     for workers in [2, 4] {
         assert_eq!(
-            merged(collectors(parallel(workers), &packets)),
+            merged(events(parallel(workers), &packets)),
             one,
             "{workers} workers"
         );
@@ -201,9 +192,9 @@ fn each_conversation_stays_on_one_worker() {
     let packets = packets(&frames);
     let mut owners: HashMap<String, usize> = HashMap::new();
     let mut used = std::collections::HashSet::new();
-    for collector in collectors(parallel(4), &packets) {
+    for (worker, events) in events(parallel(4), &packets).iter().enumerate() {
         let mut last_ip = None;
-        for event in &collector.events {
+        for event in events {
             let EventKind::Layer(layer) = &event.kind else {
                 continue;
             };
@@ -217,9 +208,9 @@ fn each_conversation_stays_on_one_worker() {
                 _ => continue,
             };
             let key = conversation(last_ip.as_ref().unwrap(), layer, ports.0, ports.1);
-            let owner = *owners.entry(key.clone()).or_insert(collector.worker);
-            assert_eq!(owner, collector.worker, "{key} on two workers");
-            used.insert(collector.worker);
+            let owner = *owners.entry(key.clone()).or_insert(worker);
+            assert_eq!(owner, worker, "{key} on two workers");
+            used.insert(worker);
         }
     }
     assert_eq!(used.len(), 4, "traffic spreads over every worker");
@@ -250,15 +241,13 @@ impl PacketBlock for Block {
 fn blocks_give_the_same_events_as_borrowed_packets() {
     let frames = traffic();
     let packets = packets(&frames);
-    let one = merged(collectors(parallel(1), &packets));
+    let one = merged(events(parallel(1), &packets));
     let numbered: Vec<(u64, Vec<u8>)> = (1..).zip(frames.iter().cloned()).collect();
     for workers in [1, 4] {
         let blocks = numbered.chunks(97).map(|chunk| Block(chunk.to_vec()));
-        let make = |worker| Collector {
-            worker,
-            events: Vec::new(),
-        };
-        let per_worker = parallel(workers).run_blocks(blocks, make).unwrap();
+        let per_worker = parallel(workers)
+            .run_blocks(blocks, |_| Vec::new())
+            .unwrap();
         assert_eq!(merged(per_worker), one, "{workers} workers");
     }
 }
@@ -276,13 +265,14 @@ fn a_custom_key_decides_too() {
         Walk::Continue
     });
     let mut owners: HashMap<String, usize> = HashMap::new();
-    for collector in collectors(parallel(4).flow_key(key), &packets) {
-        for event in &collector.events {
+    let events = events(parallel(4).flow_key(key), &packets);
+    for (worker, events) in events.iter().enumerate() {
+        for event in events {
             if let EventKind::Layer(layer) = &event.kind {
                 if layer.protocol == ipv4::IPV4 && matches!(event.origin, Origin::Packet) {
                     let src = layer.value(ipv4::SRC).unwrap().to_string();
-                    let owner = *owners.entry(src.clone()).or_insert(collector.worker);
-                    assert_eq!(owner, collector.worker, "{src} on two workers");
+                    let owner = *owners.entry(src.clone()).or_insert(worker);
+                    assert_eq!(owner, worker, "{src} on two workers");
                 }
             }
         }
@@ -294,13 +284,17 @@ fn a_custom_key_decides_too() {
 fn a_panicking_worker_ends_the_run_with_an_error() {
     let frames = traffic();
     let packets = packets(&frames);
-    let result = parallel(3).run(packets.iter().copied(), |worker| {
-        move |event: Event<'_>| {
-            if worker == 1 && event.packet > 100 {
+    let result = Mola::new(mola_protocols::registry())
+        .on(PACKET, |worker: &mut usize, event| {
+            if *worker == 1 && event.packet.number > 100 {
                 panic!("on purpose");
             }
-        }
-    });
+        })
+        .parallel()
+        .unwrap()
+        .workers(3)
+        .flow_keys(mola_protocols::flow_keys())
+        .run(packets.iter().copied(), |worker| worker);
     let error = result.err().unwrap();
     assert_eq!((error.worker, error.message.as_str()), (1, "on purpose"));
 }
@@ -467,7 +461,7 @@ fn stack_keys_that_cannot_compile_are_refused() {
     use mola_protocols::{ethernet, vxlan};
     let refused = |key: StackKey| {
         let result = std::panic::catch_unwind(|| parallel(2).flow_key(key));
-        let panic = result.expect_err("refused");
+        let panic = result.err().expect("refused");
         panic
             .downcast_ref::<String>()
             .cloned()

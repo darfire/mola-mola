@@ -4,9 +4,9 @@ use std::ops::Range;
 use std::time::Duration;
 
 use mola_core::{
-    Carries, Connections, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Level,
-    Next, NextProtocol, OnLayer, PacketDissector, ProtocolId, Require, Segment, Selector, Signal,
-    Value, decode, fields,
+    Carries, Connections, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next,
+    NextProtocol, OnLayer, PacketDissector, ProtocolId, Require, Segment, Selector, Signal, Value,
+    decode, fields,
 };
 
 use crate::be16;
@@ -191,8 +191,7 @@ impl PacketDissector for Tcp {
     }
 
     fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {
-        // All of these are details.
-        if list.level() < Level::Full || data.len() <= MIN_HEADER {
+        if data.len() <= MIN_HEADER {
             return;
         }
         let header = header_bytes(data[12]);

@@ -6,7 +6,6 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
-use crate::engine::recycle;
 use crate::event::FieldSource;
 use crate::events::{Callbacks, ConnectionStart, ProtocolEvent};
 use crate::plan::{Ahead, Needs, Plan};
@@ -15,11 +14,15 @@ use crate::registry::Entry;
 use crate::streams::StreamOut;
 use crate::{
     BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Discard, DissectError, EventId,
-    EventType, Field, Filter, Fragment, Keys, Layer, LayerContext, Level, MAX_LAYERS, Next, Notice,
-    Origin, Packet, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry,
+    EventType, Field, Filter, Fragment, Keys, Layer, LayerContext, Next, Notice, Origin, Packet,
+    Parallel, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry,
     Segment, Selector, Signal, StreamData, StreamEnd, StreamGap, Timestamp, Undissected,
     UndissectedReason,
 };
+
+/// The most layers analyzed in one packet, reassembled payloads included, which
+/// bounds the work that nested tunnels can cause.
+pub const MAX_LAYERS: usize = 32;
 
 /// Analyzes packets, and calls back on events.
 ///
@@ -41,25 +44,27 @@ use crate::{
 /// example, streams are put back in order only if a stream event is registered.
 ///
 /// Callbacks run inside [`process`](Self::process), on its thread. They share the
-/// application's state, `S`.
+/// application's state, `S`. To use several threads, see [`Builder::parallel`].
 pub struct Mola<S> {
     setup: Setup<S>,
     live: Live<S>,
 }
 
-/// What stays the same during a run.
-struct Setup<S> {
-    registry: Registry,
+/// What stays the same during a run. Workers share it.
+pub(crate) struct Setup<S> {
+    pub registry: Registry,
     plan: Plan,
     callbacks: Callbacks<S>,
     /// Which of the layer callbacks are for each registered protocol.
     layer_callbacks: Box<[Vec<usize>]>,
     /// The events wanted from each registered protocol.
     wanted: Box<[Vec<EventId>]>,
+    pub fragment_limits: ReassemblyLimits,
+    connection_limits: ConnectionLimits,
 }
 
-/// What changes with each packet.
-struct Live<S> {
+/// What changes with each packet. Each worker has its own.
+pub(crate) struct Live<S> {
     state: S,
     reassembler: Reassembler,
     tracker: Tracker,
@@ -78,6 +83,7 @@ pub struct Builder<S> {
     registry: Registry,
     filter: Option<Filter>,
     callbacks: Callbacks<S>,
+    stop_after: Vec<ProtocolId>,
     defragment: bool,
     fragment_limits: ReassemblyLimits,
     connection_limits: ConnectionLimits,
@@ -91,6 +97,7 @@ impl<S> Mola<S> {
             registry,
             filter: None,
             callbacks: Callbacks::default(),
+            stop_after: Vec::new(),
             defragment: false,
             fragment_limits: ReassemblyLimits::default(),
             connection_limits: ConnectionLimits::default(),
@@ -123,6 +130,14 @@ impl<S> Builder<S> {
         self
     }
 
+    /// Leaves alone what these protocols carry, in every packet. Neither the filter
+    /// nor any event sees it, and it is not reported as
+    /// [`UNDISSECTED`](crate::UNDISSECTED) either. Streams are still followed.
+    pub fn stop_after(mut self, protocols: impl IntoIterator<Item = ProtocolId>) -> Self {
+        self.stop_after.extend(protocols);
+        self
+    }
+
     /// Makes [`PACKET`](crate::PACKET) callbacks see the layers of fragmented
     /// payloads, in the packet that completes them. This takes looking for
     /// fragments in every packet. Other events need no such request.
@@ -147,6 +162,18 @@ impl<S> Builder<S> {
     /// Finishes the setup. `state` is what callbacks get to work with, and
     /// [`Mola::finish`] returns it.
     pub fn build(self, state: S) -> Result<Mola<S>, BuildError> {
+        let setup = self.setup()?;
+        let live = Live::new(&setup, state, 0, 1);
+        Ok(Mola { setup, live })
+    }
+
+    /// Finishes the setup for a run on several threads. Workers share the
+    /// callbacks, and each has a state of its own.
+    pub fn parallel(self) -> Result<Parallel<S>, BuildError> {
+        Ok(Parallel::new(self.setup()?))
+    }
+
+    fn setup(self) -> Result<Setup<S>, BuildError> {
         let callbacks = self.callbacks;
         let streams = !callbacks.stream_data.is_empty()
             || !callbacks.stream_gap.is_empty()
@@ -158,6 +185,7 @@ impl<S> Builder<S> {
                 || !callbacks.connection_packet.is_empty()
                 || !callbacks.connection_end.is_empty(),
             streams,
+            stop: self.stop_after,
             all: self.defragment
                 || !callbacks.undissected.is_empty()
                 || !callbacks.discarded.is_empty(),
@@ -187,24 +215,14 @@ impl<S> Builder<S> {
                 entry.events.iter().copied().filter(is_wanted).collect()
             })
             .collect();
-        Ok(Mola {
-            setup: Setup {
-                registry: self.registry,
-                plan,
-                callbacks,
-                layer_callbacks,
-                wanted,
-            },
-            live: Live {
-                state,
-                reassembler: Reassembler::new(self.fragment_limits),
-                tracker: Tracker::new(self.connection_limits),
-                steps: Vec::new(),
-                events: Vec::new(),
-                selectors: Vec::new(),
-                keys: Vec::new(),
-                last_packet: 0,
-            },
+        Ok(Setup {
+            registry: self.registry,
+            plan,
+            callbacks,
+            layer_callbacks,
+            wanted,
+            fragment_limits: self.fragment_limits,
+            connection_limits: self.connection_limits,
         })
     }
 }
@@ -215,17 +233,83 @@ impl<S> Mola<S> {
     /// Copies no packet data, except fragments and early stream data, and
     /// allocates nothing once its buffers fit the traffic.
     pub fn process(&mut self, packet: &Packet<'_>) {
-        self.live.last_packet = packet.number;
-        if let Some(now) = packet.timestamp {
-            self.expire(packet.number, now);
+        self.live.process(&self.setup, packet);
+    }
+
+    /// Lets time pass without a packet, so that timeouts still happen on a quiet
+    /// link. Events it causes carry the number of the last packet.
+    pub fn tick(&mut self, now: Timestamp) {
+        self.live.tick(&self.setup, now);
+    }
+
+    /// Ends the run. Connections still open end as
+    /// [`Unfinished`](crate::EndReason::Unfinished). Returns the state.
+    pub fn finish(self) -> S {
+        self.live.finish(&self.setup)
+    }
+
+    /// The application's state.
+    pub fn state(&self) -> &S {
+        &self.live.state
+    }
+
+    /// The application's state, for changing it between packets.
+    pub fn state_mut(&mut self) -> &mut S {
+        &mut self.live.state
+    }
+
+    /// What connection tracking has done so far. All zero if no event needs it.
+    pub fn connection_stats(&self) -> ConnectionStats {
+        self.live.tracker.stats()
+    }
+
+    /// What putting fragments together has done so far. All zero if neither the
+    /// filter nor an event needs it.
+    pub fn fragment_stats(&self) -> ReassemblyStats {
+        self.live.reassembler.stats()
+    }
+}
+
+impl<S> Live<S> {
+    /// For one of `workers`, which get equal shares of the limits and never give
+    /// connections the same number.
+    pub fn new(setup: &Setup<S>, state: S, worker: usize, workers: usize) -> Self {
+        // A limit of nothing stays that.
+        let share = |n: usize| (n / workers).max(n.min(1));
+        let (fragments, connections) = (setup.fragment_limits, setup.connection_limits);
+        let mut tracker = Tracker::new(ConnectionLimits {
+            connections: share(connections.connections),
+            stream_memory: share(connections.stream_memory),
+            ..connections
+        });
+        tracker.number_from(worker as u64, workers as u64);
+        Self {
+            state,
+            reassembler: Reassembler::new(ReassemblyLimits {
+                memory: share(fragments.memory),
+                payloads: share(fragments.payloads),
+                ..fragments
+            }),
+            tracker,
+            steps: Vec::new(),
+            events: Vec::new(),
+            selectors: Vec::new(),
+            keys: Vec::new(),
+            last_packet: 0,
         }
-        let (setup, live) = (&self.setup, &mut self.live);
+    }
+
+    pub fn process(&mut self, setup: &Setup<S>, packet: &Packet<'_>) {
+        self.last_packet = packet.number;
+        if let Some(now) = packet.timestamp {
+            self.expire(setup, packet.number, now);
+        }
         let matched = !setup.plan.has_filter();
-        live.steps.clear();
-        live.events.clear();
+        self.steps.clear();
+        self.events.clear();
         let mut walk = Walk {
             setup,
-            live,
+            live: self,
             packet,
             layers: 0,
             matched,
@@ -251,18 +335,16 @@ impl<S> Mola<S> {
         let start = Selector::LinkType(packet.link_type);
         walk.live.selectors.push(start);
         walk.run(&whole, None, &mut keys);
-        self.live.keys.push(recycle(keys.0));
+        self.keys.push(recycle(keys.0));
     }
 
-    /// Lets time pass without a packet, so that timeouts still happen on a quiet
-    /// link. Events it causes carry the number of the last packet.
-    pub fn tick(&mut self, now: Timestamp) {
-        self.expire(self.live.last_packet, now);
+    pub fn tick(&mut self, setup: &Setup<S>, now: Timestamp) {
+        self.expire(setup, self.last_packet, now);
     }
 
-    fn expire(&mut self, packet: u64, now: Timestamp) {
-        let callbacks = &self.setup.callbacks;
-        let live = &mut self.live;
+    fn expire(&mut self, setup: &Setup<S>, packet: u64, now: Timestamp) {
+        let callbacks = &setup.callbacks;
+        let live = self;
         let state = &mut live.state;
         if !live.reassembler.is_idle() {
             live.reassembler.expire(now, &mut |discard| {
@@ -282,10 +364,8 @@ impl<S> Mola<S> {
         }
     }
 
-    /// Ends the run. Connections still open end as
-    /// [`Unfinished`](crate::EndReason::Unfinished). Returns the state.
-    pub fn finish(self) -> S {
-        let mut live = self.live;
+    pub fn finish(self, setup: &Setup<S>) -> S {
+        let mut live = self;
         let at = Source {
             packet: live.last_packet,
             timestamp: None,
@@ -295,29 +375,8 @@ impl<S> Mola<S> {
         };
         let state = &mut live.state;
         live.tracker
-            .finish(&mut |out| end_connection(&self.setup.callbacks, state, &at, out));
+            .finish(&mut |out| end_connection(&setup.callbacks, state, &at, out));
         live.state
-    }
-
-    /// The application's state.
-    pub fn state(&self) -> &S {
-        &self.live.state
-    }
-
-    /// The application's state, for changing it between packets.
-    pub fn state_mut(&mut self) -> &mut S {
-        &mut self.live.state
-    }
-
-    /// What connection tracking has done so far. All zero if no event needs it.
-    pub fn connection_stats(&self) -> ConnectionStats {
-        self.live.tracker.stats()
-    }
-
-    /// What putting fragments together has done so far. All zero if neither the
-    /// filter nor an event needs it.
-    pub fn fragment_stats(&self) -> ReassemblyStats {
-        self.live.reassembler.stats()
     }
 }
 
@@ -514,6 +573,9 @@ impl<S> Walk<'_, S> {
                 Ok(Next::Fragment(payload)) => (payload, Some(parsed.fragment)),
                 Ok(Next::Done) | Err(_) => break,
             };
+            if plan.stop[index] {
+                break;
+            }
             parent = Some(index);
             range = offset + payload.start..offset + payload.end;
             if let Some(fragment) = fragment {
@@ -774,6 +836,7 @@ impl<S> Walk<'_, S> {
         let mut event = PacketEvent {
             packet: self.packet,
             registry: &self.setup.registry,
+            plan: &self.setup.plan,
             found: complete.then_some((&live.steps, buffer)),
             selectors: &mut live.selectors,
             keys: &mut live.keys,
@@ -888,7 +951,6 @@ fn layer<'a>(
         origin: origin(buffer.pieces),
         what: Layer {
             protocol: entry.protocol,
-            level: Level::Full,
             offset: place.offset,
             len: place.len,
             error,
@@ -1110,7 +1172,8 @@ pub struct PacketEvent<'a> {
     /// The packet.
     pub packet: &'a Packet<'a>,
     registry: &'a Registry,
-    /// Every step, if the engine went through the whole packet.
+    plan: &'a Plan,
+    /// Every step, if the analysis went through the whole packet.
     found: Option<(&'a [Step], &'a Buffer<'a>)>,
     selectors: &'a mut Vec<Selector>,
     keys: &'a mut Vec<Vec<Field<'static>>>,
@@ -1156,6 +1219,7 @@ impl PacketEvent<'_> {
         Layers {
             packet: self.packet,
             registry: self.registry,
+            plan: self.plan,
             connection: self.connection,
             skip: self.skip,
             source,
@@ -1167,6 +1231,7 @@ impl PacketEvent<'_> {
 pub struct Layers<'a> {
     packet: &'a Packet<'a>,
     registry: &'a Registry,
+    plan: &'a Plan,
     connection: Option<ConnectionId>,
     skip: &'a Cell<bool>,
     source: Found<'a>,
@@ -1245,6 +1310,7 @@ impl<'a> Layers<'a> {
                 let error = parsed.next.as_ref().err().copied();
                 let later = parsed.fragment.unwrap_or(UNPLACED).offset != 0;
                 *range = match parsed.next {
+                    _ if self.plan.stop[index] => 0..0,
                     // Only a first fragment makes sense alone.
                     Ok(Next::Fragment(_)) if later => 0..0,
                     Ok(Next::Payload(p) | Next::Quote(p) | Next::Fragment(p)) => {
@@ -1270,4 +1336,16 @@ impl Drop for Found<'_> {
             pool.push(recycle(std::mem::take(&mut keys.0)));
         }
     }
+}
+
+/// Empties a vector and changes the lifetime of its items, keeping its memory.
+/// `A` and `B` are the same type but for lifetimes.
+pub(crate) fn recycle<A, B>(mut items: Vec<A>) -> Vec<B> {
+    items.clear();
+    // Collecting in place reuses the allocation. The standard library does not
+    // promise this, so a test checks it.
+    items
+        .into_iter()
+        .map(|_| unreachable!("the vector is empty"))
+        .collect()
 }

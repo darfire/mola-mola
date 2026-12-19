@@ -2,7 +2,7 @@
 //!
 //! ```
 //! use mola_core::bench::Benchmark;
-//! use mola_core::{Depth, Engine, LinkType, Packet, Registry};
+//! use mola_core::{LinkType, Mola, PACKET, Packet, Registry};
 //!
 //! let packets = [Packet {
 //!     number: 1,
@@ -12,18 +12,19 @@
 //!     original_len: 3,
 //!     data: b"abc",
 //! }];
-//! let mut engine = Engine::new(Registry::new(), Depth::default());
+//! let mut mola = Mola::new(Registry::new())
+//!     .on(PACKET, |layers: &mut usize, packet| *layers += packet.layers().count())
+//!     .build(0)?;
 //! # let quick = std::time::Duration::from_millis(1);
 //! let report = Benchmark::new()
 //! #   .time(quick)
 //!     .run(&packets, |packets| {
 //!         for packet in packets {
-//!             engine.process(packet, |event| {
-//!                 std::hint::black_box(event);
-//!             });
+//!             mola.process(packet);
 //!         }
 //!     });
 //! println!("{:.0} packets per second", report.packets_per_second());
+//! # Ok::<(), mola_core::BuildError>(())
 //! ```
 //!
 //! Only trust results from optimized builds.
