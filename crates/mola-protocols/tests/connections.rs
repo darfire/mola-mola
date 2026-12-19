@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::{Event, EventKind, keep_connections};
 use mola_core::*;
-use mola_protocols::tcp;
+use mola_protocols::{ipv6, tcp, udp};
 
 const A: [u8; 4] = [10, 0, 0, 1];
 const B: [u8; 4] = [10, 0, 0, 2];
@@ -340,4 +340,130 @@ fn ids_are_stable_within_a_run_and_time_is_capture_time() {
         infos[0].id, infos[1].id,
         "after the timeout, a new connection"
     );
+}
+
+type Log = Vec<String>;
+
+/// What an event's connection looks like: both sides, and packets so far.
+fn describe(connection: Option<Connection<'_>>) -> String {
+    let Some(connection) = connection else {
+        return "none".into();
+    };
+    let (from, to) = (connection.initiator(), connection.responder());
+    let packets = connection.packets();
+    format!("{} {from} > {to} {packets:?}", connection.protocol())
+}
+
+#[test]
+fn events_know_their_connection() {
+    let mut mola = Mola::new(mola_protocols::registry())
+        .on(CONNECTION_START, |log: &mut Log, start| {
+            let connection = start.connection().unwrap();
+            assert_eq!(Some(connection.id()), start.connection_id());
+            assert_eq!(connection.first_seen(), start.timestamp);
+            log.push(format!("start {}", describe(Some(connection))));
+        })
+        .on(STREAM_DATA, |log, data| {
+            let sender = data.connection().unwrap().side(data.direction);
+            log.push(format!("{} bytes from {sender}", data.bytes.len()));
+        })
+        .on(tcp::LAYER, |_, layer| {
+            assert!(layer.connection().is_none(), "not known yet");
+        })
+        .on(PACKET, |log, packet| {
+            let inner = packet.layers().last().unwrap();
+            let inner = describe(inner.connection());
+            let own = describe(packet.connection());
+            assert_eq!(own, inner);
+            log.push(format!("packet {own}"));
+        })
+        .on(CONNECTION_END, |log, end| {
+            let connection = end.connection().unwrap();
+            assert_eq!(connection.packets(), end.packets);
+            assert_eq!(connection.bytes(), end.bytes);
+            assert_eq!(connection.last_seen(), end.last_seen);
+            log.push(format!("end {}", describe(Some(connection))));
+        })
+        .build(Log::new())
+        .unwrap();
+    let datas = [
+        // Seen from the reply on.
+        (0, tcp_from(B, SYN | ACK, b"")),
+        (1, tcp_from(B, ACK, b"hello")),
+        (2, tcp_from(A, RST, b"")),
+        (3, ipv4(A, B, 1, 0, &[8, 0, 0, 0, 0, 1, 0, 1])),
+    ];
+    packets(&datas).iter().for_each(|p| mola.process(p));
+    let tcp = "tcp 10.0.0.1:40000 > 10.0.0.2:80";
+    assert_eq!(
+        mola.finish(),
+        [
+            format!("start {tcp} [0, 1]"),
+            format!("packet {tcp} [0, 1]"),
+            // The first one took the place of the SYN.
+            "4 bytes from 10.0.0.2:80".into(),
+            format!("packet {tcp} [0, 2]"),
+            format!("end {tcp} [1, 2]"),
+            format!("packet {tcp} [1, 2]"),
+            "packet none".into(),
+        ]
+    );
+}
+
+#[test]
+fn a_connection_that_makes_room_is_told_apart_from_the_new_one() {
+    let limits = ConnectionLimits {
+        connections: 1,
+        ..ConnectionLimits::default()
+    };
+    let mut mola = Mola::new(mola_protocols::registry())
+        .connection_limits(limits)
+        .on(CONNECTION_END, |log: &mut Log, end| {
+            log.push(describe(end.connection()));
+        })
+        .build(Log::new())
+        .unwrap();
+    let datas = [(0, tcp_from(A, ACK, b"")), (1, udp_from(B, b"answer"))];
+    packets(&datas).iter().for_each(|p| mola.process(p));
+    assert_eq!(
+        mola.finish(),
+        [
+            "tcp 10.0.0.1:40000 > 10.0.0.2:80 [1, 0]",
+            "udp 10.0.0.2:53 > 10.0.0.1:5000 [1, 0]"
+        ]
+    );
+}
+
+#[test]
+fn endpoints_of_either_family() {
+    let mut data = vec![0x60, 0, 0, 0, 0, 12, 17, 64];
+    data.extend([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    data.extend([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+    data.extend(datagram(5000, 53, b"what"));
+    let mut mola = Mola::new(mola_protocols::registry())
+        .on(CONNECTION_START, |count: &mut usize, start| {
+            let connection = start.connection().unwrap();
+            let (from, to) = (connection.initiator(), connection.responder());
+            assert_eq!(from.to_string(), "[2001:db8::1]:5000");
+            assert_eq!(to.ip(), Some("2001:db8::2".parse().unwrap()));
+            assert_eq!((from.port(), to.port()), (Some(5000), Some(53)));
+            // Either field of a pair gives this side's value.
+            assert_eq!(to.value(udp::SRC_PORT), Some(53u16.into()));
+            assert_eq!(to.value(udp::DST_PORT), Some(53u16.into()));
+            assert_eq!(to.value(ipv6::SRC), to.ip().map(Value::Ip));
+            assert_eq!(to.value(tcp::SRC_PORT), None);
+            assert_eq!(to.value(udp::LENGTH), None);
+            *count += 1;
+        })
+        .build(0)
+        .unwrap();
+    mola.process(&Packet {
+        number: 1,
+        timestamp: None,
+        link_type: LinkType::IPV6,
+        interface: 0,
+        original_len: data.len() as u32,
+        data: &data,
+    });
+    assert_eq!(mola.finish(), 1);
 }

@@ -485,3 +485,19 @@ fn damaged_data_does_no_harm() {
         mola.finish();
     }
 }
+
+#[test]
+fn a_certificate_knows_whose_it_is() {
+    let mut mola = Mola::new(registry())
+        .on(tls::CERTIFICATE, |log: &mut Log, event| {
+            let Origin::Stream { direction, .. } = event.origin else {
+                panic!("not from a stream");
+            };
+            let connection = event.connection().unwrap();
+            log.push(connection.side(direction).to_string());
+        })
+        .build(Log::new())
+        .unwrap();
+    talk(&mut mola, PORT, &full(), 1460);
+    assert_eq!(mola.finish(), ["10.0.0.2:443", "10.0.0.1:40000"]);
+}

@@ -7,6 +7,7 @@
 use std::cell::Cell;
 use std::ops::{Deref, Range};
 
+use crate::connection::{Connection, Link};
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, Field, FieldId, Layer, Origin,
     PacketEvent, ProtocolId, StreamData, StreamEnd, StreamGap, Timestamp, UndissectedReason, Value,
@@ -26,16 +27,38 @@ pub struct Notice<'a, T> {
     pub origin: Origin<'a>,
     /// What happened.
     pub what: T,
-    pub(crate) connection: Option<ConnectionId>,
+    pub(crate) connection: Link<'a>,
     pub(crate) skip: Option<&'a Cell<bool>>,
 }
 
 impl<T> Notice<'_, T> {
+    /// The connection that this is about, or that carries it: both sides' addresses
+    /// and ports, and what was counted so far. `None` if
+    /// [`connection_id`](Self::connection_id) is.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(registry: Registry) -> Builder<Vec<String>> {
+    /// Mola::new(registry).on(STREAM_GAP, |log: &mut Vec<String>, gap| {
+    ///     if let Some(connection) = gap.connection() {
+    ///         let (from, to) = (connection.initiator(), connection.responder());
+    ///         log.push(format!("{from} to {to}: {} bytes lost", gap.len));
+    ///     }
+    /// })
+    /// # }
+    /// ```
+    pub fn connection(&self) -> Option<Connection<'_>> {
+        self.connection.get()
+    }
+
     /// The connection that this is about, or that carries it, if connections of
     /// that protocol are tracked. They are if an event about connections or
     /// streams is registered.
+    ///
+    /// The layer that carries a connection, such as TCP's, is reported before its
+    /// connection is known, so its own events have none.
     pub fn connection_id(&self) -> Option<ConnectionId> {
-        self.connection
+        self.connection.id()
     }
 
     /// Says that the application is done with this connection, which saves the

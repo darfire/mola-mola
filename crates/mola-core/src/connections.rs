@@ -4,11 +4,12 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
+use crate::connection::{Connection, Facts, Pairs};
 use crate::hash::Seeded;
 use crate::messages::{Follower, Message, Protocols, Room};
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
-    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, FieldId, ProtocolId, Signal,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, ProtocolId, Signal,
     Timestamp,
 };
 
@@ -81,13 +82,13 @@ pub struct ConnectionStats {
 /// What the tracker reports, in the order it happens.
 pub(crate) enum Out<'a> {
     /// Which connection the packet belongs to.
-    Connection(ConnectionInfo),
+    Connection(Connection<'a>, ConnectionInfo),
     /// What its stream's reassembly found.
-    Stream(ConnectionId, StreamOut<'a>),
+    Stream(Connection<'a>, StreamOut<'a>),
     /// What a protocol in its streams reports.
-    Message(ConnectionId, Message<'a>),
+    Message(Connection<'a>, Message<'a>),
     /// A connection is over.
-    Ended(ConnectionEnd),
+    Ended(Connection<'a>, ConnectionEnd),
 }
 
 /// Both endpoints of a connection, the lower side first, as 64-bit words.
@@ -101,6 +102,12 @@ pub(crate) struct ConnectionKey {
 impl ConnectionKey {
     /// Words per side: an IPv6 address takes two, a port one.
     const SIDE: usize = 4;
+
+    /// The words of one side.
+    pub fn side(&self, lower: bool) -> &[u64] {
+        let (low, high) = self.words[1..].split_at(Self::SIDE);
+        if lower { low } else { high }
+    }
 }
 
 impl PartialEq for ConnectionKey {
@@ -129,7 +136,7 @@ impl std::fmt::Debug for ConnectionKey {
 }
 
 /// The endpoints of one layer: its bytes, and the pairs that swap.
-pub(crate) type Endpoints<'a> = (&'a [u8], &'static [(FieldId, FieldId)]);
+pub(crate) type Endpoints<'a> = (&'a [u8], Pairs);
 
 /// A field of up to 16 bytes as one or two words, without library calls.
 fn words(bytes: &[u8]) -> Option<(u64, Option<u64>)> {
@@ -206,16 +213,10 @@ pub(crate) type Id = (ProtocolId, ConnectionKey);
 
 #[derive(Debug)]
 struct Flow {
-    id: ConnectionId,
+    facts: Facts,
     serial: u64,
-    /// Whether the initiator is the lower side of the key.
-    initiator_is_lower: bool,
-    first_seen: Option<Timestamp>,
-    last_seen: Option<Timestamp>,
     /// When it was last put in its queue.
     queued_at: Option<Timestamp>,
-    packets: [u64; 2],
-    bytes: [u64; 2],
     /// Which sides have closed.
     closed: [bool; 2],
     /// Whether the application is done with it, so that only its end matters.
@@ -257,6 +258,8 @@ pub(crate) struct Seen {
     pub protocol: ProtocolId,
     pub key: ConnectionKey,
     pub sender_is_lower: bool,
+    /// What the key is made of.
+    pub pairs: [Pairs; 2],
     pub len: usize,
     pub timestamp: Option<Timestamp>,
     pub signal: Option<Signal>,
@@ -355,9 +358,13 @@ impl Tracker {
             }
         };
         let flow = self.table.get_mut(&id).expect("still there");
+        let connection = Connection {
+            key: &id,
+            facts: &flow.facts,
+        };
         let skipped = flow.skipped;
         if !skipped {
-            out(Out::Connection(info));
+            out(Out::Connection(connection, info));
         }
         let unwanted =
             flow.ended || skipped || !flow.follower.wants(&self.protocols, info.direction);
@@ -371,9 +378,9 @@ impl Tracker {
                 missing,
                 &mut self.buffers,
                 &mut |s| {
-                    out(Out::Stream(info.id, s));
+                    out(Out::Stream(connection, s));
                     if self.protocols.any() {
-                        let out = &mut |m: Message<'_>| out(Out::Message(info.id, m));
+                        let out = &mut |m: Message<'_>| out(Out::Message(connection, m));
                         flow.follower.take(&self.protocols, s, &mut self.room, out);
                     }
                 },
@@ -387,15 +394,20 @@ impl Tracker {
         };
         let linger = self.limits.linger;
         let mut flow = self.table.remove(&id).expect("still there");
-        self.flush(&mut flow, out);
+        self.flush(&id, &mut flow, out);
         flow.ended = true;
         // Remembered a little longer, for its last packets.
         flow.idle = linger;
         self.count(reason);
-        out(Out::Ended(end_of(&flow, seen.protocol, reason)));
+        out(end_of(&id, &flow, reason));
         self.table.insert(id, flow);
         self.queue(id);
         skipped
+    }
+
+    pub fn get<'a>(&'a self, key: &'a Id) -> Option<Connection<'a>> {
+        let facts = &self.table.get(key)?.facts;
+        Some(Connection { key, facts })
     }
 
     /// Stops following a connection, and frees what its streams hold.
@@ -430,15 +442,15 @@ impl Tracker {
                     continue;
                 };
                 // Connections without capture times never time out.
-                let Some(last) = flow.last_seen else {
+                let Some(last) = flow.facts.last_seen else {
                     break;
                 };
                 if now.as_nanos().saturating_sub(last.as_nanos()) > idle {
                     self.queues[queue].1.pop_front();
                     if let Some(flow) = self.remove(&id) {
-                        self.end(flow, id.0, EndReason::Timeout, out);
+                        self.end(&id, flow, EndReason::Timeout, out);
                     }
-                } else if flow.queued_at != flow.last_seen {
+                } else if flow.queued_at != flow.facts.last_seen {
                     // Active since it was queued: to the back, in order again.
                     self.queues[queue].1.pop_front();
                     self.queue(id);
@@ -452,44 +464,41 @@ impl Tracker {
     /// Reports every open connection as unfinished, and forgets them all.
     pub fn finish(&mut self, out: &mut impl FnMut(Out<'_>)) {
         let mut all: Vec<_> = self.table.drain().collect();
-        all.sort_by_key(|(_, flow)| flow.id);
-        for ((protocol, _), flow) in all {
-            self.end(flow, protocol, EndReason::Unfinished, out);
+        all.sort_by_key(|(_, flow)| flow.facts.id);
+        for (id, flow) in all {
+            self.end(&id, flow, EndReason::Unfinished, out);
         }
         self.queues.clear();
     }
 
     /// Ends a connection taken out of the table: passes on what its streams
     /// still hold, then reports its end, unless that was done already.
-    fn end(
-        &mut self,
-        mut flow: Flow,
-        protocol: ProtocolId,
-        reason: EndReason,
-        out: &mut impl FnMut(Out<'_>),
-    ) {
+    fn end(&mut self, id: &Id, mut flow: Flow, reason: EndReason, out: &mut impl FnMut(Out<'_>)) {
         if flow.ended {
             self.release(&mut flow);
             return;
         }
-        self.flush(&mut flow, out);
+        self.flush(id, &mut flow, out);
         self.count(reason);
-        out(Out::Ended(end_of(&flow, protocol, reason)));
+        out(end_of(id, &flow, reason));
     }
 
     /// Passes on what a connection's streams still hold, with gaps for the
     /// holes, and gives their memory back.
-    fn flush(&mut self, flow: &mut Flow, out: &mut impl FnMut(Out<'_>)) {
-        let id = flow.id;
+    fn flush(&mut self, id: &Id, flow: &mut Flow, out: &mut impl FnMut(Out<'_>)) {
+        let connection = Connection {
+            key: id,
+            facts: &flow.facts,
+        };
         if let Some(streams) = &mut flow.streams {
             for (stream, direction) in streams
                 .iter_mut()
                 .zip([Direction::FromInitiator, Direction::FromResponder])
             {
                 stream.flush(direction, &mut self.buffers, &mut |s| {
-                    out(Out::Stream(id, s));
+                    out(Out::Stream(connection, s));
                     if self.protocols.any() {
-                        let out = &mut |m: Message<'_>| out(Out::Message(id, m));
+                        let out = &mut |m: Message<'_>| out(Out::Message(connection, m));
                         flow.follower.take(&self.protocols, s, &mut self.room, out);
                     }
                 });
@@ -522,14 +531,17 @@ impl Tracker {
         self.table.insert(
             id,
             Flow {
-                id: connection,
+                facts: Facts {
+                    id: connection,
+                    initiator_is_lower,
+                    pairs: seen.pairs,
+                    first_seen: seen.timestamp,
+                    last_seen: seen.timestamp,
+                    packets: [0; 2],
+                    bytes: [0; 2],
+                },
                 serial: self.serial,
-                initiator_is_lower,
-                first_seen: seen.timestamp,
-                last_seen: seen.timestamp,
                 queued_at: None,
-                packets: [0; 2],
-                bytes: [0; 2],
                 closed: [false; 2],
                 skipped: false,
                 ended: false,
@@ -549,7 +561,7 @@ impl Tracker {
             return;
         };
         flow.serial = serial;
-        flow.queued_at = flow.last_seen;
+        flow.queued_at = flow.facts.last_seen;
         let idle = flow.idle;
         let queue = match self.queues.iter().position(|(d, _)| *d == idle) {
             Some(queue) => queue,
@@ -588,7 +600,7 @@ impl Tracker {
         };
         let (id, _) = self.queues[q].1.pop_front().expect("found above");
         if let Some(flow) = self.remove(&id) {
-            self.end(flow, id.0, EndReason::Evicted, out);
+            self.end(&id, flow, EndReason::Evicted, out);
         }
     }
 
@@ -611,17 +623,17 @@ impl Tracker {
 /// Counts a packet in its connection. Returns what to report, and a reason to
 /// end the connection if the packet ends it.
 fn observe(flow: &mut Flow, seen: &Seen, started: bool) -> (ConnectionInfo, Option<EndReason>) {
-    let direction = if seen.sender_is_lower == flow.initiator_is_lower {
+    let direction = if seen.sender_is_lower == flow.facts.initiator_is_lower {
         Direction::FromInitiator
     } else {
         Direction::FromResponder
     };
     let side = index(direction);
-    flow.packets[side] += 1;
-    flow.bytes[side] += seen.len as u64;
-    flow.last_seen = seen.timestamp.or(flow.last_seen);
+    flow.facts.packets[side] += 1;
+    flow.facts.bytes[side] += seen.len as u64;
+    flow.facts.last_seen = seen.timestamp.or(flow.facts.last_seen);
     let info = ConnectionInfo {
-        id: flow.id,
+        id: flow.facts.id,
         protocol: seen.protocol,
         direction,
         started,
@@ -638,21 +650,24 @@ fn observe(flow: &mut Flow, seen: &Seen, started: bool) -> (ConnectionInfo, Opti
     (info, reason.filter(|_| !flow.ended))
 }
 
-fn end_of(flow: &Flow, protocol: ProtocolId, reason: EndReason) -> ConnectionEnd {
-    ConnectionEnd {
-        id: flow.id,
-        protocol,
+fn end_of<'a>(key: &'a Id, flow: &'a Flow, reason: EndReason) -> Out<'a> {
+    let end = ConnectionEnd {
+        id: flow.facts.id,
+        protocol: key.0,
         reason,
-        first_seen: flow.first_seen,
-        last_seen: flow.last_seen,
-        packets: flow.packets,
-        bytes: flow.bytes,
-    }
+        first_seen: flow.facts.first_seen,
+        last_seen: flow.facts.last_seen,
+        packets: flow.facts.packets,
+        bytes: flow.facts.bytes,
+    };
+    let facts = &flow.facts;
+    Out::Ended(Connection { key, facts }, end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FieldId;
     use crate::decode;
 
     const IP: ProtocolId = ProtocolId::new("ip");

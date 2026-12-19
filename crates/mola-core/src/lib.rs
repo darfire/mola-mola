@@ -6,6 +6,7 @@
 //! [`Parallel`] does the same on several threads.
 
 pub mod bench;
+mod connection;
 mod connections;
 pub mod decode;
 mod dissect;
@@ -24,6 +25,7 @@ mod reassembly;
 mod registry;
 mod streams;
 
+pub use connection::{Connection, Endpoint};
 pub use connections::{ConnectionLimits, ConnectionStats};
 pub use dissect::{
     Carries, Connections, Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext,

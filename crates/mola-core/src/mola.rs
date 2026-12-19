@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::event::FieldSource;
 use crate::events::{Callbacks, ConnectionStart, ProtocolEvent};
@@ -770,7 +771,7 @@ impl<S> Walk<'_, S> {
                 timestamp: self.packet.timestamp,
                 origin: origin(buffer.at(*depth).pieces),
                 what: *what,
-                connection: self.within.map(|(_, id)| id),
+                connection: Link::within(&live.tracker, &self.within),
                 skip: Some(&self.skip),
             };
             for callback in callbacks {
@@ -800,7 +801,7 @@ impl<S> Walk<'_, S> {
             // Its own connection, if it is to have one, is not known yet. Asking
             // to skip still works, below.
             if track.is_none() {
-                notice.connection = self.within.map(|(_, id)| id);
+                notice.connection = Link::within(&live.tracker, &self.within);
             }
             notice.skip = Some(&self.skip);
             for index in wanted {
@@ -848,7 +849,7 @@ impl<S> Walk<'_, S> {
                     bytes: &buffer.at(place.depth).data[range],
                     layer,
                 },
-                connection: self.within.map(|(_, id)| id),
+                connection: Link::within(&live.tracker, &self.within),
                 skip: Some(&self.skip),
             };
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
@@ -874,7 +875,7 @@ impl<S> Walk<'_, S> {
             found: complete.then_some((&live.steps, buffer)),
             selectors: &mut live.selectors,
             keys: &mut live.keys,
-            connection: self.within.map(|(_, id)| id),
+            connection: Link::within(&live.tracker, &self.within),
             skip: &self.skip,
         };
         for callback in callbacks {
@@ -993,7 +994,7 @@ fn layer<'a>(
                 data: &buffer.data[place.offset..place.offset + place.len],
             },
         },
-        connection: None,
+        connection: Link::None,
         skip: None,
     }
 }
@@ -1032,6 +1033,7 @@ fn follow<S>(
         protocol: entry.protocol,
         key,
         sender_is_lower,
+        pairs: [lower.map_or(&[], |(_, pairs)| pairs), entry.endpoints],
         len: own.len(),
         timestamp: packet.timestamp,
         signal: track.signal,
@@ -1051,12 +1053,12 @@ fn follow<S>(
     let id = (entry.protocol, key);
     let mut within = None;
     let skipped = tracker.track(seen, segment, &mut |out| {
-        if let Out::Connection(info) = &out {
+        if let Out::Connection(_, info) = &out {
             within = Some((id, info.id));
         }
         // Others may be evicted before this one is known.
         let ours = within.is_some();
-        if ours || !matches!(out, Out::Ended(_) | Out::Stream(..) | Out::Message(..)) {
+        if ours || !matches!(out, Out::Ended(..) | Out::Stream(..) | Out::Message(..)) {
             connection(&setup.callbacks, state, &at, out);
         } else {
             let alone = Source {
@@ -1081,13 +1083,16 @@ struct Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    fn notice<T>(&self, connection: ConnectionId, what: T) -> Notice<'a, T> {
+    fn notice<'n, T>(&self, connection: Connection<'n>, what: T) -> Notice<'n, T>
+    where
+        'a: 'n,
+    {
         Notice {
             packet: self.packet,
             timestamp: self.timestamp,
             origin: origin(self.pieces),
             what,
-            connection: Some(connection),
+            connection: Link::Known(connection),
             skip: Some(self.skip),
         }
     }
@@ -1095,7 +1100,7 @@ impl<'a> Source<'a> {
 
 /// Passes on what happened to connections that are ending, one after another.
 fn end_connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: Out<'_>) {
-    let ended = matches!(out, Out::Ended(_));
+    let ended = matches!(out, Out::Ended(..));
     connection(callbacks, state, at, out);
     if ended {
         // Skipping applied to this one only.
@@ -1108,33 +1113,33 @@ fn end_connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, o
 fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: Out<'_>) {
     if at.skip.get() {
         match &out {
-            Out::Ended(_) => {}
-            Out::Connection(info) if info.started => {}
+            Out::Ended(..) => {}
+            Out::Connection(_, info) if info.started => {}
             _ => return,
         }
     }
     match out {
-        Out::Connection(info) => {
+        Out::Connection(of, info) => {
             if info.started {
                 for callback in &callbacks.connection_start {
                     let what = ConnectionStart {
                         connection: info,
                         keys: at.keys,
                     };
-                    callback(state, &mut at.notice(info.id, what));
+                    callback(state, &mut at.notice(of, what));
                 }
             }
             for callback in &callbacks.connection_packet {
-                callback(state, &mut at.notice(info.id, info));
+                callback(state, &mut at.notice(of, info));
             }
         }
-        Out::Ended(end) => {
+        Out::Ended(of, end) => {
             for callback in &callbacks.connection_end {
-                callback(state, &mut at.notice(end.id, end));
+                callback(state, &mut at.notice(of, end));
             }
         }
         Out::Stream(
-            connection,
+            of,
             StreamOut::Data {
                 direction,
                 offset,
@@ -1143,16 +1148,16 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
         ) => {
             for callback in &callbacks.stream_data {
                 let what = StreamData {
-                    connection,
+                    connection: of.id(),
                     direction,
                     offset,
                     bytes: Cow::Borrowed(bytes),
                 };
-                callback(state, &mut at.notice(connection, what));
+                callback(state, &mut at.notice(of, what));
             }
         }
         Out::Stream(
-            connection,
+            of,
             StreamOut::Gap {
                 direction,
                 offset,
@@ -1161,15 +1166,15 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
         ) => {
             for callback in &callbacks.stream_gap {
                 let what = StreamGap {
-                    connection,
+                    connection: of.id(),
                     direction,
                     offset,
                     len,
                 };
-                callback(state, &mut at.notice(connection, what));
+                callback(state, &mut at.notice(of, what));
             }
         }
-        Out::Message(id, message) => {
+        Out::Message(of, message) => {
             let Message {
                 protocol,
                 event,
@@ -1205,20 +1210,20 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                         timestamp: at.timestamp,
                         origin,
                         what,
-                        connection: Some(id),
+                        connection: Link::Known(of),
                         skip: Some(at.skip),
                     },
                 );
             }
         }
-        Out::Stream(connection, StreamOut::End { direction, offset }) => {
+        Out::Stream(of, StreamOut::End { direction, offset }) => {
             for callback in &callbacks.stream_end {
                 let what = StreamEnd {
-                    connection,
+                    connection: of.id(),
                     direction,
                     offset,
                 };
-                callback(state, &mut at.notice(connection, what));
+                callback(state, &mut at.notice(of, what));
             }
         }
     }
@@ -1237,7 +1242,7 @@ fn discarded<S>(
             timestamp,
             origin: Origin::Packet,
             what,
-            connection: None,
+            connection: Link::None,
             skip: None,
         };
         callback(state, &mut notice);
@@ -1254,7 +1259,7 @@ pub struct PacketEvent<'a> {
     found: Option<(&'a [Step], &'a Buffer<'a>)>,
     selectors: &'a mut Vec<Selector>,
     keys: &'a mut Vec<Vec<Field<'static>>>,
-    connection: Option<ConnectionId>,
+    connection: Link<'a>,
     skip: &'a Cell<bool>,
 }
 
@@ -1262,7 +1267,12 @@ impl PacketEvent<'_> {
     /// The innermost connection that the packet belongs to, if connections are
     /// tracked; see [`Notice::connection_id`].
     pub fn connection_id(&self) -> Option<ConnectionId> {
-        self.connection
+        self.connection.id()
+    }
+
+    /// That connection; see [`Notice::connection`].
+    pub fn connection(&self) -> Option<Connection<'_>> {
+        self.connection.get()
     }
 
     /// Says that the application is done with that connection. See
@@ -1309,7 +1319,7 @@ pub struct Layers<'a> {
     packet: &'a Packet<'a>,
     registry: &'a Registry,
     plan: &'a Plan,
-    connection: Option<ConnectionId>,
+    connection: Link<'a>,
     skip: &'a Cell<bool>,
     source: Found<'a>,
 }
