@@ -6,12 +6,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use mola_core::bench::Benchmark;
-use mola_core::{Depth, Engine, EventKind, Layer, Packet};
+use mola_core::{Depth, Engine, Event, EventKind, Layer, Packet, Parallel};
 use mola_io::CaptureSlice;
 
 use crate::{Failure, allocations, in_file};
 
-pub fn run(file: &Path, json: bool, time: Duration) -> Result<(), Failure> {
+/// The fewest packets in one pass when measuring several workers, so that
+/// starting threads does not dominate.
+const MIN_PARALLEL_PASS: usize = 200_000;
+
+pub fn run(file: &Path, json: bool, time: Duration, workers: usize) -> Result<(), Failure> {
     if cfg!(debug_assertions) {
         eprintln!("mola: this is a debug build, so the results mean little; use --release");
     }
@@ -22,6 +26,9 @@ pub fn run(file: &Path, json: bool, time: Duration) -> Result<(), Failure> {
         .map_err(|e| in_file(file, e))?;
     if packets.is_empty() {
         return Err(in_file(file, "no packets to measure"));
+    }
+    if workers > 1 {
+        return run_parallel(&packets, json, time, workers);
     }
 
     let mut bench = Bench {
@@ -63,6 +70,82 @@ pub fn run(file: &Path, json: bool, time: Duration) -> Result<(), Failure> {
     })?;
     bench.mode("values", |packets| {
         analyze(&mut engine, packets, |layer| {
+            layer.visit_fields(|field| {
+                black_box(field.value());
+            });
+        });
+    })?;
+    Ok(())
+}
+
+/// Measures distribution alone, then analysis on several workers.
+fn run_parallel(
+    packets: &[Packet<'_>],
+    json: bool,
+    time: Duration,
+    workers: usize,
+) -> Result<(), Failure> {
+    let repeats = MIN_PARALLEL_PASS.div_ceil(packets.len());
+    let many: Vec<Packet<'_>> = (0..repeats).flat_map(|_| packets.iter().copied()).collect();
+    let parallel = Parallel::new(mola_protocols::registry(), Depth::default())
+        .workers(workers)
+        .flow_key(mola_protocols::flow_key());
+    let shares = parallel.distribution(many.iter().copied());
+    let mean = many.len() as f64 / workers as f64;
+    let busiest = shares.iter().copied().max().unwrap_or(0) as f64;
+    let mut out = io::stdout();
+    if json {
+        let shares: Vec<String> = shares.iter().map(u64::to_string).collect();
+        writeln!(
+            out,
+            "{{\"workers\":{workers},\"packets_per_worker\":[{}],\"busiest_over_mean\":{:.3}}}",
+            shares.join(","),
+            busiest / mean
+        )?;
+    } else {
+        writeln!(
+            out,
+            "{} packets ({} repeated), {workers} workers",
+            many.len(),
+            packets.len()
+        )?;
+        writeln!(
+            out,
+            "packets per worker: {shares:?}, busiest {:.2}x the mean",
+            busiest / mean
+        )?;
+        writeln!(
+            out,
+            "{:<12}{:>14}{:>12}{:>12}{:>20}{:>16}",
+            "mode", "packets/s", "MB/s", "ns/packet", "(min to max)", "allocs/packet"
+        )?;
+    }
+    let mut bench = Bench {
+        benchmark: Benchmark::new().time(time),
+        packets: &many,
+        json,
+    };
+    bench.mode("distribute", |packets| {
+        black_box(parallel.distribution(packets.iter().copied()));
+    })?;
+    let run = |packets: &[Packet<'_>], look: fn(&Layer<'_>)| {
+        let sinks = parallel.run(packets.iter().copied(), |_| {
+            move |event: Event<'_>| match &event.kind {
+                EventKind::Layer(layer) => look(layer),
+                other => {
+                    black_box(other);
+                }
+            }
+        });
+        black_box(sinks.is_ok());
+    };
+    bench.mode("layers", |packets| {
+        run(packets, |layer| {
+            black_box(layer);
+        });
+    })?;
+    bench.mode("values", |packets| {
+        run(packets, |layer| {
             layer.visit_fields(|field| {
                 black_box(field.value());
             });

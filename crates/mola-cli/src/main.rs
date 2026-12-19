@@ -16,7 +16,8 @@ Analyzes pcap and pcapng captures.
 
 Usage:
   mola [OPTIONS] <FILE>                          Decode the packets
-  mola bench [--json] [--time <SECONDS>] <FILE>  Measure analysis speed
+  mola bench [--json] [--time <SECONDS>] [--workers <N>] <FILE>
+                                                 Measure analysis speed
 
 Options:
   --json                    Print one JSON object per line
@@ -24,6 +25,8 @@ Options:
   --level <PROTO>=<LEVEL>   Decode one protocol at its own level: skip,
                             identify, headers or full. Can be repeated
   --stop-after <PROTO,...>  Leave the payload of these protocols alone
+  --workers <N>             Analyze on N threads, spread by addresses and
+                            ports [default: 1]. Output stays in packet order
   --time <SECONDS>          How long to measure each mode [default: 1]
   -h, --help                Print this help
   -V, --version             Print the version
@@ -77,7 +80,9 @@ fn main() -> ExitCode {
         Ok(Parsed::Version) => {
             writeln!(io::stdout(), "mola {}", env!("CARGO_PKG_VERSION")).map_err(Failure::from)
         }
-        Ok(Parsed::Run(args)) if args.bench => bench::run(&args.file, args.list.json, args.time),
+        Ok(Parsed::Run(args)) if args.bench => {
+            bench::run(&args.file, args.list.json, args.time, args.list.workers)
+        }
         Ok(Parsed::Run(args)) => list::run(&args.file, &args.list),
         Err(message) => {
             eprintln!("mola: {message}\n\n{USAGE}");
@@ -109,6 +114,7 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
         full: false,
         levels: Vec::new(),
         stop_after: Vec::new(),
+        workers: 1,
     };
     let mut time = None;
     let mut file = None;
@@ -128,6 +134,16 @@ fn parse(args: impl Iterator<Item = OsString>) -> Result<Parsed, String> {
                 let value = args.next().ok_or("--stop-after needs protocols")?;
                 let names = value.to_str().unwrap_or_default().split(',');
                 list.stop_after.extend(names.map(str::to_owned));
+            }
+            Some("--workers") => {
+                let value = args.next().ok_or("--workers needs a number")?;
+                list.workers = value
+                    .to_str()
+                    .and_then(|n| n.parse().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| {
+                        format!("bad number of workers: {}", PathBuf::from(&value).display())
+                    })?;
             }
             Some("--time") if bench => {
                 let seconds = args.next().ok_or("--time needs a number of seconds")?;

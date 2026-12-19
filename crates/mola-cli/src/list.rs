@@ -1,14 +1,18 @@
 //! Lists the packets in a capture, with what they contain.
 
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 
 use mola_core::{
-    Depth, Discard, Engine, EventKind, Field, Layer, Level, Origin, Packet, Piece, ProtocolId,
-    Registry, Settings, Value,
+    Depth, Discard, Engine, Event, EventKind, Field, Layer, Level, Origin, Packet, PacketBlock,
+    Parallel, Piece, ProtocolId, Registry, Settings, Sink, UndissectedReason, Value,
 };
-use mola_io::CaptureReader;
+use mola_io::{CaptureReader, ChunkReader};
 
 use crate::{Failure, in_file};
 
@@ -21,6 +25,8 @@ pub struct Options {
     pub levels: Vec<(String, String)>,
     /// Protocols whose payload is left alone, by name.
     pub stop_after: Vec<String>,
+    /// Threads that analyze packets.
+    pub workers: usize,
 }
 
 /// Longest run of bytes shown in text, before it is cut short.
@@ -29,30 +35,23 @@ const MAX_TEXT_BYTES: usize = 32;
 pub fn run(file: &Path, options: &Options) -> Result<(), Failure> {
     let registry = mola_protocols::registry();
     let depth = depth(&registry, options).map_err(Failure::Usage)?;
+    if options.workers > 1 {
+        return run_parallel(file, options, registry, depth);
+    }
     let mut reader = CaptureReader::open(file).map_err(|e| in_file(file, e))?;
     let mut engine = Engine::new(registry.clone(), depth);
+    let mut printer = Printer::new(registry, options);
     let mut out = BufWriter::new(io::stdout().lock());
-    let mut text = String::new();
-    let mut details = String::new();
     let mut last = 0;
     loop {
         match reader.next_packet() {
             Ok(Some(packet)) => {
                 last = packet.number;
-                text.clear();
-                if options.json {
-                    json(&mut text, &packet, &mut engine);
-                } else {
-                    summary(
-                        &mut text,
-                        &mut details,
-                        &packet,
-                        &mut engine,
-                        &registry,
-                        options.full,
-                    );
+                printer.start(&packet);
+                engine.process(&packet, |event| printer.event(event));
+                if let Some((_, text)) = printer.finish() {
+                    out.write_all(text.as_bytes())?;
                 }
-                out.write_all(text.as_bytes())?;
             }
             Ok(None) => return Ok(out.flush()?),
             Err(error) => {
@@ -60,6 +59,206 @@ pub fn run(file: &Path, options: &Options) -> Result<(), Failure> {
                 return Err(in_file(file, format!("after packet {last}: {error}")));
             }
         }
+    }
+}
+
+/// Packets per batch of text that a worker hands to the writer.
+const BATCH: usize = 256;
+/// Most packets the writer holds while waiting for an earlier one. Past that,
+/// it writes what it has, and the late packet comes when it comes.
+const MAX_WINDOW: usize = 1 << 20;
+
+/// Analyzes on several threads, and writes in packet order.
+fn run_parallel(
+    file: &Path,
+    options: &Options,
+    registry: Registry,
+    depth: Depth,
+) -> Result<(), Failure> {
+    let mut reader = ChunkReader::open(file).map_err(|e| in_file(file, e))?;
+    let parallel = Parallel::new(registry.clone(), depth)
+        .workers(options.workers)
+        .flow_key(mola_protocols::flow_key());
+    let (send, receive) = sync_channel::<Batch>(options.workers * 4);
+    let pool = Arc::new(Mutex::new(Vec::new()));
+    // Set when output fails, so that reading stops.
+    let stopped = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (pool, stopped) = (Arc::clone(&pool), Arc::clone(&stopped));
+        std::thread::spawn(move || write_in_order(receive, &pool, &stopped))
+    };
+    let mut failure = None;
+    let mut last = 0;
+    let blocks = std::iter::from_fn(|| {
+        if stopped.load(Ordering::Relaxed) {
+            return None;
+        }
+        match reader.next_chunk() {
+            Ok(Some(chunk)) => {
+                last = chunk
+                    .len()
+                    .checked_sub(1)
+                    .map_or(last, |i| chunk.packet(i).number);
+                Some(chunk)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                failure = Some(error);
+                None
+            }
+        }
+    });
+    let make_sink = |_| Output {
+        printer: Printer::new(registry.clone(), options),
+        batch: Batch::default(),
+        send: send.clone(),
+        pool: Arc::clone(&pool),
+    };
+    let sinks = parallel.run_blocks(blocks, make_sink);
+    let result = sinks.map(|sinks| sinks.into_iter().for_each(Output::close));
+    drop(send);
+    let written = writer.join().expect("the writer does not panic");
+    if let Err(panic) = result {
+        return Err(Failure::Other(panic.to_string()));
+    }
+    written?;
+    match failure {
+        Some(error) => Err(in_file(file, format!("after packet {last}: {error}"))),
+        None => Ok(()),
+    }
+}
+
+/// Text for some packets: all of it, and where each packet's part ends.
+#[derive(Default)]
+struct Batch {
+    text: String,
+    ends: Vec<(u64, usize)>,
+}
+
+/// A worker's sink: prints each packet into a batch for the writer.
+struct Output {
+    printer: Printer,
+    batch: Batch,
+    send: SyncSender<Batch>,
+    pool: Arc<Mutex<Vec<Batch>>>,
+}
+
+impl Output {
+    fn keep_last(&mut self) {
+        if let Some((number, text)) = self.printer.finish() {
+            self.batch.text.push_str(text);
+            self.batch.ends.push((number, self.batch.text.len()));
+        }
+    }
+
+    fn send(&mut self) {
+        let spare = self.pool.lock().expect("never poisoned").pop();
+        let full = std::mem::replace(&mut self.batch, spare.unwrap_or_default());
+        // The writer stops listening only once everyone is done.
+        let _ = self.send.send(full);
+    }
+
+    /// Sends what is left.
+    fn close(mut self) {
+        self.keep_last();
+        if !self.batch.ends.is_empty() {
+            self.send();
+        }
+    }
+}
+
+impl Sink for Output {
+    fn start(&mut self, packet: &Packet<'_>) {
+        self.keep_last();
+        if self.batch.ends.len() >= BATCH {
+            self.send();
+        }
+        self.printer.start(packet);
+    }
+
+    fn event(&mut self, event: Event<'_>) {
+        self.printer.event(event);
+    }
+}
+
+/// Writes the workers' text in packet order. Packets are numbered from 1 with
+/// no gaps, so the next one to write is always known.
+fn write_in_order(
+    receive: Receiver<Batch>,
+    pool: &Mutex<Vec<Batch>>,
+    stopped: &AtomicBool,
+) -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    let mut result = Ok(());
+    // Batches being written, and how many of their packets are still waiting.
+    let mut batches: Vec<Option<(Batch, usize)>> = Vec::new();
+    // For each packet from `next` on: its batch and where its text is.
+    let mut waiting: VecDeque<Option<(usize, usize, usize)>> = VecDeque::new();
+    let mut next = 1u64;
+    // Packets given up on in the window, written whenever they come.
+    let mut skipped = HashSet::new();
+    let mut write = |text: &str, result: &mut io::Result<()>| {
+        if result.is_ok() {
+            *result = out.write_all(text.as_bytes());
+            if result.is_err() {
+                stopped.store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    for batch in receive {
+        let slot = batches.iter().position(Option::is_none).unwrap_or_else(|| {
+            batches.push(None);
+            batches.len() - 1
+        });
+        let mut start = 0;
+        let mut pending = 0;
+        for &(number, end) in &batch.ends {
+            if number < next || skipped.remove(&number) {
+                write(&batch.text[start..end], &mut result);
+            } else {
+                let at = (number - next) as usize;
+                if waiting.len() <= at {
+                    waiting.resize(at + 1, None);
+                }
+                waiting[at] = Some((slot, start, end));
+                pending += 1;
+            }
+            start = end;
+        }
+        batches[slot] = Some((batch, pending));
+        if pending == 0 {
+            recycle(&mut batches, slot, pool);
+        }
+        while waiting.len() > MAX_WINDOW && waiting.front() == Some(&None) {
+            waiting.pop_front();
+            skipped.insert(next);
+            next += 1;
+        }
+        while let Some(Some((slot, start, end))) = waiting.front().copied() {
+            waiting.pop_front();
+            next += 1;
+            let (batch, pending) = batches[slot].as_mut().expect("still waiting");
+            write(&batch.text[start..end], &mut result);
+            *pending -= 1;
+            if *pending == 0 {
+                recycle(&mut batches, slot, pool);
+            }
+        }
+    }
+    // A packet that never came; write the rest anyway.
+    for (slot, start, end) in waiting.into_iter().flatten() {
+        let (batch, _) = batches[slot].as_ref().expect("still waiting");
+        write(&batch.text[start..end], &mut result);
+    }
+    result?;
+    out.flush()
+}
+
+fn recycle(batches: &mut [Option<(Batch, usize)>], slot: usize, pool: &Mutex<Vec<Batch>>) {
+    if let Some((mut batch, _)) = batches[slot].take() {
+        batch.text.clear();
+        batch.ends.clear();
+        pool.lock().expect("never poisoned").push(batch);
     }
 }
 
@@ -101,33 +300,88 @@ fn parse_level(level: &str) -> Result<Level, String> {
     }
 }
 
-/// One line per packet, with each layer and its keys. With `full`, every field
-/// follows on lines of its own.
-fn summary(
-    out: &mut String,
-    details: &mut String,
-    packet: &Packet<'_>,
-    engine: &mut Engine,
-    registry: &Registry,
+/// Turns one packet's events into text or JSON, one packet at a time.
+struct Printer {
+    registry: Registry,
+    json: bool,
     full: bool,
-) {
-    let captured = packet.data.len();
-    // Writing to a string cannot fail.
-    let _ = write!(out, "{}  ", packet.number);
-    match packet.timestamp {
-        Some(timestamp) => {
-            let _ = write!(out, "{timestamp}");
+    /// The packet being printed, if any.
+    number: Option<u64>,
+    out: String,
+    details: String,
+    /// The reassembled payload being printed.
+    group: Option<(usize, Option<Piece>)>,
+    // For JSON.
+    first: bool,
+    undissected: String,
+    groups: Vec<Group>,
+    discarded: Vec<String>,
+}
+
+impl Printer {
+    fn new(registry: Registry, options: &Options) -> Self {
+        Self {
+            registry,
+            json: options.json,
+            full: options.full,
+            number: None,
+            out: String::new(),
+            details: String::new(),
+            group: None,
+            first: true,
+            undissected: String::new(),
+            groups: Vec::new(),
+            discarded: Vec::new(),
         }
-        None => out.push_str("no timestamp"),
     }
-    let _ = write!(out, "  {captured} of {} bytes", packet.original_len);
-    let details = &mut *details;
-    details.clear();
-    let mut group = None;
-    engine.process(packet, |event| {
+
+    fn start(&mut self, packet: &Packet<'_>) {
+        self.number = Some(packet.number);
+        self.out.clear();
+        self.details.clear();
+        self.group = None;
+        self.first = true;
+        self.undissected.clear();
+        self.undissected.push_str("null");
+        self.groups.clear();
+        self.discarded.clear();
+        if self.json {
+            json_start(&mut self.out, packet);
+        } else {
+            text_start(&mut self.out, packet);
+        }
+    }
+
+    fn event(&mut self, event: Event<'_>) {
+        if self.json {
+            self.json_event(&event);
+        } else {
+            self.text_event(&event);
+        }
+    }
+
+    /// The packet's number and text, unless none was started.
+    fn finish(&mut self) -> Option<(u64, &str)> {
+        let number = self.number.take()?;
+        if self.json {
+            json_finish(
+                &mut self.out,
+                &self.undissected,
+                &self.groups,
+                &self.discarded,
+            );
+        } else {
+            self.out.push('\n');
+            self.out.push_str(&self.details);
+        }
+        Some((number, &self.out))
+    }
+
+    fn text_event(&mut self, event: &Event<'_>) {
+        let (out, details, full) = (&mut self.out, &mut self.details, self.full);
         if let Origin::Reassembled(pieces) = &event.origin {
-            if group != Some(identity(pieces)) {
-                group = Some(identity(pieces));
+            if self.group != Some(identity(pieces)) {
+                self.group = Some(identity(pieces));
                 let packets = packets(pieces);
                 let _ = write!(out, "  [reassembled from packets {packets}]");
                 if full {
@@ -139,7 +393,7 @@ fn summary(
         match &event.kind {
             EventKind::Layer(layer) => {
                 let _ = write!(out, "  {}", layer.protocol);
-                let keys = registry.keys(layer.protocol).unwrap_or_default();
+                let keys = self.registry.keys(layer.protocol).unwrap_or_default();
                 let mut separator = '(';
                 for field in keys.iter().filter_map(|id| layer.field(*id)) {
                     let _ = write!(out, "{separator}{}=", field.id().name());
@@ -183,14 +437,81 @@ fn summary(
                 let _ = write!(
                     out,
                     "  [{protocol} payload discarded: {reason}, {fragments} fragments, \
-                 {bytes} bytes, first in packet {first_packet}]"
+                     {bytes} bytes, first in packet {first_packet}]"
                 );
             }
             _ => {}
         }
-    });
-    out.push('\n');
-    out.push_str(details);
+    }
+
+    fn json_event(&mut self, event: &Event<'_>) {
+        let group = match &event.origin {
+            Origin::Reassembled(pieces) => {
+                if self
+                    .groups
+                    .last()
+                    .is_none_or(|g| g.identity != identity(pieces))
+                {
+                    self.groups.push(Group::new(pieces));
+                }
+                self.groups.last_mut()
+            }
+            _ => None,
+        };
+        match (&event.kind, group) {
+            (EventKind::Layer(layer), None) => {
+                if !std::mem::take(&mut self.first) {
+                    self.out.push(',');
+                }
+                json_layer(&mut self.out, layer);
+            }
+            (EventKind::Layer(layer), Some(group)) => {
+                if !group.layers.is_empty() {
+                    group.layers.push(',');
+                }
+                json_layer(&mut group.layers, layer);
+            }
+            (
+                EventKind::Undissected {
+                    reason,
+                    offset,
+                    len,
+                },
+                group,
+            ) => {
+                let text = match group {
+                    Some(group) => &mut group.undissected,
+                    None => &mut self.undissected,
+                };
+                text.clear();
+                let reason = match reason {
+                    UndissectedReason::NoDissector => "no_dissector",
+                    UndissectedReason::Fragment => "fragment",
+                    UndissectedReason::LayerLimit => "layer_limit",
+                    _ => "other",
+                };
+                let _ = write!(
+                    text,
+                    "{{\"reason\":\"{reason}\",\"offset\":{offset},\"len\":{len}}}"
+                );
+            }
+            (EventKind::Discarded(discard), _) => self.discarded.push(json_discard(discard)),
+            _ => {}
+        }
+    }
+}
+
+fn text_start(out: &mut String, packet: &Packet<'_>) {
+    let captured = packet.data.len();
+    // Writing to a string cannot fail.
+    let _ = write!(out, "{}  ", packet.number);
+    match packet.timestamp {
+        Some(timestamp) => {
+            let _ = write!(out, "{timestamp}");
+        }
+        None => out.push_str("no timestamp"),
+    }
+    let _ = write!(out, "  {captured} of {} bytes", packet.original_len);
 }
 
 /// Tells apart the reassembled payloads of one packet.
@@ -234,8 +555,8 @@ fn text(out: &mut String, value: &Value<'_>) {
     };
 }
 
-/// One JSON object per packet, with every layer and field.
-fn json(out: &mut String, packet: &Packet<'_>, engine: &mut Engine) {
+/// The start of a packet's JSON object, up to its first layer.
+fn json_start(out: &mut String, packet: &Packet<'_>) {
     let Packet {
         number,
         interface,
@@ -244,63 +565,21 @@ fn json(out: &mut String, packet: &Packet<'_>, engine: &mut Engine) {
     } = packet;
     let link_type = packet.link_type.0;
     let captured_len = packet.data.len();
+    let _ = write!(out, "{{\"packet\":{number},\"timestamp\":");
     // A string, because a JSON number would lose nanoseconds in most parsers.
-    let timestamp = packet
-        .timestamp
-        .map_or("null".to_owned(), |t| format!("\"{t}\""));
+    let _ = match packet.timestamp {
+        Some(timestamp) => write!(out, "\"{timestamp}\""),
+        None => write!(out, "null"),
+    };
     let _ = write!(
         out,
-        "{{\"packet\":{number},\"timestamp\":{timestamp},\"interface\":{interface},\
-         \"link_type\":{link_type},\"captured_len\":{captured_len},\
-         \"original_len\":{original_len},\"layers\":["
+        ",\"interface\":{interface},\"link_type\":{link_type},\
+         \"captured_len\":{captured_len},\"original_len\":{original_len},\"layers\":["
     );
-    let mut first = true;
-    let mut undissected = "null".to_owned();
-    // Each reassembled payload: its identity, pieces, layers and leftovers.
-    let mut groups: Vec<Group> = Vec::new();
-    let mut discarded: Vec<String> = Vec::new();
-    engine.process(packet, |event| {
-        let group = match &event.origin {
-            Origin::Reassembled(pieces) => {
-                if groups.last().is_none_or(|g| g.identity != identity(pieces)) {
-                    groups.push(Group::new(pieces));
-                }
-                groups.last_mut()
-            }
-            _ => None,
-        };
-        match (&event.kind, group) {
-            (EventKind::Layer(layer), None) => {
-                if !std::mem::take(&mut first) {
-                    out.push(',');
-                }
-                json_layer(out, layer);
-            }
-            (EventKind::Layer(layer), Some(group)) => {
-                if !group.layers.is_empty() {
-                    group.layers.push(',');
-                }
-                json_layer(&mut group.layers, layer);
-            }
-            (
-                EventKind::Undissected {
-                    reason,
-                    offset,
-                    len,
-                },
-                group,
-            ) => {
-                let reason = reason.to_string().replace(' ', "_");
-                let text = format!("{{\"reason\":\"{reason}\",\"offset\":{offset},\"len\":{len}}}");
-                match group {
-                    Some(group) => group.undissected = text,
-                    None => undissected = text,
-                }
-            }
-            (EventKind::Discarded(discard), _) => discarded.push(json_discard(discard)),
-            _ => {}
-        }
-    });
+}
+
+/// The rest of a packet's JSON object, after its layers.
+fn json_finish(out: &mut String, undissected: &str, groups: &[Group], discarded: &[String]) {
     let _ = write!(out, "],\"undissected\":{undissected},\"reassembled\":[");
     for (i, group) in groups.iter().enumerate() {
         if i > 0 {
@@ -378,7 +657,7 @@ fn json_field(out: &mut String, field: &Field<'_>) {
         out,
         "{{\"name\":\"{}\",\"value\":{},\"range\":[{},{}]}}",
         field.id().name(),
-        json_value(&field.value()),
+        JsonValue(&field.value()),
         range.start,
         range.end
     );
@@ -387,13 +666,20 @@ fn json_field(out: &mut String, field: &Field<'_>) {
 /// The largest integer that JSON parsers commonly read exactly.
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-fn json_value(value: &Value<'_>) -> String {
-    match value {
-        Value::Bool(b) => b.to_string(),
-        Value::Unsigned(n) if *n <= MAX_SAFE_INTEGER => n.to_string(),
-        Value::Signed(n) if n.unsigned_abs() <= MAX_SAFE_INTEGER => n.to_string(),
-        // Larger numbers, and everything else, as strings.
-        other => json_string(&other.to_string()),
+/// A value as JSON, written straight into the output.
+struct JsonValue<'a>(&'a Value<'a>);
+
+impl std::fmt::Display for JsonValue<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Unsigned(n) if *n <= MAX_SAFE_INTEGER => write!(f, "{n}"),
+            Value::Signed(n) if n.unsigned_abs() <= MAX_SAFE_INTEGER => write!(f, "{n}"),
+            Value::Text(text) => f.write_str(&json_string(text)),
+            // Larger numbers, addresses and bytes: as strings, with nothing to
+            // escape.
+            other => write!(f, "\"{other}\""),
+        }
     }
 }
 

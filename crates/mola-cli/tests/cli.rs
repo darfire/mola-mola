@@ -171,6 +171,35 @@ fn reassembled_payloads_follow_the_last_fragment() {
 }
 
 #[test]
+fn several_workers_print_the_same_in_packet_order() {
+    // Many packets, so that several workers each get some.
+    let mut bytes = query();
+    let frame = bytes[40..].to_vec();
+    let mut many = bytes[..24].to_vec();
+    for n in 0..2000u32 {
+        let mut frame = frame.clone();
+        // A different source port each time, so the packets spread.
+        frame[34..36].copy_from_slice(&(n as u16).to_be_bytes());
+        for word in [n, 0, frame.len() as u32, frame.len() as u32] {
+            many.extend(word.to_le_bytes());
+        }
+        many.extend(frame);
+    }
+    bytes.clear();
+    for (name, capture) in [("many.pcap", many), ("fragments-w.pcap", fragments())] {
+        let file = file(name, &capture);
+        for args in [&[][..], &["--json"], &["--full"]] {
+            let (code, one, _) = mola(args, Some(&file));
+            assert_eq!(code, Some(0));
+            let with = [args, &["--workers", "3"]].concat();
+            let (code, three, err) = mola(&with, Some(&file));
+            assert_eq!((code, err.as_str()), (Some(0), ""));
+            assert!(one == three, "{name} {args:?}");
+        }
+    }
+}
+
+#[test]
 fn depth_can_be_chosen() {
     let file = file("query-depth.pcap", &query());
     let line = |args: &[&str]| mola(args, Some(&file)).1;
@@ -241,6 +270,9 @@ fn wrong_arguments_exit_with_2() {
         &["bench", "--time", "x"],
         &["--nope"],
         &["bench", "--full"],
+        &["--workers", "0"],
+        &["--workers", "x"],
+        &["--workers"],
     ] {
         let (code, out, err) = mola(args, Some(&file));
         assert_eq!((code, out.as_str()), (Some(2), ""), "{args:?}: {err}");
