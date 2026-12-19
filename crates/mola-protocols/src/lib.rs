@@ -15,7 +15,22 @@ pub mod tcp;
 pub mod udp;
 pub mod vlan;
 
-use mola_core::{LinkType, Registry, Selector};
+use mola_core::{FlowKey, LinkType, Registry, Selector};
+
+/// The usual way to spread traffic over workers: by addresses, ports and
+/// protocol, the same in both directions, from the first layer with ports.
+///
+/// UDP tunnels such as VXLAN set their outer source port from the inner flow,
+/// so tunneled traffic spreads as well. ICMP and other protocols without ports
+/// go by their addresses.
+pub fn flow_key() -> FlowKey {
+    FlowKey::new()
+        .pair(ipv4::SRC, ipv4::DST)
+        .pair(ipv6::SRC, ipv6::DST)
+        .pair(tcp::SRC_PORT, tcp::DST_PORT)
+        .pair(udp::SRC_PORT, udp::DST_PORT)
+        .stop_after([tcp::TCP, udp::UDP, icmp::ICMP, icmpv6::ICMPV6])
+}
 
 /// A registry with every built-in protocol.
 pub fn registry() -> Registry {

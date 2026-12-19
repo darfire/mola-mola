@@ -14,6 +14,7 @@ mod hash;
 mod id;
 mod keys;
 mod packet;
+mod parallel;
 mod reassembly;
 mod registry;
 
@@ -29,5 +30,6 @@ pub use event::{
 pub use id::{FieldId, ProtocolId};
 pub use keys::Keys;
 pub use packet::{LinkType, Packet, Timestamp};
+pub use parallel::{FlowKey, KeyBuilder, PacketBlock, Parallel, Sink, Walk, WorkerPanicked};
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;

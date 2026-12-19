@@ -405,7 +405,7 @@ fn discarded(packet: u64, timestamp: Option<Timestamp>, discard: Discard) -> Eve
 
 /// Empties a vector and changes the lifetime of its items, keeping its memory.
 /// `A` and `B` are the same type but for lifetimes.
-fn recycle<A, B>(mut items: Vec<A>) -> Vec<B> {
+pub(crate) fn recycle<A, B>(mut items: Vec<A>) -> Vec<B> {
     items.clear();
     // Collecting in place reuses the allocation. The standard library does not
     // promise this, so a test checks it.
