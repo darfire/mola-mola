@@ -72,9 +72,44 @@ fn server_names() {
     );
 }
 
+fn tree(packet: &[&str]) -> String {
+    let output = Command::new(example("packet_tree"))
+        .arg(CAPTURE)
+        .args(packet)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn packet_trees() {
+    let all = tree(&[]);
+    assert_eq!(all.matches("\npacket ").count() + 1, 104);
+    for protocol in ["ipv4", "tcp"] {
+        assert_eq!(all.matches(&format!("\n  {protocol} [")).count(), 104);
+    }
+    assert_eq!(all.matches("first packet of a tcp connection").count(), 7);
+    assert!(all.contains("server_name: retry.example"));
+
+    // Completes a certificate that began in the packet before. Asking for one
+    // packet shows the same as asking for all.
+    let one = tree(&["5"]);
+    assert!(all.contains(&one));
+    for expected in [
+        "packet 5, 571 bytes, at 1700000000.000500000, connection 0: 10.0.0.1:41000 to 10.0.0.2:443\n",
+        "\n  tcp [20..571]\n    src_port: 443 [20..22]\n",
+        "\n  tls.certificate, stream bytes 71..1922 from 10.0.0.2:443 in connection 0\n    certificate_der: 30",
+        "... (985 bytes) [",
+        "\n  payload, 531 bytes [40..571]\n",
+    ] {
+        assert!(one.contains(expected), "{expected:?} in {one}");
+    }
+}
+
 #[test]
 fn mistakes_are_explained() {
-    for name in ["ca_classifier", "server_names"] {
+    for name in ["ca_classifier", "server_names", "packet_tree"] {
         let status = |args: &[&str]| {
             let output = Command::new(example(name)).args(args).output().unwrap();
             assert!(output.stdout.is_empty());
@@ -82,7 +117,8 @@ fn mistakes_are_explained() {
             output.status.code()
         };
         assert_eq!(status(&[]), Some(2));
-        assert_eq!(status(&[CAPTURE, "0"]), Some(2));
+        assert_eq!(status(&[CAPTURE, "x"]), Some(2));
+        assert_eq!(status(&[CAPTURE, "1", "2"]), Some(2));
         assert_eq!(status(&["/nonexistent"]), Some(1));
     }
 }
