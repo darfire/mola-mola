@@ -1,8 +1,8 @@
 //! The Internet Protocol, version 4.
 
 use mola_core::{
-    DissectError, FieldId, FieldList, FragmentKey, LayerContext, LinkType, Next, PacketDissector,
-    Probe, ProbeContext, ProtocolId, decode, fields,
+    DissectError, FieldId, FieldList, FragmentKey, LayerContext, Layout, LinkType, Next,
+    NextProtocol, PacketDissector, Probe, ProbeContext, ProtocolId, Require, decode, fields,
 };
 
 use crate::{be16, ip};
@@ -64,6 +64,29 @@ impl PacketDissector for Ipv4 {
 
     fn keys(&self) -> &'static [FieldId] {
         &[SRC, DST]
+    }
+
+    fn layout(&self) -> Option<Layout> {
+        // No options, and not a fragment.
+        Some(Layout {
+            len: MIN_HEADER,
+            requires: &[
+                // Version 4, a 20-byte header.
+                Require {
+                    at: 0..1,
+                    mask: 0xff,
+                    value: 0x45,
+                },
+                // No more fragments, at offset 0.
+                Require {
+                    at: 6..8,
+                    mask: 0x3fff,
+                    value: 0,
+                },
+            ],
+            next: NextProtocol::Number(9..10, ip::IP),
+            fragments: &[],
+        })
     }
 
     fn probe(&self, data: &[u8], context: ProbeContext<'_>) -> Probe {

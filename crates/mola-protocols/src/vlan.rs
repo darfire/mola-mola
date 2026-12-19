@@ -1,8 +1,8 @@
 //! IEEE 802.1Q VLAN tags, including stacked ones.
 
 use mola_core::{
-    DissectError, FieldId, FieldList, Filter, LayerContext, Next, PacketDissector, ProtocolId,
-    decode, fields,
+    DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next, NextProtocol,
+    PacketDissector, ProtocolId, decode, fields,
 };
 
 use crate::ethernet;
@@ -46,6 +46,16 @@ impl PacketDissector for Vlan {
 
     fn keys(&self) -> &'static [FieldId] {
         &[ID]
+    }
+
+    fn layout(&self) -> Option<Layout> {
+        // Its type is an Ethernet type.
+        Some(Layout {
+            len: 4,
+            requires: &[],
+            next: NextProtocol::Number(2..4, crate::ethernet::ETHERNET),
+            fragments: &[],
+        })
     }
 
     fn parse_frame(

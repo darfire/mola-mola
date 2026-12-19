@@ -184,6 +184,55 @@ pub trait PacketDissector: Send + Sync {
     fn fragment_timeout(&self) -> Option<Duration> {
         None
     }
+
+    /// The shape of the protocol's header in the usual case, if it has a fixed
+    /// one. Flow keys at fixed offsets need it for every protocol but the last
+    /// in their stack.
+    fn layout(&self) -> Option<Layout> {
+        None
+    }
+}
+
+/// The fixed shape of a protocol's header, in the usual case. See
+/// [`PacketDissector::layout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// The header's length in bytes.
+    pub len: usize,
+    /// What the header's bytes must hold for it to have that length and shape,
+    /// such as IPv4's first byte being 0x45: version 4, no options.
+    pub requires: &'static [Require],
+    /// How the header names what it carries.
+    pub next: NextProtocol,
+    /// Numbers in the next-protocol field that announce a fragment, such as
+    /// IPv6's fragment header. Fixed offsets cannot follow a fragment, so such
+    /// packets are walked instead.
+    pub fragments: &'static [u64],
+}
+
+/// A requirement of a [`Layout`]: the big-endian number at some bytes of the
+/// header, masked, has a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Require {
+    /// The bytes, at most 8.
+    pub at: Range<usize>,
+    /// Which bits count.
+    pub mask: u64,
+    /// What they must be.
+    pub value: u64,
+}
+
+/// How a protocol names the protocol of its payload, for a [`Layout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextProtocol {
+    /// As a big-endian number at these bytes of the header, in the numbering
+    /// that [`Selector::Protocol`] names with this protocol.
+    Number(Range<usize>, ProtocolId),
+    /// Always this protocol, such as Ethernet inside VXLAN.
+    Always(ProtocolId),
+    /// Not in a way that a fixed offset can check, such as by port. A flow key
+    /// that goes further must check something itself.
+    Unknown,
 }
 
 /// What a dissector knows about the one layer it is working on, and where it

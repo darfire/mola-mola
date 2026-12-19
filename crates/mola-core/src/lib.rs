@@ -20,8 +20,9 @@ mod registry;
 
 pub use depth::{Depth, Filter, Level, Settings};
 pub use dissect::{
-    Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext, Next, PacketDissector,
-    Probe, ProbeContext, Resync, Selector, StreamDissector, StreamProtocol,
+    Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext, Layout, Next,
+    NextProtocol, PacketDissector, Probe, ProbeContext, Require, Resync, Selector,
+    StreamDissector, StreamProtocol,
 };
 pub use engine::{Engine, MAX_LAYERS};
 pub use event::{

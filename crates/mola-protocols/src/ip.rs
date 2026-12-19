@@ -8,7 +8,7 @@ use mola_core::{Filter, Fragment, FragmentKey, LayerContext, Next, ProtocolId, S
 use crate::{ipv4, ipv6};
 
 /// Names the numbering of protocols carried over IP, whatever its version.
-const IP: ProtocolId = ProtocolId::new("ip");
+pub(crate) const IP: ProtocolId = ProtocolId::new("ip");
 
 /// Matches packets from or to an address. In a tunnel, any of the nested
 /// packets will do.

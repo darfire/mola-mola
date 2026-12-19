@@ -3,8 +3,8 @@
 //! Extension headers are layers of their own, in [`crate::ipv6_ext`].
 
 use mola_core::{
-    DissectError, FieldId, LayerContext, LinkType, Next, PacketDissector, Probe, ProbeContext,
-    ProtocolId, decode, fields,
+    DissectError, FieldId, LayerContext, Layout, LinkType, Next, NextProtocol, PacketDissector,
+    Probe, ProbeContext, ProtocolId, Require, decode, fields,
 };
 
 use crate::{be16, ipv6_ext};
@@ -54,6 +54,21 @@ impl PacketDissector for Ipv6 {
 
     fn keys(&self) -> &'static [FieldId] {
         &[SRC, DST]
+    }
+
+    fn layout(&self) -> Option<Layout> {
+        // Extension headers come as layers of their own.
+        Some(Layout {
+            len: HEADER,
+            requires: &[Require {
+                at: 0..1,
+                mask: 0xf0,
+                value: 0x60,
+            }],
+            next: NextProtocol::Number(6..7, crate::ip::IP),
+            // The fragment header.
+            fragments: &[44],
+        })
     }
 
     fn probe(&self, data: &[u8], context: ProbeContext<'_>) -> Probe {

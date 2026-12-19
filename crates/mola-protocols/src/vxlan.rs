@@ -1,0 +1,75 @@
+//! VXLAN, which carries Ethernet frames over UDP.
+
+use mola_core::{
+    DissectError, FieldId, LayerContext, Layout, LinkType, Next, NextProtocol, PacketDissector,
+    ProtocolId, Require, Selector, decode, fields,
+};
+
+use crate::{ethernet, udp};
+
+/// VXLAN.
+pub const VXLAN: ProtocolId = ProtocolId::new("vxlan");
+
+fields! {
+    /// Every field of VXLAN.
+    pub const FIELDS;
+
+    /// Set when the network identifier is valid, as it must be.
+    pub const VALID = FieldId::new(VXLAN, "valid", decode::flag::<3>).at(0..1).detail();
+    /// The virtual network the frame belongs to.
+    pub const VNI = FieldId::new(VXLAN, "vni", decode::unsigned).at(4..7);
+}
+
+/// The UDP port that IANA assigned to VXLAN.
+pub const PORT: u16 = 4789;
+
+const HEADER: usize = 8;
+
+/// The VXLAN dissector.
+#[derive(Debug, Clone, Copy)]
+pub struct Vxlan;
+
+impl PacketDissector for Vxlan {
+    fn protocol(&self) -> ProtocolId {
+        VXLAN
+    }
+
+    fn fields(&self) -> &'static [FieldId] {
+        FIELDS
+    }
+
+    fn keys(&self) -> &'static [FieldId] {
+        &[VNI]
+    }
+
+    fn parse_frame(
+        &self,
+        data: &[u8],
+        context: &mut LayerContext<'_, '_>,
+    ) -> Result<Next, DissectError> {
+        if data.len() < HEADER {
+            return Err(DissectError::Truncated);
+        }
+        context.select(Selector::LinkType(LinkType::ETHERNET));
+        Ok(Next::Payload(HEADER..data.len()))
+    }
+
+    fn layout(&self) -> Option<Layout> {
+        Some(Layout {
+            len: HEADER,
+            // The valid flag.
+            requires: &[Require {
+                at: 0..1,
+                mask: 0x08,
+                value: 0x08,
+            }],
+            next: NextProtocol::Always(ethernet::ETHERNET),
+            fragments: &[],
+        })
+    }
+}
+
+/// Selects VXLAN for a UDP payload on its port.
+pub fn selector() -> Selector {
+    udp::service(PORT)
+}

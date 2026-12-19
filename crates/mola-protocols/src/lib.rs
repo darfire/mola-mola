@@ -14,6 +14,7 @@ pub mod ipv6_ext;
 pub mod tcp;
 pub mod udp;
 pub mod vlan;
+pub mod vxlan;
 
 use mola_core::{FlowKey, LinkType, Registry, Selector};
 
@@ -66,7 +67,9 @@ pub fn registry() -> Registry {
         .register(tcp::Tcp)
         .bind(ip::protocol(6), tcp::TCP)
         .register(udp::Udp)
-        .bind(ip::protocol(17), udp::UDP);
+        .bind(ip::protocol(17), udp::UDP)
+        .register(vxlan::Vxlan)
+        .bind(vxlan::selector(), vxlan::VXLAN);
     registry
 }
 

@@ -1,8 +1,8 @@
 //! Ethernet II and IEEE 802.3.
 
 use mola_core::{
-    DissectError, FieldId, FieldList, Filter, LayerContext, Next, PacketDissector, ProtocolId,
-    Selector, decode, fields,
+    DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next, NextProtocol,
+    PacketDissector, ProtocolId, Selector, decode, fields,
 };
 
 use crate::be16;
@@ -53,6 +53,17 @@ impl PacketDissector for Ethernet {
 
     fn keys(&self) -> &'static [FieldId] {
         &[SRC, DST]
+    }
+
+    fn layout(&self) -> Option<Layout> {
+        // Ethernet II; IEEE 802.3 frames have a length there instead, which no
+        // Ethernet type matches.
+        Some(Layout {
+            len: 14,
+            requires: &[],
+            next: NextProtocol::Number(12..14, ETHERNET),
+            fragments: &[],
+        })
     }
 
     fn parse_frame(

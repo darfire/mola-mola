@@ -1,8 +1,8 @@
 //! The User Datagram Protocol.
 
 use mola_core::{
-    DissectError, FieldId, Filter, LayerContext, Next, PacketDissector, ProtocolId, Selector,
-    decode, fields,
+    DissectError, FieldId, Filter, LayerContext, Layout, Next, NextProtocol, PacketDissector,
+    ProtocolId, Selector, decode, fields,
 };
 
 use crate::be16;
@@ -56,6 +56,16 @@ impl PacketDissector for Udp {
 
     fn keys(&self) -> &'static [FieldId] {
         &[SRC_PORT, DST_PORT]
+    }
+
+    fn layout(&self) -> Option<Layout> {
+        // Ports may hint at what follows, but cannot be relied on.
+        Some(Layout {
+            len: HEADER,
+            requires: &[],
+            next: NextProtocol::Unknown,
+            fragments: &[],
+        })
     }
 
     fn parse_frame(

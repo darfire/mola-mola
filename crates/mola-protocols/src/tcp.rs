@@ -3,8 +3,8 @@
 use std::ops::Range;
 
 use mola_core::{
-    DissectError, FieldId, FieldList, Filter, LayerContext, Level, Next, PacketDissector,
-    ProtocolId, Selector, Value, decode, fields,
+    DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Level, Next, NextProtocol,
+    PacketDissector, ProtocolId, Require, Selector, Value, decode, fields,
 };
 
 use crate::be16;
@@ -102,6 +102,21 @@ impl PacketDissector for Tcp {
 
     fn keys(&self) -> &'static [FieldId] {
         &[SRC_PORT, DST_PORT]
+    }
+
+    fn layout(&self) -> Option<Layout> {
+        // Without options.
+        Some(Layout {
+            len: MIN_HEADER,
+            // A data offset of 5 words.
+            requires: &[Require {
+                at: 12..13,
+                mask: 0xf0,
+                value: 0x50,
+            }],
+            next: NextProtocol::Unknown,
+            fragments: &[],
+        })
     }
 
     fn parse_frame(
