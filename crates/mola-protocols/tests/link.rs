@@ -1,40 +1,10 @@
 //! Ethernet, VLAN and ARP, through the engine.
 
+mod common;
+
+use common::*;
 use mola_core::*;
 use mola_protocols::{arp, ethernet, vlan};
-
-fn run(depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
-    let packet = Packet {
-        number: 1,
-        timestamp: None,
-        link_type: LinkType::ETHERNET,
-        interface: 0,
-        original_len: data.len() as u32,
-        data,
-    };
-    let mut events = Vec::new();
-    Engine::new(mola_protocols::registry(), depth)
-        .process(&packet, |event| events.push(event.into_owned().kind));
-    events
-}
-
-fn full() -> Depth {
-    Depth::new(Settings::new().default_level(Level::Full))
-}
-
-fn layers<'a>(events: &'a [EventKind<'a>]) -> Vec<&'a Layer<'a>> {
-    let layer = |event: &'a EventKind<'a>| match event {
-        EventKind::Layer(layer) => Some(layer),
-        _ => None,
-    };
-    events.iter().filter_map(layer).collect()
-}
-
-/// The fields as text, for comparison at a glance.
-fn fields(layer: &Layer<'_>) -> Vec<(&'static str, Value<'static>)> {
-    let field = |f: &Field<'_>| (f.id().name(), f.value().into_owned());
-    layer.fields().iter().map(field).collect()
-}
 
 const DST: [u8; 6] = [0xff; 6];
 const SRC: [u8; 6] = [0, 0x0b, 0x82, 1, 0xfc, 0x42];
@@ -180,4 +150,5 @@ fn every_cut_point_is_reported_and_never_panics() {
             }
         }
     }
+    torture(LinkType::ETHERNET, &data);
 }

@@ -39,6 +39,10 @@ impl LinkType {
     pub const ETHERNET: Self = Self(1);
     /// Raw IPv4 or IPv6, with no link-layer header.
     pub const RAW_IP: Self = Self(101);
+    /// Raw IPv4, with no link-layer header.
+    pub const IPV4: Self = Self(228);
+    /// Raw IPv6, with no link-layer header.
+    pub const IPV6: Self = Self(229);
 }
 
 /// One captured packet, borrowing its bytes from the source.

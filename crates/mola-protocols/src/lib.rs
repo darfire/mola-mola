@@ -5,6 +5,10 @@
 
 pub mod arp;
 pub mod ethernet;
+pub mod ip;
+pub mod ipv4;
+pub mod ipv6;
+pub mod ipv6_ext;
 pub mod vlan;
 
 use mola_core::{LinkType, Registry, Selector};
@@ -20,7 +24,22 @@ pub fn registry() -> Registry {
         .bind(ethernet::ether_type(0x88a8), vlan::VLAN)
         .bind(ethernet::ether_type(0x9100), vlan::VLAN)
         .register(arp::Arp)
-        .bind(ethernet::ether_type(0x0806), arp::ARP);
+        .bind(ethernet::ether_type(0x0806), arp::ARP)
+        .register(ipv4::Ipv4)
+        .bind(Selector::LinkType(LinkType::IPV4), ipv4::IPV4)
+        .bind(ethernet::ether_type(0x0800), ipv4::IPV4)
+        .bind(ip::protocol(4), ipv4::IPV4)
+        .register(ipv6::Ipv6)
+        .bind(Selector::LinkType(LinkType::IPV6), ipv6::IPV6)
+        .bind(ethernet::ether_type(0x86dd), ipv6::IPV6)
+        .bind(ip::protocol(41), ipv6::IPV6)
+        .register(ipv6_ext::Ipv6Options)
+        .bind(ip::protocol(0), ipv6_ext::IPV6_OPTIONS)
+        .bind(ip::protocol(60), ipv6_ext::IPV6_OPTIONS)
+        .register(ipv6_ext::Ipv6Routing)
+        .bind(ip::protocol(43), ipv6_ext::IPV6_ROUTING)
+        .register(ipv6_ext::Ipv6Fragment)
+        .bind(ip::protocol(44), ipv6_ext::IPV6_FRAGMENT);
     registry
 }
 

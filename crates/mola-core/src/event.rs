@@ -65,6 +65,8 @@ pub enum EventKind<'a> {
 pub enum UndissectedReason {
     /// No registered dissector claimed them.
     NoDissector,
+    /// They are a later part of a fragmented packet, and mean nothing alone.
+    Fragment,
     /// The packet nests more than [`MAX_LAYERS`](crate::MAX_LAYERS) layers.
     LayerLimit,
 }

@@ -39,6 +39,17 @@ pub fn bits<const SHIFT: u32, const WIDTH: u32>(layer: &[u8], range: Range<usize
     }
 }
 
+/// Like [`bits`], multiplied by `UNIT`, for lengths that are not in bytes.
+pub fn scaled<const SHIFT: u32, const WIDTH: u32, const UNIT: u64>(
+    layer: &[u8],
+    range: Range<usize>,
+) -> Value<'_> {
+    match bits::<SHIFT, WIDTH>(layer, range) {
+        Value::Unsigned(number) => number.saturating_mul(UNIT).into(),
+        other => other,
+    }
+}
+
 /// One bit of a big-endian number of up to eight bytes, counted from the lowest.
 pub fn flag<const BIT: u32>(layer: &[u8], range: Range<usize>) -> Value<'_> {
     match bits::<BIT, 1>(layer, range) {
@@ -87,6 +98,7 @@ mod tests {
         assert_eq!(unsigned(&[0xff; 8], 0..8), u64::MAX.into());
         assert_eq!(bits::<4, 8>(&[0xab, 0xcd], 0..2), 0xbcu8.into());
         assert_eq!(bits::<0, 64>(&[0xff; 8], 0..8), u64::MAX.into());
+        assert_eq!(scaled::<4, 4, 4>(&[0x5f], 0..1), 20u8.into());
         assert_eq!(flag::<15>(&[0x80, 0], 0..2), true.into());
         assert_eq!(flag::<14>(&[0x80, 0], 0..2), false.into());
         assert_eq!(bytes(b"abcd", 1..3), b"bc"[..].into());

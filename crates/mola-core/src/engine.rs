@@ -74,7 +74,11 @@ impl Engine {
                 emit(undissected(UndissectedReason::LayerLimit));
                 return;
             }
-            let context = ProbeContext { parent, keys };
+            let context = ProbeContext {
+                parent,
+                link_type: packet.link_type,
+                keys,
+            };
             let Some(dissector) = self.registry.find(&self.selectors, data, context) else {
                 emit(undissected(UndissectedReason::NoDissector));
                 return;
@@ -95,7 +99,7 @@ impl Engine {
             };
             // Dissectors can come from outside this crate, so check the range.
             let result = match dissector.parse_frame(data, &mut context) {
-                Ok(Next::Payload(p)) if data.get(p.clone()).is_none() => {
+                Ok(Next::Payload(p) | Next::Fragment(p)) if data.get(p.clone()).is_none() => {
                     Err(DissectError::Truncated)
                 }
                 result => result,
@@ -109,14 +113,26 @@ impl Engine {
                 source: FieldSource::Dissector { dissector, data },
             }));
 
-            let Ok(Next::Payload(payload)) = result else {
-                return;
+            let (payload, whole) = match result {
+                Ok(Next::Payload(payload)) => (payload, true),
+                Ok(Next::Fragment(payload)) => (payload, false),
+                Ok(Next::Done) | Err(_) => return,
             };
             if self.depth.stops_after(protocol, keys) {
                 return;
             }
             parent = Some(protocol);
             range = range.start + payload.start..range.start + payload.end;
+            if !whole {
+                if !range.is_empty() {
+                    emit(EventKind::Undissected {
+                        reason: UndissectedReason::Fragment,
+                        offset: range.start,
+                        len: range.len(),
+                    });
+                }
+                return;
+            }
         }
     }
 }

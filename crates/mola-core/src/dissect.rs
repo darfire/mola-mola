@@ -43,6 +43,9 @@ pub enum Next {
     Done,
     /// A payload, as a range of the bytes given to the dissector.
     Payload(Range<usize>),
+    /// Like `Payload`, but a later part of a fragmented one, which cannot be
+    /// analyzed on its own.
+    Fragment(Range<usize>),
 }
 
 /// How sure a dissector is that data belongs to its protocol.
@@ -61,6 +64,8 @@ pub enum Probe {
 pub struct ProbeContext<'a> {
     /// The protocol carrying the data, or `None` at the start of a packet.
     pub parent: Option<ProtocolId>,
+    /// The link-layer type of the packet.
+    pub link_type: LinkType,
     /// The key fields of the layers below.
     pub keys: &'a Keys<'a>,
 }
