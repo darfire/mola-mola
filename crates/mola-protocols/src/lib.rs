@@ -16,6 +16,7 @@ pub mod tls;
 pub mod udp;
 pub mod vlan;
 pub mod vxlan;
+pub mod x509;
 
 use mola_core::{FlowKey, LinkType, ProtocolId, Registry, Selector};
 
