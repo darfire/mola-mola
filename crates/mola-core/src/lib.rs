@@ -10,6 +10,7 @@ mod depth;
 mod dissect;
 mod engine;
 mod event;
+mod hash;
 mod id;
 mod keys;
 mod packet;

@@ -1,14 +1,14 @@
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::hash::FastMap;
 use crate::{PacketDissector, Probe, ProbeContext, ProtocolId, Selector};
 
 /// The dissectors an engine can use, and how to choose between them.
 #[derive(Clone, Default)]
 pub struct Registry {
     packet: Vec<Arc<dyn PacketDissector>>,
-    bindings: HashMap<Selector, ProtocolId>,
+    bindings: FastMap<Selector, ProtocolId>,
 }
 
 impl Registry {
