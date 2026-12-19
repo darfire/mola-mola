@@ -15,8 +15,45 @@ pub struct Event<'a> {
     pub packet: u64,
     /// Capture time of the packet, if known.
     pub timestamp: Option<Timestamp>,
+    /// Which bytes the offsets and ranges in `kind` refer to.
+    pub origin: Origin<'a>,
     /// What was learned.
     pub kind: EventKind<'a>,
+}
+
+/// The bytes that an event's offsets and ranges refer to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin<'a> {
+    /// The captured packet.
+    Packet,
+    /// A payload put back together from fragments, which arrived as these
+    /// pieces, in the order they fill it. The event's packet is the one that
+    /// completed it.
+    Reassembled(Cow<'a, [Piece]>),
+}
+
+impl Origin<'_> {
+    /// Copies whatever is borrowed.
+    pub fn into_owned(self) -> Origin<'static> {
+        match self {
+            Self::Packet => Origin::Packet,
+            Self::Reassembled(pieces) => Origin::Reassembled(Cow::Owned(pieces.into_owned())),
+        }
+    }
+}
+
+/// Where one fragment's bytes went in a reassembled payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Piece {
+    /// The packet that carried them.
+    pub packet: u64,
+    /// Where they are in that packet.
+    pub offset: usize,
+    /// Where they went in the reassembled payload.
+    pub start: usize,
+    /// How many bytes there are. Bytes that an earlier piece already supplied
+    /// are counted again.
+    pub len: usize,
 }
 
 impl Event<'_> {
@@ -25,6 +62,7 @@ impl Event<'_> {
         Event {
             packet: self.packet,
             timestamp: self.timestamp,
+            origin: self.origin.into_owned(),
             kind: match self.kind {
                 EventKind::Layer(layer) => EventKind::Layer(layer.into_owned()),
                 EventKind::Undissected {
@@ -36,6 +74,7 @@ impl Event<'_> {
                     offset,
                     len,
                 },
+                EventKind::Discarded(discard) => EventKind::Discarded(discard),
             },
         }
     }
@@ -52,11 +91,53 @@ pub enum EventKind<'a> {
     Undissected {
         /// Why analysis ended here.
         reason: UndissectedReason,
-        /// Where the bytes start in the packet.
+        /// Where the bytes start; see [`Event::origin`].
         offset: usize,
         /// How many bytes there are.
         len: usize,
     },
+    /// The engine gave up on putting a fragmented payload together.
+    Discarded(Discard),
+}
+
+/// A fragmented payload that was given up on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Discard {
+    /// Why.
+    pub reason: DiscardReason,
+    /// The protocol whose payload it was.
+    pub protocol: ProtocolId,
+    /// The packet of its first fragment to arrive.
+    pub first_packet: u64,
+    /// How many fragments had arrived.
+    pub fragments: usize,
+    /// How many bytes were held for it.
+    pub bytes: usize,
+}
+
+/// Why a fragmented payload was given up on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiscardReason {
+    /// Its missing pieces did not arrive in time.
+    Timeout,
+    /// Room was needed for newer payloads.
+    Evicted,
+    /// Two pieces disagreed about the same bytes, or about where it ends.
+    Conflict,
+    /// It would be larger than the protocol allows, or than the memory limit.
+    TooLarge,
+}
+
+impl fmt::Display for DiscardReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Timeout => "timeout",
+            Self::Evicted => "evicted",
+            Self::Conflict => "conflict",
+            Self::TooLarge => "too large",
+        })
+    }
 }
 
 /// Why bytes were left unanalyzed.
@@ -91,7 +172,8 @@ pub struct Layer<'a> {
     pub protocol: ProtocolId,
     /// The level it was analyzed at.
     pub level: Level,
-    /// Where the layer starts in the packet.
+    /// Where the layer starts in the packet, or in the reassembled payload; see
+    /// [`Event::origin`].
     pub offset: usize,
     /// Length of the layer, including everything it carries.
     pub len: usize,

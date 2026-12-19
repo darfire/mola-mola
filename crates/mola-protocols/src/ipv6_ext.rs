@@ -1,13 +1,14 @@
 //! IPv6 extension headers, which sit between the IPv6 header and the payload.
 
+use std::net::IpAddr;
 use std::ops::Range;
 
 use mola_core::{
-    DissectError, FieldId, FieldList, LayerContext, Next, PacketDissector, ProtocolId, decode,
-    fields,
+    DissectError, FieldId, FieldList, FragmentKey, Keys, LayerContext, Next, PacketDissector,
+    ProtocolId, Value, decode, fields,
 };
 
-use crate::{be16, ip};
+use crate::{be16, ip, ipv6};
 
 /// A hop-by-hop or destination options header.
 pub const IPV6_OPTIONS: ProtocolId = ProtocolId::new("ipv6_options");
@@ -62,14 +63,24 @@ const NO_NEXT_HEADER: u8 = 59;
 /// Like [`ip::payload`], for a payload that may also be absent.
 pub(crate) fn payload(
     next_header: u8,
-    fragment_offset: u16,
+    piece: Option<ip::Piece>,
     range: Range<usize>,
     context: &mut LayerContext<'_, '_>,
 ) -> Next {
-    if next_header == NO_NEXT_HEADER {
+    if next_header == NO_NEXT_HEADER && piece.is_none() {
         return Next::Done;
     }
-    ip::payload(next_header, fragment_offset, range, context)
+    ip::payload(next_header, piece, range, context)
+}
+
+/// Tells apart the fragmented payloads of different packets: by the addresses
+/// of the IPv6 header this follows, and the identification.
+fn fragment_key(keys: &Keys<'_>, id: &[u8]) -> Option<FragmentKey> {
+    let octets = |field| match keys.get(field) {
+        Some(Value::Ip(IpAddr::V6(address))) => Some(address.octets()),
+        _ => None,
+    };
+    FragmentKey::new(&[&octets(ipv6::SRC)?, &octets(ipv6::DST)?, id])
 }
 
 /// The length of an options or routing header, if enough of it is there to tell.
@@ -79,7 +90,7 @@ fn header_bytes(data: &[u8]) -> Option<usize> {
 
 fn parse_frame(data: &[u8], context: &mut LayerContext<'_, '_>) -> Result<Next, DissectError> {
     match header_bytes(data) {
-        Some(end) if end <= data.len() => Ok(payload(data[0], 0, end..data.len(), context)),
+        Some(end) if end <= data.len() => Ok(payload(data[0], None, end..data.len(), context)),
         _ => Err(DissectError::Truncated),
     }
 }
@@ -161,7 +172,15 @@ impl PacketDissector for Ipv6Fragment {
         if data.len() < 8 {
             return Err(DissectError::Truncated);
         }
-        let offset = be16(data, 2) >> 3;
-        Ok(payload(data[0], offset, 8..data.len(), context))
+        let field = be16(data, 2);
+        let offset = usize::from(field >> 3) * 8;
+        let more = field & 1 != 0;
+        // Offset zero and no more is an atomic fragment: the whole payload.
+        let piece = (offset != 0 || more).then(|| ip::Piece {
+            key: fragment_key(context.keys(), &data[4..8]),
+            offset,
+            more,
+        });
+        Ok(payload(data[0], piece, 8..data.len(), context))
     }
 }

@@ -81,6 +81,6 @@ impl PacketDissector for Ipv6 {
             0 => data.len(),
             length => data.len().min(HEADER + length),
         };
-        Ok(ipv6_ext::payload(data[6], 0, HEADER..end, context))
+        Ok(ipv6_ext::payload(data[6], None, HEADER..end, context))
     }
 }

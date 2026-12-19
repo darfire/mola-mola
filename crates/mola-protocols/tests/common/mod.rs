@@ -6,6 +6,20 @@ use mola_core::*;
 
 /// Analyzes one packet with every built-in protocol.
 pub fn run_on(link_type: LinkType, depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
+    run_with(
+        Engine::new(mola_protocols::registry(), depth),
+        link_type,
+        data,
+    )
+}
+
+/// Like [`run_on`], with fragments left apart.
+pub fn run_apart(link_type: LinkType, depth: Depth, data: &[u8]) -> Vec<EventKind<'static>> {
+    let engine = Engine::new(mola_protocols::registry(), depth).reassembly(None);
+    run_with(engine, link_type, data)
+}
+
+fn run_with(mut engine: Engine, link_type: LinkType, data: &[u8]) -> Vec<EventKind<'static>> {
     let packet = Packet {
         number: 1,
         timestamp: None,
@@ -15,8 +29,7 @@ pub fn run_on(link_type: LinkType, depth: Depth, data: &[u8]) -> Vec<EventKind<'
         data,
     };
     let mut events = Vec::new();
-    Engine::new(mola_protocols::registry(), depth)
-        .process(&packet, |event| events.push(event.into_owned().kind));
+    engine.process(&packet, |event| events.push(event.into_owned().kind));
     events
 }
 

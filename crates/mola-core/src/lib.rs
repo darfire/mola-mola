@@ -14,16 +14,20 @@ mod hash;
 mod id;
 mod keys;
 mod packet;
+mod reassembly;
 mod registry;
 
 pub use depth::{Depth, Filter, Level, Settings};
 pub use dissect::{
-    Direction, DissectError, FieldList, LayerContext, Next, PacketDissector, Probe, ProbeContext,
-    Resync, Selector, StreamDissector, StreamProtocol,
+    Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext, Next, PacketDissector,
+    Probe, ProbeContext, Resync, Selector, StreamDissector, StreamProtocol,
 };
 pub use engine::{Engine, MAX_LAYERS};
-pub use event::{Event, EventKind, Field, Layer, UndissectedReason, Value};
+pub use event::{
+    Discard, DiscardReason, Event, EventKind, Field, Layer, Origin, Piece, UndissectedReason, Value,
+};
 pub use id::{FieldId, ProtocolId};
 pub use keys::Keys;
 pub use packet::{LinkType, Packet, Timestamp};
+pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;

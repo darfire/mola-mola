@@ -1,11 +1,16 @@
+use std::borrow::Cow;
+use std::ops::Range;
+
 use crate::event::FieldSource;
+use crate::reassembly::{Arrival, Assembly, Reassembler};
 use crate::{
-    Depth, DissectError, Event, EventKind, Field, Keys, Layer, LayerContext, Level, Next, Packet,
-    ProbeContext, Registry, Selector, UndissectedReason,
+    Depth, Discard, DissectError, Event, EventKind, Field, Fragment, Keys, Layer, LayerContext,
+    Level, LinkType, Next, Origin, Packet, Piece, ProbeContext, ProtocolId, ReassemblyLimits,
+    ReassemblyStats, Registry, Selector, Timestamp, UndissectedReason,
 };
 
-/// The most layers analyzed in one packet, which bounds the work that nested
-/// tunnels can cause.
+/// The most layers analyzed in one packet, reassembled payloads included, which
+/// bounds the work that nested tunnels can cause.
 pub const MAX_LAYERS: usize = 32;
 
 /// Turns packets into events.
@@ -13,13 +18,18 @@ pub const MAX_LAYERS: usize = 32;
 pub struct Engine {
     registry: Registry,
     depth: Depth,
+    reassembler: Option<Reassembler>,
     /// Scratch space, always left empty. Kept to avoid allocating per packet.
     keys: Keys<'static>,
+    inner_keys: Vec<Field<'static>>,
     selectors: Vec<Selector>,
+    /// For events that no packet caused, such as timeouts.
+    last_packet: u64,
 }
 
 impl Engine {
-    /// Creates an engine.
+    /// Creates an engine. It puts fragmented payloads back together within the
+    /// default [`ReassemblyLimits`]; see [`reassembly`](Self::reassembly).
     ///
     /// # Panics
     ///
@@ -38,125 +48,354 @@ impl Engine {
         Self {
             registry,
             depth,
+            reassembler: Some(Reassembler::new(ReassemblyLimits::default())),
             selectors: Vec::new(),
             keys: Keys::new(),
+            inner_keys: Vec::new(),
+            last_packet: 0,
+        }
+    }
+
+    /// Sets how much may be held while putting fragmented payloads back
+    /// together, or with `None`, leaves fragments apart. Then the first
+    /// fragment is analyzed as far as it goes, and the others are reported as
+    /// [`Fragment`](UndissectedReason::Fragment).
+    ///
+    /// Payloads being put together are given up on.
+    pub fn reassembly(mut self, limits: Option<ReassemblyLimits>) -> Self {
+        self.reassembler = limits.map(Reassembler::new);
+        self
+    }
+
+    /// What reassembly has done so far. All zero if it is off.
+    pub fn reassembly_stats(&self) -> ReassemblyStats {
+        self.reassembler
+            .as_ref()
+            .map_or_else(ReassemblyStats::default, Reassembler::stats)
+    }
+
+    /// Lets time pass without a packet, so that timeouts still happen on a
+    /// quiet link. Events it causes carry the number of the last packet.
+    pub fn tick(&mut self, now: Timestamp, mut sink: impl FnMut(Event<'_>)) {
+        if let Some(reassembler) = &mut self.reassembler {
+            let packet = self.last_packet;
+            reassembler.expire(now, &mut |discard| {
+                sink(discarded(packet, Some(now), discard));
+            });
         }
     }
 
     /// Analyzes one packet and passes what it finds to `sink`, outermost layer
-    /// first.
+    /// first. If the packet completes a fragmented payload, the layers in that
+    /// payload follow.
     ///
-    /// Copies no packet data, and allocates nothing once its buffers fit the
-    /// traffic. Leaves fields alone, except for keys that depth rules ask about,
-    /// until `sink` asks a [`Layer`] for them.
-    pub fn process(&mut self, packet: &Packet<'_>, sink: impl FnMut(Event<'_>)) {
+    /// Copies no packet data, except fragments, and allocates nothing once its
+    /// buffers fit the traffic. Leaves fields alone, except for keys that depth
+    /// rules ask about, until `sink` asks a [`Layer`] for them.
+    pub fn process(&mut self, packet: &Packet<'_>, mut sink: impl FnMut(Event<'_>)) {
+        self.last_packet = packet.number;
+        if let (Some(reassembler), Some(now)) = (&mut self.reassembler, packet.timestamp) {
+            if !reassembler.is_idle() {
+                reassembler.expire(now, &mut |discard| {
+                    sink(discarded(packet.number, packet.timestamp, discard));
+                });
+            }
+        }
         let mut keys = Keys(recycle(std::mem::take(&mut self.keys.0)));
-        self.walk(packet, &mut keys, sink);
+        let at = At {
+            packet: packet.number,
+            timestamp: packet.timestamp,
+            link_type: packet.link_type,
+        };
+        let mut layers = 0;
+        let start = Selector::LinkType(packet.link_type);
+        let completed = self.walk(
+            &at,
+            packet.data,
+            None,
+            Some(start),
+            None,
+            &mut layers,
+            &mut keys,
+            &mut sink,
+        );
+        if let Some(completed) = completed {
+            self.reassembled(&at, completed, &mut layers, &keys, &mut sink);
+        }
         self.keys = Keys(recycle(keys.0));
     }
 
-    fn walk<'p>(
+    /// Analyzes payloads that fragments completed. Out of line, so that the
+    /// common path stays small.
+    #[cold]
+    #[inline(never)]
+    fn reassembled(
         &mut self,
-        packet: &Packet<'p>,
-        keys: &mut Keys<'p>,
-        mut sink: impl FnMut(Event<'_>),
+        at: &At,
+        completed: (Box<Assembly>, ProtocolId),
+        layers: &mut usize,
+        keys: &Keys<'_>,
+        sink: &mut impl FnMut(Event<'_>),
     ) {
-        let mut emit = |kind: EventKind<'_>| {
-            sink(Event {
-                packet: packet.number,
-                timestamp: packet.timestamp,
-                kind,
-            });
-        };
-
-        let mut parent = None;
-        let mut range = 0..packet.data.len();
-        self.selectors.clear();
-        self.selectors.push(Selector::LinkType(packet.link_type));
-
-        for depth in 0.. {
-            if range.is_empty() {
-                return;
+        let mut inner: Vec<Field<'static>> = recycle(std::mem::take(&mut self.inner_keys));
+        let mut completed = Some(completed);
+        while let Some((assembly, parent)) = completed {
+            // The payload's layers see the keys of the layers around it.
+            let mut inner_keys = Keys(recycle(inner));
+            inner_keys.0.extend(keys.0.iter().cloned());
+            completed = self.walk(
+                at,
+                &assembly.data,
+                Some(&assembly.pieces),
+                None,
+                Some(parent),
+                layers,
+                &mut inner_keys,
+                sink,
+            );
+            inner = recycle(inner_keys.0);
+            if let Some(reassembler) = &mut self.reassembler {
+                reassembler.recycle(assembly);
             }
-            let data = &packet.data[range.clone()];
+        }
+        self.inner_keys = recycle(inner);
+    }
+}
+
+/// The packet being analyzed.
+struct At {
+    packet: u64,
+    timestamp: Option<Timestamp>,
+    link_type: LinkType,
+}
+
+impl Engine {
+    /// Analyzes `data` layer by layer: the packet, or a payload reassembled from
+    /// `pieces`. Starts with `start`, or else with the selectors that the last
+    /// fragment named. Returns a payload that a fragment completed, and the
+    /// protocol that it belongs to. `layers` counts the layers analyzed so far
+    /// in the packet.
+    #[allow(clippy::too_many_arguments)] // All of them differ between calls.
+    fn walk<'d>(
+        &mut self,
+        at: &At,
+        data: &'d [u8],
+        pieces: Option<&[Piece]>,
+        start: Option<Selector>,
+        mut parent: Option<ProtocolId>,
+        layers: &mut usize,
+        keys: &mut Keys<'d>,
+        sink: &mut impl FnMut(Event<'_>),
+    ) -> Option<(Box<Assembly>, ProtocolId)> {
+        let timestamp = at.timestamp;
+
+        let mut range = 0..data.len();
+        // Inside a copy of another packet, which must not change any state.
+        let mut quoted = false;
+        if let Some(start) = start {
+            self.selectors.clear();
+            self.selectors.push(start);
+        }
+
+        loop {
+            if range.is_empty() {
+                return None;
+            }
+            let layer_data = &data[range.clone()];
             let undissected = |reason| EventKind::Undissected {
                 reason,
                 offset: range.start,
                 len: range.len(),
             };
-            if depth == MAX_LAYERS {
-                emit(undissected(UndissectedReason::LayerLimit));
-                return;
+            if *layers == MAX_LAYERS {
+                sink(event(
+                    at,
+                    pieces,
+                    undissected(UndissectedReason::LayerLimit),
+                ));
+                return None;
             }
+            *layers += 1;
             let context = ProbeContext {
                 parent,
-                link_type: packet.link_type,
+                link_type: at.link_type,
                 keys,
             };
-            let Some(entry) = self.registry.find(&self.selectors, data, context) else {
-                emit(undissected(UndissectedReason::NoDissector));
-                return;
+            let Some(entry) = self.registry.find(&self.selectors, layer_data, context) else {
+                sink(event(
+                    at,
+                    pieces,
+                    undissected(UndissectedReason::NoDissector),
+                ));
+                return None;
             };
             let protocol = entry.protocol;
             let dissector = &*entry.dissector;
             let level = self.depth.level(protocol, keys);
             if level == Level::Skip {
-                return;
+                return None;
             }
 
             // The dissector reports the others.
             for id in entry.keys {
                 if let Some(position) = id.position() {
                     keys.0
-                        .extend(Field::encoded(*id, data, range.start, position));
+                        .extend(Field::encoded(*id, layer_data, range.start, position));
                 }
             }
             self.selectors.clear();
+            let mut fragment = None;
             let mut context = LayerContext {
-                data,
+                data: layer_data,
                 offset: range.start,
-                timestamp: packet.timestamp,
+                timestamp,
                 declared: entry.keys,
                 keys,
                 selectors: &mut self.selectors,
+                fragment: &mut fragment,
             };
             // Dissectors can come from outside this crate, so check the range.
-            let result = match dissector.parse_frame(data, &mut context) {
-                Ok(Next::Payload(p) | Next::Fragment(p)) if data.get(p.clone()).is_none() => {
+            let result = match dissector.parse_frame(layer_data, &mut context) {
+                Ok(Next::Payload(p) | Next::Quote(p) | Next::Fragment(p))
+                    if layer_data.get(p.clone()).is_none() =>
+                {
                     Err(DissectError::Truncated)
                 }
                 result => result,
             };
-            emit(EventKind::Layer(Layer {
-                protocol,
-                level,
-                offset: range.start,
-                len: range.len(),
-                error: result.as_ref().err().copied(),
-                source: FieldSource::Dissector { dissector, data },
-            }));
+            sink(event(
+                at,
+                pieces,
+                EventKind::Layer(Layer {
+                    protocol,
+                    level,
+                    offset: range.start,
+                    len: range.len(),
+                    error: result.as_ref().err().copied(),
+                    source: FieldSource::Dissector {
+                        dissector,
+                        data: layer_data,
+                    },
+                }),
+            ));
 
-            let (payload, whole) = match result {
-                Ok(Next::Payload(payload)) => (payload, true),
-                Ok(Next::Fragment(payload)) => (payload, false),
-                Ok(Next::Done) | Err(_) => return,
+            let (payload, fragment) = match result {
+                Ok(Next::Payload(payload)) => (payload, None),
+                Ok(Next::Quote(payload)) => {
+                    quoted = true;
+                    (payload, None)
+                }
+                // Without details, it cannot be put back or even placed.
+                Ok(Next::Fragment(payload)) => (
+                    payload,
+                    Some(fragment.unwrap_or(Fragment {
+                        key: None,
+                        offset: 1,
+                        more: true,
+                    })),
+                ),
+                Ok(Next::Done) | Err(_) => return None,
             };
             if self.depth.stops_after(protocol, keys) {
-                return;
+                return None;
             }
             parent = Some(protocol);
             range = range.start + payload.start..range.start + payload.end;
-            if !whole {
-                if !range.is_empty() {
-                    emit(EventKind::Undissected {
-                        reason: UndissectedReason::Fragment,
-                        offset: range.start,
-                        len: range.len(),
-                    });
-                }
-                return;
+            let Some(fragment) = fragment else {
+                continue;
+            };
+
+            match self.piece(
+                at,
+                data,
+                pieces,
+                range.clone(),
+                protocol,
+                fragment,
+                quoted,
+                sink,
+            ) {
+                None => continue,
+                Some(completed) => return completed,
             }
         }
+    }
+
+    /// Handles a piece of a larger payload. Returns `None` to go on analyzing it
+    /// as it is: a first piece that cannot be put back. Otherwise returns what
+    /// [`walk`](Self::walk) does. Out of line, so that the common path stays
+    /// small.
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn piece(
+        &mut self,
+        at: &At,
+        data: &[u8],
+        pieces: Option<&[Piece]>,
+        range: Range<usize>,
+        protocol: ProtocolId,
+        fragment: Fragment,
+        quoted: bool,
+        sink: &mut impl FnMut(Event<'_>),
+    ) -> Option<Option<(Box<Assembly>, ProtocolId)>> {
+        let reassembler = match &mut self.reassembler {
+            Some(reassembler) if !quoted && fragment.key.is_some() => Some(reassembler),
+            // Without reassembly, the first piece is worth analyzing alone.
+            _ if fragment.offset == 0 => return None,
+            _ => None,
+        };
+        if !range.is_empty() {
+            sink(event(
+                at,
+                pieces,
+                EventKind::Undissected {
+                    reason: UndissectedReason::Fragment,
+                    offset: range.start,
+                    len: range.len(),
+                },
+            ));
+        }
+        let (Some(reassembler), Some(key)) = (reassembler, fragment.key) else {
+            return Some(None);
+        };
+        let arrival = Arrival {
+            protocol,
+            key,
+            offset: fragment.offset,
+            more: fragment.more,
+            bytes: &data[range.clone()],
+            packet: at.packet,
+            packet_offset: range.start,
+            timestamp: at.timestamp,
+        };
+        let assembly = reassembler.add(arrival, &mut |discard| {
+            sink(discarded(at.packet, at.timestamp, discard));
+        });
+        Some(assembly.map(|assembly| (assembly, protocol)))
+    }
+}
+
+/// An event about the packet, or about a payload reassembled from `pieces`.
+fn event<'a>(at: &At, pieces: Option<&'a [Piece]>, kind: EventKind<'a>) -> Event<'a> {
+    let origin = match pieces {
+        None => Origin::Packet,
+        Some(pieces) => Origin::Reassembled(Cow::Borrowed(pieces)),
+    };
+    Event {
+        packet: at.packet,
+        timestamp: at.timestamp,
+        origin,
+        kind,
+    }
+}
+
+fn discarded(packet: u64, timestamp: Option<Timestamp>, discard: Discard) -> Event<'static> {
+    Event {
+        packet,
+        timestamp,
+        origin: Origin::Packet,
+        kind: EventKind::Discarded(discard),
     }
 }
 

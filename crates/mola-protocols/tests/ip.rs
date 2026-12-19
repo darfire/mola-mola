@@ -100,10 +100,10 @@ fn ipv4_lengths_that_cannot_be_right() {
 }
 
 #[test]
-fn only_the_first_fragment_is_analyzed_further() {
+fn without_reassembly_only_the_first_fragment_is_analyzed_further() {
     const MORE: u16 = 0x2000;
     let last =
-        |fragment| run_on(LinkType::IPV4, full(), &v4(UNUSED, fragment, &[], b"part")).remove(1);
+        |fragment| run_apart(LinkType::IPV4, full(), &v4(UNUSED, fragment, &[], b"part")).remove(1);
     let no_dissector = undissected(UndissectedReason::NoDissector, 20, 4);
     let fragment = undissected(UndissectedReason::Fragment, 20, 4);
     assert_eq!(last(MORE), no_dissector);
@@ -124,7 +124,7 @@ fn only_the_first_fragment_is_analyzed_further() {
         header.extend(offset_and_more.to_be_bytes());
         header.extend([0, 0, 0, 9]);
         header.extend(b"part");
-        run_on(LinkType::IPV6, full(), &v6(44, &header)).remove(2)
+        run_apart(LinkType::IPV6, full(), &v6(44, &header)).remove(2)
     };
     assert_eq!(last(1), undissected(UndissectedReason::NoDissector, 48, 4));
     assert_eq!(last(8), undissected(UndissectedReason::Fragment, 48, 4));

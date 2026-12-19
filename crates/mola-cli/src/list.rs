@@ -5,7 +5,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use mola_core::{
-    Depth, Engine, EventKind, Field, Layer, Level, Packet, ProtocolId, Registry, Settings, Value,
+    Depth, Discard, Engine, EventKind, Field, Layer, Level, Origin, Packet, Piece, ProtocolId,
+    Registry, Settings, Value,
 };
 use mola_io::CaptureReader;
 
@@ -122,45 +123,88 @@ fn summary(
     let _ = write!(out, "  {captured} of {} bytes", packet.original_len);
     let details = &mut *details;
     details.clear();
-    engine.process(packet, |event| match &event.kind {
-        EventKind::Layer(layer) => {
-            let _ = write!(out, "  {}", layer.protocol);
-            let keys = registry.keys(layer.protocol).unwrap_or_default();
-            let mut separator = '(';
-            for field in keys.iter().filter_map(|id| layer.field(*id)) {
-                let _ = write!(out, "{separator}{}=", field.id().name());
-                text(out, &field.value());
-                separator = ' ';
-            }
-            if let Some(error) = layer.error {
-                let _ = write!(out, "{separator}{error}");
-                separator = ' ';
-            }
-            if separator == ' ' {
-                out.push(')');
-            }
-            if full {
-                describe(details, layer);
+    let mut group = None;
+    engine.process(packet, |event| {
+        if let Origin::Reassembled(pieces) = &event.origin {
+            if group != Some(identity(pieces)) {
+                group = Some(identity(pieces));
+                let packets = packets(pieces);
+                let _ = write!(out, "  [reassembled from packets {packets}]");
+                if full {
+                    let len = pieces.iter().map(|p| p.start + p.len).max().unwrap_or(0);
+                    let _ = writeln!(details, "  reassembled from packets {packets}  [0..{len}]");
+                }
             }
         }
-        EventKind::Undissected {
-            reason,
-            offset,
-            len,
-        } => {
-            let _ = write!(out, "  +{len} bytes ({reason})");
-            if full {
-                let end = offset + len;
-                let _ = writeln!(
-                    details,
-                    "  {len} bytes not dissected ({reason})  [{offset}..{end}]"
+        match &event.kind {
+            EventKind::Layer(layer) => {
+                let _ = write!(out, "  {}", layer.protocol);
+                let keys = registry.keys(layer.protocol).unwrap_or_default();
+                let mut separator = '(';
+                for field in keys.iter().filter_map(|id| layer.field(*id)) {
+                    let _ = write!(out, "{separator}{}=", field.id().name());
+                    text(out, &field.value());
+                    separator = ' ';
+                }
+                if let Some(error) = layer.error {
+                    let _ = write!(out, "{separator}{error}");
+                    separator = ' ';
+                }
+                if separator == ' ' {
+                    out.push(')');
+                }
+                if full {
+                    describe(details, layer);
+                }
+            }
+            EventKind::Undissected {
+                reason,
+                offset,
+                len,
+            } => {
+                let _ = write!(out, "  +{len} bytes ({reason})");
+                if full {
+                    let end = offset + len;
+                    let _ = writeln!(
+                        details,
+                        "  {len} bytes not dissected ({reason})  [{offset}..{end}]"
+                    );
+                }
+            }
+            EventKind::Discarded(discard) => {
+                let Discard {
+                    reason,
+                    protocol,
+                    first_packet,
+                    fragments,
+                    bytes,
+                    ..
+                } = discard;
+                let _ = write!(
+                    out,
+                    "  [{protocol} payload discarded: {reason}, {fragments} fragments, \
+                 {bytes} bytes, first in packet {first_packet}]"
                 );
             }
+            _ => {}
         }
-        _ => {}
     });
     out.push('\n');
     out.push_str(details);
+}
+
+/// Tells apart the reassembled payloads of one packet.
+fn identity(pieces: &[Piece]) -> (usize, Option<Piece>) {
+    (pieces.len(), pieces.first().copied())
+}
+
+/// The packets that pieces came from, such as `1,2,3`.
+fn packets(pieces: &[Piece]) -> String {
+    let mut numbers: Vec<u64> = pieces.iter().map(|p| p.packet).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    let numbers: Vec<String> = numbers.iter().map(u64::to_string).collect();
+    numbers.join(",")
 }
 
 fn describe(out: &mut String, layer: &Layer<'_>) {
@@ -212,24 +256,101 @@ fn json(out: &mut String, packet: &Packet<'_>, engine: &mut Engine) {
     );
     let mut first = true;
     let mut undissected = "null".to_owned();
-    engine.process(packet, |event| match &event.kind {
-        EventKind::Layer(layer) => {
-            if !std::mem::take(&mut first) {
-                out.push(',');
+    // Each reassembled payload: its identity, pieces, layers and leftovers.
+    let mut groups: Vec<Group> = Vec::new();
+    let mut discarded: Vec<String> = Vec::new();
+    engine.process(packet, |event| {
+        let group = match &event.origin {
+            Origin::Reassembled(pieces) => {
+                if groups.last().is_none_or(|g| g.identity != identity(pieces)) {
+                    groups.push(Group::new(pieces));
+                }
+                groups.last_mut()
             }
-            json_layer(out, layer);
+            _ => None,
+        };
+        match (&event.kind, group) {
+            (EventKind::Layer(layer), None) => {
+                if !std::mem::take(&mut first) {
+                    out.push(',');
+                }
+                json_layer(out, layer);
+            }
+            (EventKind::Layer(layer), Some(group)) => {
+                if !group.layers.is_empty() {
+                    group.layers.push(',');
+                }
+                json_layer(&mut group.layers, layer);
+            }
+            (
+                EventKind::Undissected {
+                    reason,
+                    offset,
+                    len,
+                },
+                group,
+            ) => {
+                let reason = reason.to_string().replace(' ', "_");
+                let text = format!("{{\"reason\":\"{reason}\",\"offset\":{offset},\"len\":{len}}}");
+                match group {
+                    Some(group) => group.undissected = text,
+                    None => undissected = text,
+                }
+            }
+            (EventKind::Discarded(discard), _) => discarded.push(json_discard(discard)),
+            _ => {}
         }
-        EventKind::Undissected {
-            reason,
-            offset,
-            len,
-        } => {
-            let reason = reason.to_string().replace(' ', "_");
-            undissected = format!("{{\"reason\":\"{reason}\",\"offset\":{offset},\"len\":{len}}}");
-        }
-        _ => {}
     });
-    let _ = writeln!(out, "],\"undissected\":{undissected}}}");
+    let _ = write!(out, "],\"undissected\":{undissected},\"reassembled\":[");
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"pieces\":[{}],\"layers\":[{}],\"undissected\":{}}}",
+            group.pieces, group.layers, group.undissected
+        );
+    }
+    let _ = writeln!(out, "],\"discarded\":[{}]}}", discarded.join(","));
+}
+
+/// A reassembled payload, as JSON in the making.
+struct Group {
+    identity: (usize, Option<Piece>),
+    pieces: String,
+    layers: String,
+    undissected: String,
+}
+
+impl Group {
+    fn new(pieces: &[Piece]) -> Self {
+        let identity = identity(pieces);
+        let pieces: Vec<String> = pieces
+            .iter()
+            .map(|p| {
+                format!(
+                    "{{\"packet\":{},\"offset\":{},\"start\":{},\"len\":{}}}",
+                    p.packet, p.offset, p.start, p.len
+                )
+            })
+            .collect();
+        Self {
+            identity,
+            pieces: pieces.join(","),
+            layers: String::new(),
+            undissected: "null".to_owned(),
+        }
+    }
+}
+
+fn json_discard(discard: &Discard) -> String {
+    let reason = discard.reason.to_string().replace(' ', "_");
+    format!(
+        "{{\"reason\":\"{reason}\",\"protocol\":\"{}\",\"first_packet\":{},\
+         \"fragments\":{},\"bytes\":{}}}",
+        discard.protocol, discard.first_packet, discard.fragments, discard.bytes
+    )
 }
 
 fn json_layer(out: &mut String, layer: &Layer<'_>) {

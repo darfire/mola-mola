@@ -47,7 +47,8 @@ fn lists_packets_as_json() {
     let expected = "{\"packet\":1,\"timestamp\":\"1.000005000\",\"interface\":0,\
                     \"link_type\":1,\"captured_len\":3,\"original_len\":9,\
                     \"layers\":[{\"protocol\":\"ethernet\",\"offset\":0,\"len\":3,\
-                    \"error\":\"data ended early\",\"fields\":[]}],\"undissected\":null}";
+                    \"error\":\"data ended early\",\"fields\":[]}],\"undissected\":null,\
+                    \"reassembled\":[],\"discarded\":[]}";
     assert_eq!(out.lines().count(), 2);
     assert_eq!(out.lines().next(), Some(expected));
 }
@@ -109,7 +110,7 @@ fn json_has_every_layer_and_field() {
         "{\"name\":\"dst_port\",\"value\":53,\"range\":[36,38]}",
         "{\"name\":\"src\",\"value\":\"10.0.0.1\",\"range\":[26,30]}",
         "{\"name\":\"dst\",\"value\":\"ff:ff:ff:ff:ff:ff\",\"range\":[0,6]}",
-        "\"undissected\":{\"reason\":\"no_dissector\",\"offset\":42,\"len\":3}}",
+        "\"undissected\":{\"reason\":\"no_dissector\",\"offset\":42,\"len\":3},",
     ] {
         assert!(out.contains(part), "{part} in {out}");
     }
@@ -117,6 +118,56 @@ fn json_has_every_layer_and_field() {
     assert!(!out.contains("\"checksum\""));
     let (_, full, _) = mola(&["--json", "--full"], Some(&file));
     assert!(full.contains("{\"name\":\"checksum\",\"value\":43981,"));
+}
+
+/// The datagram of [`query`], with 16 more bytes, split in two fragments.
+fn fragments() -> Vec<u8> {
+    let mut udp = vec![0xc3, 0x50, 0, 53, 0, 27, 0, 0];
+    udp.extend(b"abcdefghijklmnopqrs");
+    let mut bytes = Vec::new();
+    for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65535, 1] {
+        bytes.extend(word.to_le_bytes());
+    }
+    for (i, (flags, piece)) in [(0x2000u16, &udp[..16]), (2, &udp[16..])]
+        .into_iter()
+        .enumerate()
+    {
+        let mut frame = vec![0xff; 6];
+        frame.extend([2, 0, 0, 0, 0, 1, 0x08, 0x00]);
+        frame.extend([0x45, 0]);
+        frame.extend((20 + piece.len() as u16).to_be_bytes());
+        frame.extend([0, 7]);
+        frame.extend(flags.to_be_bytes());
+        frame.extend([64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+        frame.extend(piece);
+        for word in [i as u32 + 1, 0, frame.len() as u32, frame.len() as u32] {
+            bytes.extend(word.to_le_bytes());
+        }
+        bytes.extend(frame);
+    }
+    bytes
+}
+
+#[test]
+fn reassembled_payloads_follow_the_last_fragment() {
+    let file = file("fragments.pcap", &fragments());
+    let (code, out, _) = mola(&[], Some(&file));
+    assert_eq!(code, Some(0));
+    let second = out.lines().nth(1).unwrap();
+    let expected = "ipv4(src=10.0.0.1 dst=10.0.0.2)  +11 bytes (fragment)  \
+                    [reassembled from packets 1,2]  udp(src_port=50000 dst_port=53)  \
+                    +19 bytes (no dissector)";
+    assert!(second.ends_with(expected), "{second}");
+
+    let (_, json, _) = mola(&["--json"], Some(&file));
+    let second = json.lines().nth(1).unwrap();
+    for part in [
+        "\"reassembled\":[{\"pieces\":[{\"packet\":1,\"offset\":34,\"start\":0,\"len\":16},\
+         {\"packet\":2,\"offset\":34,\"start\":16,\"len\":11}],\"layers\":[{\"protocol\":\"udp\"",
+        "\"undissected\":{\"reason\":\"no_dissector\",\"offset\":8,\"len\":19}}],\"discarded\":[]}",
+    ] {
+        assert!(second.contains(part), "{part} in {second}");
+    }
 }
 
 #[test]

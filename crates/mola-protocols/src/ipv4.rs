@@ -1,8 +1,8 @@
 //! The Internet Protocol, version 4.
 
 use mola_core::{
-    DissectError, FieldId, FieldList, LayerContext, LinkType, Next, PacketDissector, Probe,
-    ProbeContext, ProtocolId, decode, fields,
+    DissectError, FieldId, FieldList, FragmentKey, LayerContext, LinkType, Next, PacketDissector,
+    Probe, ProbeContext, ProtocolId, decode, fields,
 };
 
 use crate::{be16, ip};
@@ -102,8 +102,19 @@ impl PacketDissector for Ipv4 {
         if header > end {
             return Err(DissectError::Truncated);
         }
-        let offset = be16(data, 6) & 0x1fff;
-        Ok(ip::payload(data[9], offset, header..end, context))
+        let flags = be16(data, 6);
+        let offset = usize::from(flags & 0x1fff) * 8;
+        let more = flags & 0x2000 != 0;
+        if offset == 0 && !more {
+            return Ok(ip::payload(data[9], None, header..end, context));
+        }
+        // A fragment that was not captured whole cannot be put back in place.
+        let whole = end >= usize::from(be16(data, 2));
+        let key = whole
+            .then(|| FragmentKey::new(&[&data[12..20], &data[9..10], &data[4..6]]))
+            .flatten();
+        let piece = ip::Piece { key, offset, more };
+        Ok(ip::payload(data[9], Some(piece), header..end, context))
     }
 
     fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {

@@ -105,11 +105,12 @@ impl PacketDissector for Icmp {
 }
 
 /// The quoted packet in an error message. `len` is zero if the message does not
-/// say where the quote ends and extensions begin.
+/// say where the quote ends and extensions begin. A quote is only a copy, so a
+/// fragment in it is not put together with others.
 pub(crate) fn quote(data: &[u8], len: usize) -> Next {
     let end = match len {
         0 => data.len(),
         len => data.len().min(HEADER + len),
     };
-    Next::Payload(HEADER..end)
+    Next::Quote(HEADER..end)
 }

@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::ops::Range;
 
-use mola_core::{Filter, LayerContext, Next, ProtocolId, Selector};
+use mola_core::{Filter, Fragment, FragmentKey, LayerContext, Next, ProtocolId, Selector};
 
 use crate::{ipv4, ipv6};
 
@@ -28,18 +28,29 @@ pub fn protocol(number: u8) -> Selector {
     Selector::Protocol(IP, number.into())
 }
 
-/// Passes on a payload, given its protocol and where it belongs in the original
-/// packet.
+/// Where a fragment belongs in the payload it was split from.
+pub(crate) struct Piece {
+    /// `None` if it cannot be put back.
+    pub key: Option<FragmentKey>,
+    /// In bytes.
+    pub offset: usize,
+    pub more: bool,
+}
+
+/// Passes on a payload, given its protocol and, if it is a fragment, where it
+/// belongs.
 pub(crate) fn payload(
     number: u8,
-    fragment_offset: u16,
+    piece: Option<Piece>,
     range: Range<usize>,
     context: &mut LayerContext<'_, '_>,
 ) -> Next {
-    if fragment_offset != 0 {
-        return Next::Fragment(range);
-    }
-    // A first fragment has the next header, so that much can be analyzed.
+    // Also for fragments: it applies to the payload once put together.
     context.select(protocol(number));
-    Next::Payload(range)
+    match piece {
+        None => Next::Payload(range),
+        Some(Piece { key, offset, more }) => {
+            context.fragment(Fragment { key, offset, more }, range)
+        }
+    }
 }

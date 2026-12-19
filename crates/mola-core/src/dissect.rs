@@ -1,7 +1,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use crate::{Field, FieldId, Keys, Level, LinkType, ProtocolId, Timestamp};
+use crate::{Field, FieldId, Keys, Level, LinkType, ProtocolId, Timestamp, Value};
 
 /// A key that leads to the protocol of a payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,9 +43,69 @@ pub enum Next {
     Done,
     /// A payload, as a range of the bytes given to the dissector.
     Payload(Range<usize>),
-    /// Like `Payload`, but a later part of a fragmented one, which cannot be
-    /// analyzed on its own.
+    /// A piece of a larger payload, which the engine puts back together, as a
+    /// range of the bytes given to the dissector. Return it through
+    /// [`LayerContext::fragment`], which says where the piece belongs.
+    /// Returned directly, the piece is treated as one that cannot be put back.
     Fragment(Range<usize>),
+    /// Like `Payload`, but a copy of part of another packet, such as the one an
+    /// ICMP error is about. Fragments in it are never put together.
+    Quote(Range<usize>),
+}
+
+/// Where a piece of a payload that was split up on the way belongs. See
+/// [`LayerContext::fragment`].
+///
+/// Selectors that the dissector names apply to the whole payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fragment {
+    /// What the pieces of one payload share, or `None` if this piece cannot be
+    /// put back, such as when the capture cut it short. Such a piece is
+    /// treated as if reassembly were off.
+    pub key: Option<FragmentKey>,
+    /// Where this piece belongs in the whole payload, in bytes.
+    pub offset: usize,
+    /// Whether more pieces follow this one.
+    pub more: bool,
+}
+
+/// Tells apart the fragmented payloads of one protocol, such as by addresses and
+/// an identifier. At most [`MAX_LEN`](Self::MAX_LEN) bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FragmentKey {
+    bytes: [u8; Self::MAX_LEN],
+    len: u8,
+}
+
+impl FragmentKey {
+    /// The most bytes a key can have: two IPv6 addresses and a few more.
+    pub const MAX_LEN: usize = 40;
+
+    /// Joins `parts` into a key, or returns `None` if they are too long.
+    pub fn new(parts: &[&[u8]]) -> Option<Self> {
+        let mut key = Self {
+            bytes: [0; Self::MAX_LEN],
+            len: 0,
+        };
+        for part in parts {
+            let start = usize::from(key.len);
+            let end = start + part.len();
+            key.bytes.get_mut(start..end)?.copy_from_slice(part);
+            key.len = end as u8;
+        }
+        Some(key)
+    }
+
+    /// The bytes of the key.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+impl fmt::Debug for FragmentKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FragmentKey({})", Value::from(self.as_bytes()))
+    }
 }
 
 /// How sure a dissector is that data belongs to its protocol.
@@ -133,6 +193,7 @@ pub struct LayerContext<'a, 'p> {
     pub(crate) declared: &'static [FieldId],
     pub(crate) keys: &'a mut Keys<'p>,
     pub(crate) selectors: &'a mut Vec<Selector>,
+    pub(crate) fragment: &'a mut Option<Fragment>,
 }
 
 impl<'p> LayerContext<'_, 'p> {
@@ -157,6 +218,13 @@ impl<'p> LayerContext<'_, 'p> {
         if let Some(field) = Field::encoded(id, self.data, self.offset, range) {
             self.keys.push(field);
         }
+    }
+
+    /// Says that `payload` is a piece of a larger payload, and where it belongs.
+    /// Returns the [`Next`] that hands it to the engine.
+    pub fn fragment(&mut self, fragment: Fragment, payload: Range<usize>) -> Next {
+        *self.fragment = Some(fragment);
+        Next::Fragment(payload)
     }
 
     /// Names a candidate for the payload's protocol. Call it again for
