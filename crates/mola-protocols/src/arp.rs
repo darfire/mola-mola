@@ -1,5 +1,7 @@
 //! The Address Resolution Protocol.
 
+use crate::be16;
+
 use mola_core::{
     DissectError, FieldId, FieldList, LayerContext, Next, PacketDissector, ProtocolId, decode,
     fields,
@@ -22,18 +24,32 @@ fields! {
     pub const PROTOCOL_LENGTH = FieldId::new(ARP, "protocol_length", decode::unsigned).at(5..6).detail();
     /// What the message does. 1 is a request and 2 a reply.
     pub const OPERATION = FieldId::new(ARP, "operation", decode::unsigned).at(6..8);
-    /// Hardware address of the sender.
+    /// MAC address of the sender, if the hardware is Ethernet.
     pub const SENDER_MAC = FieldId::new(ARP, "sender_mac", decode::mac);
-    /// Protocol address of the sender.
+    /// IPv4 address of the sender, if that is the protocol.
     pub const SENDER_IP = FieldId::new(ARP, "sender_ip", decode::ip);
-    /// Hardware address of the target. Meaningless in a request.
+    /// MAC address of the target, if the hardware is Ethernet. Meaningless in a
+    /// request.
     pub const TARGET_MAC = FieldId::new(ARP, "target_mac", decode::mac);
-    /// Protocol address of the target.
+    /// IPv4 address of the target, if that is the protocol.
     pub const TARGET_IP = FieldId::new(ARP, "target_ip", decode::ip);
+    /// Hardware address of the sender, for other kinds of hardware.
+    pub const SENDER_HARDWARE = FieldId::new(ARP, "sender_hardware", decode::bytes);
+    /// Protocol address of the sender, for other protocols.
+    pub const SENDER_PROTOCOL = FieldId::new(ARP, "sender_protocol", decode::bytes);
+    /// Hardware address of the target, for other kinds of hardware.
+    pub const TARGET_HARDWARE = FieldId::new(ARP, "target_hardware", decode::bytes);
+    /// Protocol address of the target, for other protocols.
+    pub const TARGET_PROTOCOL = FieldId::new(ARP, "target_protocol", decode::bytes);
 }
 
-/// The ARP dissector. Addresses that are not MAC or IP addresses come out as
-/// bytes.
+/// Hardware types whose addresses are MAC addresses: Ethernet and IEEE 802.
+const ETHERNET_HARDWARE: [u16; 2] = [1, 6];
+/// The protocol type of IPv4.
+const IPV4: u16 = 0x0800;
+
+/// The ARP dissector. Addresses that the message does not declare as MAC or
+/// IPv4 addresses come out as bytes, in fields of their own.
 #[derive(Debug, Clone, Copy)]
 pub struct Arp;
 
@@ -64,12 +80,22 @@ impl PacketDissector for Arp {
         let &[_, _, _, _, mac, ip, ..] = data else {
             return;
         };
+        let is_mac = ETHERNET_HARDWARE.contains(&be16(data, 0)) && mac == 6;
+        let is_ip = be16(data, 2) == IPV4 && ip == 4;
+        let (sender_hardware, target_hardware) = match is_mac {
+            true => (SENDER_MAC, TARGET_MAC),
+            false => (SENDER_HARDWARE, TARGET_HARDWARE),
+        };
+        let (sender_protocol, target_protocol) = match is_ip {
+            true => (SENDER_IP, TARGET_IP),
+            false => (SENDER_PROTOCOL, TARGET_PROTOCOL),
+        };
         let mut start = 8;
         for (field, len) in [
-            (SENDER_MAC, mac),
-            (SENDER_IP, ip),
-            (TARGET_MAC, mac),
-            (TARGET_IP, ip),
+            (sender_hardware, mac),
+            (sender_protocol, ip),
+            (target_hardware, mac),
+            (target_protocol, ip),
         ] {
             let end = start + usize::from(len);
             list.add(field, start..end);

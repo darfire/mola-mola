@@ -128,9 +128,46 @@ fn arp_with_other_address_sizes_gives_bytes() {
     let events = run(Depth::default(), &frame(&[&[8, 6], &message]));
     let arp = layers(&events)[1];
     assert_eq!(arp.error, None);
-    let value = |id| arp.value(id).unwrap();
-    assert_eq!(value(arp::SENDER_MAC), b"mm"[..].into());
-    assert_eq!(value(arp::TARGET_IP), b"P"[..].into());
+    let value = |id| arp.value(id);
+    assert_eq!(value(arp::SENDER_HARDWARE), Some(b"mm"[..].into()));
+    assert_eq!(value(arp::TARGET_PROTOCOL), Some(b"P"[..].into()));
+    assert_eq!(value(arp::SENDER_MAC), None);
+    assert_eq!(value(arp::TARGET_IP), None);
+}
+
+#[test]
+fn arp_addresses_are_typed_only_when_declared() {
+    let names = |hardware: u16, protocol: u16| {
+        let mut message = ARP_REQUEST.to_vec();
+        message[0..2].copy_from_slice(&hardware.to_be_bytes());
+        message[2..4].copy_from_slice(&protocol.to_be_bytes());
+        let events = run(Depth::default(), &frame(&[&[8, 6], &message]));
+        let names: Vec<_> = layers(&events)[1]
+            .fields()
+            .iter()
+            .map(|f| f.id().name())
+            .collect();
+        names[1..].to_vec()
+    };
+    let typed = ["sender_mac", "sender_ip", "target_mac", "target_ip"];
+    assert_eq!(names(1, 0x0800), typed);
+    assert_eq!(names(6, 0x0800), typed, "IEEE 802");
+    let raw = [
+        "sender_hardware",
+        "sender_protocol",
+        "target_hardware",
+        "target_protocol",
+    ];
+    let [hardware, protocol, target_hardware, target_protocol] = raw;
+    assert_eq!(names(37, 0), raw);
+    assert_eq!(
+        names(37, 0x0800),
+        [hardware, "sender_ip", target_hardware, "target_ip"]
+    );
+    assert_eq!(
+        names(1, 0x86dd),
+        ["sender_mac", protocol, "target_mac", target_protocol]
+    );
 }
 
 #[test]
