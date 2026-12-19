@@ -29,6 +29,24 @@ pub fn unsigned(layer: &[u8], range: Range<usize>) -> Value<'_> {
     number.into()
 }
 
+/// `WIDTH` bits of a big-endian number of up to eight bytes, after skipping the
+/// lowest `SHIFT` bits.
+pub fn bits<const SHIFT: u32, const WIDTH: u32>(layer: &[u8], range: Range<usize>) -> Value<'_> {
+    const { assert!(WIDTH > 0 && SHIFT + WIDTH <= 64) };
+    match unsigned(layer, range) {
+        Value::Unsigned(number) => (number >> SHIFT & u64::MAX >> (64 - WIDTH)).into(),
+        other => other,
+    }
+}
+
+/// One bit of a big-endian number of up to eight bytes, counted from the lowest.
+pub fn flag<const BIT: u32>(layer: &[u8], range: Range<usize>) -> Value<'_> {
+    match bits::<BIT, 1>(layer, range) {
+        Value::Unsigned(bit) => (bit == 1).into(),
+        other => other,
+    }
+}
+
 /// Raw bytes.
 pub fn bytes(layer: &[u8], range: Range<usize>) -> Value<'_> {
     layer[range].into()
@@ -67,6 +85,10 @@ mod tests {
     fn decodes_each_encoding() {
         assert_eq!(unsigned(&[9, 1, 2, 9], 1..3), 0x0102u16.into());
         assert_eq!(unsigned(&[0xff; 8], 0..8), u64::MAX.into());
+        assert_eq!(bits::<4, 8>(&[0xab, 0xcd], 0..2), 0xbcu8.into());
+        assert_eq!(bits::<0, 64>(&[0xff; 8], 0..8), u64::MAX.into());
+        assert_eq!(flag::<15>(&[0x80, 0], 0..2), true.into());
+        assert_eq!(flag::<14>(&[0x80, 0], 0..2), false.into());
         assert_eq!(bytes(b"abcd", 1..3), b"bc"[..].into());
         assert_eq!(text(b"abcd", 1..3), "bc".into());
         assert_eq!(ip(&[10, 0, 0, 1], 0..4), IpAddr::from([10, 0, 0, 1]).into());
@@ -76,7 +98,7 @@ mod tests {
 
     #[test]
     fn unexpected_lengths_give_bytes() {
-        let decoders: [Decoder; 3] = [unsigned, ip, mac];
+        let decoders: [Decoder; 5] = [unsigned, bits::<0, 1>, flag::<0>, ip, mac];
         for decode in decoders {
             for len in [0, 9] {
                 assert_eq!(decode(&[7; 9], 0..len), [7; 9][..len].into());
