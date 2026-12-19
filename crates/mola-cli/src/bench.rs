@@ -89,7 +89,7 @@ fn run_parallel(
     let many: Vec<Packet<'_>> = (0..repeats).flat_map(|_| packets.iter().copied()).collect();
     let parallel = Parallel::new(mola_protocols::registry(), Depth::default())
         .workers(workers)
-        .flow_key(mola_protocols::flow_key());
+        .flow_keys(mola_protocols::flow_keys());
     let shares = parallel.distribution(many.iter().copied());
     let mean = many.len() as f64 / workers as f64;
     let busiest = shares.iter().copied().max().unwrap_or(0) as f64;

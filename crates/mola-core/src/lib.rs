@@ -21,8 +21,8 @@ mod registry;
 pub use depth::{Depth, Filter, Level, Settings};
 pub use dissect::{
     Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext, Layout, Next,
-    NextProtocol, PacketDissector, Probe, ProbeContext, Require, Resync, Selector,
-    StreamDissector, StreamProtocol,
+    NextProtocol, PacketDissector, Probe, ProbeContext, Require, Resync, Selector, StreamDissector,
+    StreamProtocol,
 };
 pub use engine::{Engine, MAX_LAYERS};
 pub use event::{
@@ -31,6 +31,8 @@ pub use event::{
 pub use id::{FieldId, ProtocolId};
 pub use keys::Keys;
 pub use packet::{LinkType, Packet, Timestamp};
-pub use parallel::{FlowKey, KeyBuilder, PacketBlock, Parallel, Sink, Walk, WorkerPanicked};
+pub use parallel::{
+    FlowKey, KeyBuilder, PacketBlock, Parallel, Sink, StackKey, Walk, WorkerPanicked,
+};
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;

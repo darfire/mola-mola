@@ -16,21 +16,49 @@ pub mod udp;
 pub mod vlan;
 pub mod vxlan;
 
-use mola_core::{FlowKey, LinkType, Registry, Selector};
+use mola_core::{FlowKey, LinkType, ProtocolId, Registry, Selector};
 
 /// The usual way to spread traffic over workers: by addresses, ports and
 /// protocol, the same in both directions, from the first layer with ports.
 ///
-/// UDP tunnels such as VXLAN set their outer source port from the inner flow,
-/// so tunneled traffic spreads as well. ICMP and other protocols without ports
-/// go by their addresses.
-pub fn flow_key() -> FlowKey {
-    FlowKey::new()
-        .pair(ipv4::SRC, ipv4::DST)
-        .pair(ipv6::SRC, ipv6::DST)
-        .pair(tcp::SRC_PORT, tcp::DST_PORT)
-        .pair(udp::SRC_PORT, udp::DST_PORT)
-        .stop_after([tcp::TCP, udp::UDP, icmp::ICMP, icmpv6::ICMPV6])
+/// Stacks of Ethernet, an optional VLAN tag, IPv4 or IPv6, then TCP or UDP are
+/// read at fixed offsets; so are raw IP captures. ICMP and other protocols
+/// without ports go by their addresses. A walk-based key comes last, for
+/// everything else. UDP tunnels such as VXLAN set their outer source port from
+/// the inner flow, so tunneled traffic spreads too.
+pub fn flow_keys() -> Vec<FlowKey> {
+    use ethernet::ETHERNET;
+    use vlan::VLAN;
+    let mut keys = Vec::new();
+    let links: [&[ProtocolId]; 3] = [&[ETHERNET], &[ETHERNET, VLAN], &[]];
+    for link in links {
+        for (ip, src, dst) in [
+            (ipv4::IPV4, ipv4::SRC, ipv4::DST),
+            (ipv6::IPV6, ipv6::SRC, ipv6::DST),
+        ] {
+            let base: Vec<ProtocolId> = link.iter().copied().chain([ip]).collect();
+            for (transport, src_port, dst_port) in [
+                (tcp::TCP, tcp::SRC_PORT, tcp::DST_PORT),
+                (udp::UDP, udp::SRC_PORT, udp::DST_PORT),
+            ] {
+                let stack = base.iter().copied().chain([transport]);
+                let key = FlowKey::stack(stack)
+                    .pair(-2, src, dst)
+                    .pair(-1, src_port, dst_port);
+                keys.push(key.into());
+            }
+            keys.push(FlowKey::stack(base).pair(-1, src, dst).into());
+        }
+    }
+    keys.push(
+        FlowKey::new()
+            .pair(ipv4::SRC, ipv4::DST)
+            .pair(ipv6::SRC, ipv6::DST)
+            .pair(tcp::SRC_PORT, tcp::DST_PORT)
+            .pair(udp::SRC_PORT, udp::DST_PORT)
+            .stop_after([tcp::TCP, udp::UDP, icmp::ICMP, icmpv6::ICMPV6]),
+    );
+    keys
 }
 
 /// A registry with every built-in protocol.

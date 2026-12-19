@@ -99,7 +99,7 @@ fn parallel(workers: usize) -> Parallel {
     let depth = Depth::new(Settings::new().default_level(Level::Full));
     Parallel::new(mola_protocols::registry(), depth)
         .workers(workers)
-        .flow_key(mola_protocols::flow_key())
+        .flow_keys(mola_protocols::flow_keys())
 }
 
 /// Keeps the events it is given, and which worker it is.
@@ -277,4 +277,186 @@ fn a_panicking_worker_ends_the_run_with_an_error() {
 #[should_panic(expected = "`ttl`, which is not a key")]
 fn flow_keys_must_use_keys() {
     let _ = parallel(2).flow_key(FlowKey::new().field(ipv4::TTL));
+}
+
+/// An IPv4 packet in a frame, with options if asked, inside VLAN tags if
+/// asked.
+fn shaped(vlans: &[u16], options: &[u8], protocol: u8, flags: u16, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1];
+    for vlan in vlans {
+        frame.extend([0x81, 0x00]);
+        frame.extend(vlan.to_be_bytes());
+    }
+    frame.extend([0x08, 0x00]);
+    let header = 20 + options.len();
+    frame.extend([0x40 | (header / 4) as u8, 0]);
+    frame.extend(((header + payload.len()) as u16).to_be_bytes());
+    frame.extend([0, 7]);
+    frame.extend(flags.to_be_bytes());
+    frame.extend([64, protocol, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
+    frame.extend(options);
+    frame.extend(payload);
+    frame
+}
+
+/// The same frame as raw IPv6.
+fn v6(next: u8, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0x60, 0, 0, 0];
+    packet.extend((payload.len() as u16).to_be_bytes());
+    packet.extend([next, 64]);
+    packet.extend([0x20, 1, 0xd, 0xb8].iter().chain(&[0; 11]).chain(&[1]));
+    packet.extend([0x20, 1, 0xd, 0xb8].iter().chain(&[0; 11]).chain(&[2]));
+    packet.extend(payload);
+    packet
+}
+
+/// A VXLAN packet whose outer UDP source port is `entropy`, carrying an inner
+/// TCP conversation.
+fn vxlan(entropy: u16, inner_port: u16) -> Vec<u8> {
+    let inner = shaped(&[], &[], 6, 0, &tcp_segment(inner_port, 80));
+    let mut payload = vec![0x08, 0, 0, 0, 0, 0, 42, 0];
+    payload.extend(inner);
+    let udp = udp_datagram_with(entropy, 4789, &payload);
+    shaped(&[], &[], 17, 0, &udp)
+}
+
+fn udp_datagram_with(src: u16, dst: u16, payload: &[u8]) -> Vec<u8> {
+    let mut rest = Vec::new();
+    rest.extend(((8 + payload.len()) as u16).to_be_bytes());
+    rest.extend([0, 0]);
+    rest.extend(payload);
+    ports(src, dst, &rest)
+}
+
+/// Every shape at once: plain, tagged, with options, fragments, raw IPv6, ICMP,
+/// and VXLAN.
+fn shapes() -> Vec<(LinkType, Vec<u8>)> {
+    let eth = LinkType::ETHERNET;
+    let mut frames = Vec::new();
+    for port in [1000u16, 2000, 3000] {
+        let segment = tcp_segment(port, 443);
+        frames.push((eth, shaped(&[], &[], 6, 0x4000, &segment)));
+        frames.push((eth, shaped(&[7], &[], 6, 0x4000, &segment)));
+        frames.push((eth, shaped(&[7, 8], &[], 6, 0x4000, &segment)));
+        frames.push((eth, shaped(&[], &[1, 1, 1, 0], 6, 0x4000, &segment)));
+        let datagram = udp_datagram(port, 53, 40);
+        frames.push((eth, shaped(&[], &[], 17, 0x2000, &datagram[..24])));
+        frames.push((eth, shaped(&[], &[], 17, 3, &datagram[24..])));
+        frames.push((LinkType::IPV6, v6(6, &segment)));
+        frames.push((eth, shaped(&[], &[], 1, 0, &[8, 0, 0, 0, 0, 1, 0, 1])));
+        frames.push((eth, vxlan(port, 5000)));
+    }
+    frames
+}
+
+fn shaped_packets(frames: &[(LinkType, Vec<u8>)]) -> Vec<Packet<'_>> {
+    frames
+        .iter()
+        .enumerate()
+        .map(|(i, (link_type, data))| Packet {
+            number: i as u64 + 1,
+            timestamp: Some(Timestamp::from_nanos(i as i64)),
+            link_type: *link_type,
+            interface: 0,
+            original_len: data.len() as u32,
+            data,
+        })
+        .collect()
+}
+
+#[test]
+fn fixed_offsets_choose_the_same_workers_as_walking() {
+    let frames = shapes();
+    let packets = shaped_packets(&frames);
+    let run = |fast| {
+        parallel(16)
+            .seed(7)
+            .fixed_offsets(fast)
+            .assignments(packets.iter().copied())
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn options_and_tags_keep_a_conversation_on_one_worker() {
+    let frames = shapes();
+    let packets = shaped_packets(&frames);
+    let workers = parallel(64).seed(3).assignments(packets.iter().copied());
+    // Per port: plain, tagged, with options and raw IPv6 are one conversation
+    // only for IPv4; IPv6 addresses differ.
+    for round in workers.chunks(9) {
+        let (plain, tagged, options) = (round[0], round[1], round[3]);
+        assert_eq!(plain, tagged, "a VLAN tag changes nothing");
+        assert_eq!(plain, options, "IPv4 options change nothing");
+        // A first fragment goes with its later piece.
+        assert_eq!(round[4], round[5]);
+    }
+}
+
+#[test]
+fn a_vxlan_key_follows_the_inner_conversation() {
+    use mola_protocols::{ethernet, vxlan};
+    let key = FlowKey::stack([
+        ethernet::ETHERNET,
+        ipv4::IPV4,
+        udp::UDP,
+        vxlan::VXLAN,
+        ethernet::ETHERNET,
+        ipv4::IPV4,
+        tcp::TCP,
+    ])
+    .check(2, udp::DST_PORT, 4789)
+    .pair(-2, ipv4::SRC, ipv4::DST)
+    .pair(-1, tcp::SRC_PORT, tcp::DST_PORT);
+    let frames: Vec<_> = (0..50u16)
+        .flat_map(|entropy| [vxlan(1000 + entropy, 5000), vxlan(1000 + entropy, 6000)])
+        .map(|data| (LinkType::ETHERNET, data))
+        .collect();
+    let packets = shaped_packets(&frames);
+    for fast in [true, false] {
+        let workers = parallel(16)
+            .flow_key(key.clone())
+            .fixed_offsets(fast)
+            .assignments(packets.iter().copied());
+        // Inner port 5000 at even positions, 6000 at odd ones.
+        let first = |parity| workers.iter().skip(parity).step_by(2).collect::<Vec<_>>();
+        for parity in [0, 1] {
+            let seen = first(parity);
+            assert!(
+                seen.iter().all(|w| *w == seen[0]),
+                "one inner conversation, one worker"
+            );
+        }
+    }
+}
+
+#[test]
+fn stack_keys_that_cannot_compile_are_refused() {
+    use mola_protocols::{ethernet, vxlan};
+    let refused = |key: StackKey| {
+        let result = std::panic::catch_unwind(|| parallel(2).flow_key(key));
+        let panic = result.expect_err("refused");
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    };
+    let eth = ethernet::ETHERNET;
+    let message = refused(FlowKey::stack([eth, ipv4::IPV4, udp::UDP, vxlan::VXLAN]));
+    assert!(
+        message.contains("does not say what it carries"),
+        "{message}"
+    );
+    let message = refused(FlowKey::stack([eth, tcp::TCP]));
+    assert!(message.contains("nothing leads from"), "{message}");
+    let message = refused(FlowKey::stack([eth, ipv4::IPV4]).field(5, ipv4::SRC));
+    assert!(message.contains("outside a stack"), "{message}");
+    let message = refused(FlowKey::stack([eth, ipv4::IPV4]).field(0, ipv4::SRC));
+    assert!(message.contains("is not a field of"), "{message}");
+    let message = refused(FlowKey::stack([eth, ipv4::IPV4, tcp::TCP, udp::UDP]));
+    assert!(
+        message.contains("does not say what it carries"),
+        "{message}"
+    );
 }

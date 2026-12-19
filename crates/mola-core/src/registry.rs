@@ -102,6 +102,41 @@ impl Registry {
         Some(entry.keys)
     }
 
+    /// The registered dissector of a protocol.
+    pub(crate) fn dissector(&self, protocol: ProtocolId) -> Option<&dyn PacketDissector> {
+        let entry = self.packet.iter().find(|e| e.protocol == protocol)?;
+        Some(&*entry.dissector)
+    }
+
+    /// The numbers in `space` that lead to `protocol`, such as the Ethernet
+    /// types of VLAN tags.
+    pub(crate) fn numbers_for(&self, space: ProtocolId, protocol: ProtocolId) -> Vec<u64> {
+        let mut numbers: Vec<u64> = self
+            .bindings
+            .iter()
+            .filter_map(|(selector, bound)| match selector {
+                Selector::Protocol(s, n) if *s == space && *bound == protocol => Some(*n),
+                _ => None,
+            })
+            .collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    /// The link-layer types whose packets start with `protocol`.
+    pub(crate) fn link_types_for(&self, protocol: ProtocolId) -> Vec<crate::LinkType> {
+        let mut types: Vec<_> = self
+            .bindings
+            .iter()
+            .filter_map(|(selector, bound)| match selector {
+                Selector::LinkType(t) if *bound == protocol => Some(*t),
+                _ => None,
+            })
+            .collect();
+        types.sort_unstable_by_key(|t| t.0);
+        types
+    }
+
     /// Whether a registered protocol has this field, but not as a key.
     pub(crate) fn rules_out(&self, id: FieldId) -> bool {
         let owner = self.packet.iter().find(|e| id.is_of(e.protocol));

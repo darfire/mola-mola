@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::Duration;
@@ -11,17 +12,25 @@ use std::time::Duration;
 use crate::engine::recycle;
 use crate::event::FieldSource;
 use crate::{
-    Depth, Engine, Event, Field, FieldId, Fragment, FragmentKey, Keys, Layer, LayerContext, Level,
-    MAX_LAYERS, Next, Packet, ProbeContext, ProtocolId, ReassemblyLimits, Registry, Selector,
-    Timestamp,
+    Depth, Engine, Event, Field, FieldId, Fragment, FragmentKey, Keys, Layer, LayerContext, Layout,
+    Level, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext, ProtocolId,
+    ReassemblyLimits, Registry, Selector, Timestamp, Value,
 };
 
 /// Which fields decide the worker that a packet goes to. Packets with the same
 /// values always go to the same worker, in the order they were captured.
 ///
 /// Built from [keys](crate::PacketDissector::keys), so that the packets of one
-/// connection agree. Fields that a packet lacks are left out; a packet with
-/// none of them goes to any worker.
+/// connection agree. There are three kinds:
+///
+/// - [`FlowKey::stack`]: fields of a fixed protocol stack, read at fixed
+///   offsets when the headers have their usual shape. The fastest.
+/// - [`FlowKey::new`]: fields wherever the packet has them, found by walking
+///   its layers.
+/// - [`FlowKey::custom`]: a function that sees each layer.
+///
+/// Fields that a packet lacks are left out; a packet that matches no key at
+/// all goes to any worker.
 ///
 /// ```
 /// use mola_core::{FieldId, FlowKey, ProtocolId, decode};
@@ -40,6 +49,7 @@ pub struct FlowKey {
     innermost: bool,
     stop_after: Vec<ProtocolId>,
     custom: Option<Arc<CustomKey>>,
+    stack: Option<StackKey>,
 }
 
 type CustomKey = dyn Fn(&Layer<'_>, &mut KeyBuilder) -> Walk + Send + Sync;
@@ -61,11 +71,81 @@ pub enum Walk {
 
 /// Collects the values of a flow key.
 pub struct KeyBuilder {
-    hasher: DefaultHasher,
+    hasher: KeyHasher,
     empty: bool,
 }
 
+/// A fast hash for flow keys, mixing 8 bytes at a time into a seeded state.
+/// Traffic spreads as evenly as with a strong hash, but someone who knew the
+/// seed could craft conversations that land on one worker; the seed is
+/// random per run unless [`Parallel::seed`] fixes it.
+#[derive(Clone)]
+struct KeyHasher(u64);
+
+/// An odd constant with well-spread bits: 2^64 divided by the golden ratio.
+const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+impl KeyHasher {
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(23) ^ word).wrapping_mul(MIX);
+    }
+
+    /// Writes a field's bytes, or a marker for a field the packet lacks.
+    fn write_part(&mut self, bytes: Option<&[u8]>) {
+        match bytes {
+            Some(bytes) => self.write(bytes),
+            None => self.mix(u64::MAX),
+        }
+    }
+}
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.mix(u64::from_le_bytes(chunk.try_into().expect("eight bytes")));
+        }
+        let rest = chunks.remainder();
+        // Shifts, not a copy, so that no library call is made.
+        let last = rest
+            .iter()
+            .enumerate()
+            .fold(0, |word, (i, byte)| word | u64::from(*byte) << (8 * i));
+        // The length keeps "ab" and "ab\0" apart.
+        self.mix(last ^ (rest.len() as u64) << 56);
+    }
+
+    fn write_u64(&mut self, number: u64) {
+        self.mix(number);
+    }
+
+    fn write_usize(&mut self, number: usize) {
+        self.mix(number as u64);
+    }
+
+    fn write_u8(&mut self, number: u8) {
+        self.mix(number.into());
+    }
+
+    fn finish(&self) -> u64 {
+        // Spreads every bit of the state over the result, as MurmurHash3 does.
+        let mut x = self.0;
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ x >> 33
+    }
+}
+
 impl KeyBuilder {
+    fn new(seed: u64) -> Self {
+        Self {
+            hasher: KeyHasher(seed ^ MIX),
+            empty: true,
+        }
+    }
+
     /// Adds a value.
     pub fn add(&mut self, value: impl Hash) {
         value.hash(&mut self.hasher);
@@ -84,6 +164,38 @@ impl KeyBuilder {
         value.hash(&mut hasher);
         hasher.finish()
     }
+
+    /// Adds one part of a key, as raw bytes. Fast and slow paths both come
+    /// here, so that they agree.
+    fn add_part(&mut self, id: FieldId, x: Option<&[u8]>, y: Option<Option<&[u8]>>) {
+        // Straight into the hasher: this runs for every packet.
+        match y {
+            None => {
+                if x.is_some() {
+                    // The identity tells apart, say, TCP and UDP ports.
+                    id.hash(&mut self.hasher);
+                    self.hasher.write_part(x);
+                    self.empty = false;
+                }
+            }
+            Some(y) => {
+                if x.is_some() || y.is_some() {
+                    id.hash(&mut self.hasher);
+                    // Each side on its own, then in a fixed order, so that both
+                    // directions agree.
+                    let digest = |bytes| {
+                        let mut side = self.hasher.clone();
+                        side.write_part(bytes);
+                        side.finish()
+                    };
+                    let (x, y) = (digest(x), digest(y));
+                    self.hasher.mix(x.min(y));
+                    self.hasher.mix(x.max(y));
+                    self.empty = false;
+                }
+            }
+        }
+    }
 }
 
 impl fmt::Debug for KeyBuilder {
@@ -98,6 +210,25 @@ impl FlowKey {
     /// An empty key, which sends packets to any worker.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A key for packets that have exactly this stack of protocols, outermost
+    /// first. It compiles to checks and reads at fixed offsets, for headers of
+    /// their usual shape; packets with other shapes, such as IPv4 with options,
+    /// or fragments, are walked layer by layer instead, with the same result.
+    ///
+    /// Every protocol but the last needs a [`Layout`](crate::Layout).
+    ///
+    /// Fixed offsets check the layout, not everything a dissector checks: a
+    /// packet that a dissector would reject as malformed, such as an IPv4
+    /// total length shorter than its header, may go to a different worker
+    /// than the walk would choose. Well-formed packets go to the same one.
+    pub fn stack(protocols: impl IntoIterator<Item = ProtocolId>) -> StackKey {
+        StackKey {
+            protocols: protocols.into_iter().collect(),
+            checks: Vec::new(),
+            parts: Vec::new(),
+        }
     }
 
     /// Adds a field.
@@ -140,9 +271,15 @@ impl FlowKey {
         }
     }
 
+    /// The fields the key reads, which must be keys.
     fn ids(&self) -> impl Iterator<Item = FieldId> + '_ {
-        self.parts
+        let parts = self.parts.iter();
+        let stacked = self
+            .stack
             .iter()
+            .flat_map(|s| s.parts.iter().map(|(_, p)| p));
+        parts
+            .chain(stacked)
             .flat_map(|part| match *part {
                 Part::One(id) => [Some(id), None],
                 Part::Pair(a, b) => [Some(a), Some(b)],
@@ -158,7 +295,365 @@ impl fmt::Debug for FlowKey {
             .field("innermost", &self.innermost)
             .field("stop_after", &self.stop_after)
             .field("custom", &self.custom.is_some())
+            .field("stack", &self.stack)
             .finish()
+    }
+}
+
+/// A flow key for one stack of protocols, made by [`FlowKey::stack`].
+///
+/// Protocols are named by their position in the stack, from 0; negative
+/// positions count from the end, so -1 is the last.
+#[derive(Debug, Clone)]
+pub struct StackKey {
+    protocols: Vec<ProtocolId>,
+    checks: Vec<(isize, FieldId, u64)>,
+    parts: Vec<(isize, Part)>,
+}
+
+impl StackKey {
+    /// Requires a field of the protocol at `position` to have this value.
+    /// Flags count as 0 or 1. Needed after a protocol whose header does not
+    /// say what follows, such as UDP before VXLAN.
+    pub fn check(mut self, position: isize, id: FieldId, value: u64) -> Self {
+        self.checks.push((position, id, value));
+        self
+    }
+
+    /// Adds a field of the protocol at `position`.
+    pub fn field(mut self, position: isize, id: FieldId) -> Self {
+        self.parts.push((position, Part::One(id)));
+        self
+    }
+
+    /// Adds two fields of the protocol at `position` that swap between the
+    /// directions of a conversation.
+    pub fn pair(mut self, position: isize, a: FieldId, b: FieldId) -> Self {
+        self.parts.push((position, Part::Pair(a, b)));
+        self
+    }
+}
+
+impl From<StackKey> for FlowKey {
+    fn from(stack: StackKey) -> Self {
+        Self {
+            stack: Some(stack),
+            ..Self::default()
+        }
+    }
+}
+
+/// A stack key, compiled against a registry.
+#[derive(Debug, Clone)]
+struct Program {
+    link_types: Vec<LinkType>,
+    /// The shortest packet the checks and reads fit in.
+    len: usize,
+    steps: Vec<Step>,
+    /// Absolute byte ranges of the parts, for the fast path.
+    reads: Vec<(FieldId, Range<usize>, Option<Range<usize>>)>,
+    /// The same key by position in the stack, for walked packets.
+    protocols: Vec<ProtocolId>,
+    checks: Vec<(usize, FieldId, u64)>,
+    parts: Vec<(usize, Part)>,
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    /// A big-endian number at these bytes is one of these.
+    Number { at: Range<usize>, any_of: Vec<u64> },
+    /// A big-endian number at these bytes, masked, has this value, or the
+    /// packet needs walking.
+    Masked {
+        at: Range<usize>,
+        mask: u64,
+        value: u64,
+    },
+    /// A big-endian number at these bytes is none of these, or the packet
+    /// needs walking.
+    NotNumber {
+        at: Range<usize>,
+        none_of: &'static [u64],
+    },
+    /// A field of the layer that starts here has this value.
+    Field {
+        id: FieldId,
+        start: usize,
+        want: u64,
+        /// Whether it says which protocol this is, rather than which shape.
+        identity: bool,
+    },
+}
+
+/// What the fast path found.
+enum Fast {
+    Match,
+    /// Not this stack.
+    Other,
+    /// Maybe this stack, in an unusual shape: walk the packet.
+    Unsure,
+}
+
+/// Turns a position in a stack of `len` into an index.
+fn index(position: isize, len: usize) -> Option<usize> {
+    let index = if position < 0 {
+        len.checked_sub(position.unsigned_abs())?
+    } else {
+        position as usize
+    };
+    (index < len).then_some(index)
+}
+
+/// A flag or number as compared by checks.
+fn as_number(value: &Value<'_>) -> Option<u64> {
+    match value {
+        Value::Unsigned(n) => Some(*n),
+        Value::Bool(b) => Some(u64::from(*b)),
+        _ => None,
+    }
+}
+
+/// The value of a fixed-position field in a layer starting at `start`, as a
+/// number.
+fn field_number(data: &[u8], start: usize, id: FieldId) -> Option<u64> {
+    let position = id.position()?;
+    let layer = data.get(start..)?;
+    layer.get(position.clone())?;
+    as_number(&(id.decoder())(layer, position))
+}
+
+fn big_endian(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |n, byte| n << 8 | u64::from(*byte))
+}
+
+impl Program {
+    /// Compiles a stack key. Panics with the reason if it cannot be.
+    fn compile(registry: &Registry, key: &StackKey) -> Self {
+        let protocols = &key.protocols;
+        let n = protocols.len();
+        assert!(n > 0, "a flow key stack needs a protocol");
+        let at = |position: isize| {
+            index(position, n)
+                .unwrap_or_else(|| panic!("position {position} is outside a stack of {n}"))
+        };
+        let layouts: Vec<Option<Layout>> = protocols
+            .iter()
+            .map(|p| {
+                let dissector = registry
+                    .dissector(*p)
+                    .unwrap_or_else(|| panic!("`{p}` is not registered"));
+                dissector.layout()
+            })
+            .collect();
+        let mut starts = vec![0];
+        for (i, layout) in layouts[..n - 1].iter().enumerate() {
+            let layout = layout
+                .as_ref()
+                .unwrap_or_else(|| panic!("`{}` has no fixed layout", protocols[i]));
+            starts.push(starts[i] + layout.len);
+        }
+        let link_types = registry.link_types_for(protocols[0]);
+        assert!(
+            !link_types.is_empty(),
+            "no link-layer type starts with `{}`",
+            protocols[0]
+        );
+        let checks: Vec<(usize, FieldId, u64)> = key
+            .checks
+            .iter()
+            .map(|&(p, id, v)| (at(p), id, v))
+            .collect();
+        let parts: Vec<(usize, Part)> = key.parts.iter().map(|&(p, part)| (at(p), part)).collect();
+        let fixed = |i: usize, id: FieldId| {
+            assert!(
+                id.is_of(protocols[i]),
+                "`{id}` is not a field of `{}`",
+                protocols[i]
+            );
+            id.position()
+                .unwrap_or_else(|| panic!("`{id}` has no fixed position"))
+        };
+
+        let mut steps = Vec::new();
+        for i in 0..n {
+            if i > 0 {
+                match &layouts[i - 1].as_ref().expect("checked above").next {
+                    NextProtocol::Number(bytes, space) => {
+                        let any_of = registry.numbers_for(*space, protocols[i]);
+                        assert!(
+                            !any_of.is_empty(),
+                            "nothing leads from `{}` to `{}`",
+                            protocols[i - 1],
+                            protocols[i]
+                        );
+                        let start = starts[i - 1];
+                        steps.push(Step::Number {
+                            at: start + bytes.start..start + bytes.end,
+                            any_of,
+                        });
+                    }
+                    NextProtocol::Always(next) => assert_eq!(
+                        *next,
+                        protocols[i],
+                        "`{}` always carries `{next}`",
+                        protocols[i - 1]
+                    ),
+                    NextProtocol::Unknown => assert!(
+                        checks.iter().any(|(j, _, _)| *j == i - 1),
+                        "`{}` does not say what it carries: check one of its fields",
+                        protocols[i - 1]
+                    ),
+                }
+            }
+            for &(_, id, want) in checks.iter().filter(|(j, _, _)| *j == i) {
+                fixed(i, id);
+                steps.push(Step::Field {
+                    id,
+                    start: starts[i],
+                    want,
+                    identity: true,
+                });
+            }
+            // A fragment announced anywhere, the last layer included, needs the
+            // walk.
+            if let Some(layout) = &layouts[i] {
+                if let (NextProtocol::Number(bytes, _), false) =
+                    (&layout.next, layout.fragments.is_empty())
+                {
+                    steps.push(Step::NotNumber {
+                        at: starts[i] + bytes.start..starts[i] + bytes.end,
+                        none_of: layout.fragments,
+                    });
+                }
+            }
+            // The last layer's length does not matter, so neither does its shape.
+            if i < n - 1 {
+                let layout = layouts[i].as_ref().expect("checked above");
+                for require in layout.requires {
+                    let start = starts[i];
+                    steps.push(Step::Masked {
+                        at: start + require.at.start..start + require.at.end,
+                        mask: require.mask,
+                        value: require.value,
+                    });
+                }
+            }
+        }
+        let absolute = |i: usize, id: FieldId| {
+            let position = fixed(i, id);
+            starts[i] + position.start..starts[i] + position.end
+        };
+        let reads = parts
+            .iter()
+            .map(|&(i, part)| match part {
+                Part::One(id) => (id, absolute(i, id), None),
+                Part::Pair(a, b) => (a, absolute(i, a), Some(absolute(i, b))),
+            })
+            .collect::<Vec<_>>();
+        let ends = steps.iter().map(|step| match step {
+            Step::Number { at, .. } | Step::NotNumber { at, .. } | Step::Masked { at, .. } => {
+                at.end
+            }
+            Step::Field { id, start, .. } => start + id.position().map_or(0, |p| p.end),
+        });
+        let read_ends = reads
+            .iter()
+            .flat_map(|(_, a, b)| [Some(a.end), b.as_ref().map(|b| b.end)])
+            .flatten();
+        let len = ends.chain(read_ends).max().unwrap_or(0);
+        Self {
+            link_types,
+            len,
+            steps,
+            reads,
+            protocols: protocols.clone(),
+            checks,
+            parts,
+        }
+    }
+
+    /// Checks whether the key fits at fixed offsets.
+    fn run(&self, packet: &Packet<'_>) -> Fast {
+        if !self.link_types.contains(&packet.link_type) {
+            return Fast::Other;
+        }
+        let data = packet.data;
+        if data.len() < self.len {
+            return Fast::Unsure;
+        }
+        for step in &self.steps {
+            match step {
+                Step::Number { at, any_of } => {
+                    if !any_of.contains(&big_endian(&data[at.clone()])) {
+                        return Fast::Other;
+                    }
+                }
+                Step::Masked { at, mask, value } => {
+                    if big_endian(&data[at.clone()]) & mask != *value {
+                        return Fast::Unsure;
+                    }
+                }
+                Step::NotNumber { at, none_of } => {
+                    if none_of.contains(&big_endian(&data[at.clone()])) {
+                        return Fast::Unsure;
+                    }
+                }
+                Step::Field {
+                    id,
+                    start,
+                    want,
+                    identity,
+                } => {
+                    if field_number(data, *start, *id) != Some(*want) {
+                        return if *identity { Fast::Other } else { Fast::Unsure };
+                    }
+                }
+            }
+        }
+        Fast::Match
+    }
+
+    /// Reads the key of a packet that fits.
+    fn read(&self, data: &[u8], builder: &mut KeyBuilder) {
+        for (id, a, b) in &self.reads {
+            builder.add_part(
+                *id,
+                Some(&data[a.clone()]),
+                b.clone().map(|b| Some(&data[b])),
+            );
+        }
+    }
+
+    /// Tries the key on a walked packet, whose layers start where `layers`
+    /// says.
+    fn matches(
+        &self,
+        layers: &[(ProtocolId, usize)],
+        data: &[u8],
+        builder: &mut KeyBuilder,
+    ) -> bool {
+        if layers.len() < self.protocols.len()
+            || layers.iter().zip(&self.protocols).any(|((p, _), q)| p != q)
+        {
+            return false;
+        }
+        for &(i, id, want) in &self.checks {
+            if field_number(data, layers[i].1, id) != Some(want) {
+                return false;
+            }
+        }
+        let bytes = |i: usize, id: FieldId| {
+            let position = id.position()?;
+            let start = layers[i].1;
+            data.get(start + position.start..start + position.end)
+        };
+        for &(i, part) in &self.parts {
+            match part {
+                Part::One(id) => builder.add_part(id, bytes(i, id), None),
+                Part::Pair(a, b) => builder.add_part(a, bytes(i, a), Some(bytes(i, b))),
+            }
+        }
+        true
     }
 }
 
@@ -210,7 +705,11 @@ pub struct Parallel {
     registry: Registry,
     depth: Depth,
     workers: usize,
-    flow_key: FlowKey,
+    keys: Vec<FlowKey>,
+    /// The stack keys among `keys`, compiled.
+    programs: Vec<Option<Program>>,
+    fast: bool,
+    seed: Option<u64>,
     reassembly: Option<ReassemblyLimits>,
 }
 
@@ -282,7 +781,10 @@ impl Parallel {
             registry,
             depth,
             workers,
-            flow_key: FlowKey::new(),
+            keys: Vec::new(),
+            programs: Vec::new(),
+            fast: true,
+            seed: None,
             reassembly: Some(ReassemblyLimits::default()),
         }
     }
@@ -293,21 +795,73 @@ impl Parallel {
         self
     }
 
-    /// Sets how packets are distributed.
+    /// Sets how packets are distributed: by one key.
     ///
     /// # Panics
     ///
-    /// If the key uses a field that its protocol does not list as a key, since
-    /// that could split a connection between workers.
-    pub fn flow_key(mut self, key: FlowKey) -> Self {
-        for id in key.ids() {
-            assert!(
-                !self.registry.rules_out(id),
-                "flow key on `{id}`, which is not a key"
-            );
+    /// Like [`flow_keys`](Self::flow_keys).
+    pub fn flow_key(self, key: impl Into<FlowKey>) -> Self {
+        self.flow_keys([key.into()])
+    }
+
+    /// Sets how packets are distributed: by the first of these keys that fits
+    /// a packet. Packets that fit none go to any worker.
+    ///
+    /// # Panics
+    ///
+    /// If a key uses a field that its protocol does not list as a key, since
+    /// that could split a connection between workers, or if a stack key cannot
+    /// be compiled; the message says why.
+    pub fn flow_keys(mut self, keys: impl IntoIterator<Item = FlowKey>) -> Self {
+        let keys: Vec<FlowKey> = keys.into_iter().collect();
+        for key in &keys {
+            for id in key.ids() {
+                assert!(
+                    !self.registry.rules_out(id),
+                    "flow key on `{id}`, which is not a key"
+                );
+            }
         }
-        self.flow_key = key;
+        self.programs = keys
+            .iter()
+            .map(|key| {
+                key.stack
+                    .as_ref()
+                    .map(|stack| Program::compile(&self.registry, stack))
+            })
+            .collect();
+        self.keys = keys;
         self
+    }
+
+    /// Turns reading stack keys at fixed offsets on or off. Off, every packet
+    /// is walked layer by layer; the result is the same, only slower. For
+    /// checking and measuring.
+    pub fn fixed_offsets(mut self, on: bool) -> Self {
+        self.fast = on;
+        self
+    }
+
+    /// Hashes keys with this seed instead of a random one, so that runs can be
+    /// compared. Traffic could then be crafted to land on one worker, so leave
+    /// it random otherwise.
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    /// The worker each packet would go to, or `None` for fragments held back
+    /// at that moment. For checking how keys spread traffic.
+    pub fn assignments<'p>(
+        &self,
+        packets: impl IntoIterator<Item = Packet<'p>>,
+    ) -> Vec<Option<usize>> {
+        let mut distributor = self.distributor::<()>();
+        let mut ready = Vec::new();
+        packets
+            .into_iter()
+            .map(|packet| distributor.assign(&packet, || (), &mut ready))
+            .collect()
     }
 
     /// Sets the limits for putting fragments back together, shared out among
@@ -403,12 +957,10 @@ impl Parallel {
 
     fn distributor<H>(&self) -> Distributor<'_, H> {
         let timeout = self.reassembly.and_then(|l| l.timeout);
-        Distributor::new(
-            &self.registry,
-            &self.flow_key,
-            self.workers,
-            timeout.unwrap_or(STEERING_TIMEOUT),
-        )
+        let seed = self
+            .seed
+            .unwrap_or_else(|| RandomState::new().hash_one(std::process::id()));
+        Distributor::new(self, seed, timeout.unwrap_or(STEERING_TIMEOUT))
     }
 
     /// Starts the workers, lets `feed` hand them packets, then collects their
@@ -641,11 +1193,19 @@ enum Seen {
 /// that it holds back.
 struct Distributor<'r, H> {
     registry: &'r Registry,
-    key: &'r FlowKey,
+    keys: &'r [FlowKey],
+    programs: &'r [Option<Program>],
+    fast: bool,
     workers: usize,
-    state: RandomState,
-    keys: Vec<Field<'static>>,
+    seed: u64,
+    /// How many layers the walk must reach, for stack keys.
+    deepest: usize,
+    /// Whether some key needs the walk to go on as far as the packet does.
+    unbounded: bool,
+    keys_found: Vec<Field<'static>>,
+    layers: Vec<(ProtocolId, usize)>,
     selectors: Vec<Selector>,
+    custom: Vec<(KeyBuilder, bool)>,
     /// Where the pieces of fragmented payloads go, and since when.
     steering: HashMap<Id, (usize, Option<Timestamp>)>,
     /// Later pieces whose first piece has not arrived: where they go if it
@@ -658,14 +1218,32 @@ struct Distributor<'r, H> {
 }
 
 impl<'r, H> Distributor<'r, H> {
-    fn new(registry: &'r Registry, key: &'r FlowKey, workers: usize, timeout: Duration) -> Self {
+    fn new(parallel: &'r Parallel, seed: u64, timeout: Duration) -> Self {
+        let deepest = parallel
+            .keys
+            .iter()
+            .filter_map(|key| key.stack.as_ref())
+            .map(|stack| stack.protocols.len())
+            .max()
+            .unwrap_or(0);
+        // Field keys stop where they say; custom ones say as they go.
+        let unbounded = parallel
+            .keys
+            .iter()
+            .any(|key| key.stack.is_none() && (key.custom.is_some() || key.stop_after.is_empty()));
         Self {
-            registry,
-            key,
-            workers,
-            state: RandomState::new(),
-            keys: Vec::new(),
+            registry: &parallel.registry,
+            keys: &parallel.keys,
+            programs: &parallel.programs,
+            fast: parallel.fast,
+            workers: parallel.workers,
+            seed,
+            deepest,
+            unbounded,
+            keys_found: Vec::new(),
+            layers: Vec::new(),
             selectors: Vec::new(),
+            custom: Vec::new(),
             steering: HashMap::new(),
             held: HashMap::new(),
             held_count: 0,
@@ -687,11 +1265,23 @@ impl<'r, H> Distributor<'r, H> {
         if let Some(time) = packet.timestamp {
             self.now = Some(self.now.map_or(time, |now| now.max(time)));
         }
-        let mut builder = KeyBuilder {
-            hasher: self.state.build_hasher(),
-            empty: true,
-        };
-        let seen = self.walk(packet, &mut builder);
+        if self.fast {
+            for program in self.programs {
+                let Some(program) = program else {
+                    break;
+                };
+                match program.run(packet) {
+                    Fast::Match => {
+                        let mut builder = KeyBuilder::new(self.seed);
+                        program.read(packet.data, &mut builder);
+                        return Some(self.choose(&builder));
+                    }
+                    Fast::Other => {}
+                    Fast::Unsure => break,
+                }
+            }
+        }
+        let (seen, builder) = self.walk(packet);
         let worker = self.choose(&builder);
         match seen {
             Seen::None => Some(worker),
@@ -764,9 +1354,18 @@ impl<'r, H> Distributor<'r, H> {
         ((u128::from(hash) * self.workers as u128) >> 64) as usize
     }
 
-    /// Walks the packet as far as the key needs, adding to `builder`.
-    fn walk(&mut self, packet: &Packet<'_>, builder: &mut KeyBuilder) -> Seen {
-        let mut keys = Keys(recycle(std::mem::take(&mut self.keys)));
+    /// Walks the packet as far as the keys need, then builds the first key
+    /// that fits. For a later fragment that fits none, builds one from the keys
+    /// found, so that its pieces stay together.
+    fn walk(&mut self, packet: &Packet<'_>) -> (Seen, KeyBuilder) {
+        let mut keys = Keys(recycle(std::mem::take(&mut self.keys_found)));
+        self.layers.clear();
+        self.custom.clear();
+        for key in self.keys {
+            if key.custom.is_some() {
+                self.custom.push((KeyBuilder::new(self.seed), false));
+            }
+        }
         self.selectors.clear();
         self.selectors.push(Selector::LinkType(packet.link_type));
         let data = packet.data;
@@ -787,6 +1386,7 @@ impl<'r, H> Distributor<'r, H> {
                 break;
             };
             let protocol = entry.protocol;
+            self.layers.push((protocol, range.start));
             for id in entry.keys {
                 if let Some(position) = id.position() {
                     keys.0
@@ -805,7 +1405,7 @@ impl<'r, H> Distributor<'r, H> {
                 fragment: &mut fragment,
             };
             let result = entry.dissector.parse_frame(layer_data, &mut context);
-            if let Some(custom) = &self.key.custom {
+            if !self.custom.is_empty() {
                 let layer = Layer {
                     protocol,
                     level: Level::Full,
@@ -817,8 +1417,11 @@ impl<'r, H> Distributor<'r, H> {
                         data: layer_data,
                     },
                 };
-                if custom(&layer, builder) == Walk::Stop {
-                    break;
+                let customs = self.keys.iter().filter_map(|key| key.custom.as_ref());
+                for (custom, (builder, done)) in customs.zip(&mut self.custom) {
+                    if !*done && custom(&layer, builder) == Walk::Stop {
+                        *done = true;
+                    }
                 }
             }
             let payload = match result {
@@ -842,46 +1445,77 @@ impl<'r, H> Distributor<'r, H> {
                 }
                 Ok(Next::Done) | Err(_) => break,
             };
-            if layer_data.get(payload.clone()).is_none() || self.key.stop_after.contains(&protocol)
-            {
+            if layer_data.get(payload.clone()).is_none() || self.walked_enough(protocol) {
                 break;
             }
             parent = Some(protocol);
             range = range.start + payload.start..range.start + payload.end;
         }
-        self.add_parts(&keys, data, builder);
-        self.keys = recycle(keys.0);
-        seen
+        let builder = self.build(&keys, data, &seen);
+        self.keys_found = recycle(keys.0);
+        (seen, builder)
     }
 
-    /// Adds the key's fields, as their raw bytes.
-    fn add_parts(&self, keys: &Keys<'_>, data: &[u8], builder: &mut KeyBuilder) {
-        let bytes = |id: FieldId| {
-            let mut matches = keys.0.iter().filter(|field| field.id() == id);
-            let field = if self.key.innermost {
-                matches.next_back()
-            } else {
-                matches.next()
-            };
-            field.and_then(|field| data.get(field.range()))
-        };
-        for part in &self.key.parts {
-            match *part {
-                Part::One(id) => {
-                    if let Some(value) = bytes(id) {
-                        builder.add((id, value));
-                    }
+    /// Whether no key needs layers beyond this one.
+    fn walked_enough(&self, protocol: ProtocolId) -> bool {
+        if self.layers.len() < self.deepest {
+            return false;
+        }
+        let customs_done = self.custom.iter().all(|(_, done)| *done);
+        let field_keys_done = self
+            .keys
+            .iter()
+            .filter(|key| key.stack.is_none() && key.custom.is_none())
+            .all(|key| key.stop_after.contains(&protocol));
+        !self.unbounded || (customs_done && field_keys_done)
+    }
+
+    /// The first key that fits the walked packet.
+    fn build(&mut self, keys: &Keys<'_>, data: &[u8], seen: &Seen) -> KeyBuilder {
+        let mut customs = std::mem::take(&mut self.custom).into_iter();
+        for (key, program) in self.keys.iter().zip(self.programs) {
+            let mut builder = KeyBuilder::new(self.seed);
+            if let Some(program) = program {
+                if program.matches(&self.layers, data, &mut builder) {
+                    return builder;
                 }
-                Part::Pair(a, b) => {
-                    let (x, y) = (bytes(a), bytes(b));
-                    if x.is_some() || y.is_some() {
-                        // In a fixed order, so that both directions agree. The
-                        // identity tells apart, say, TCP and UDP ports.
-                        let (low, high) = if x <= y { (x, y) } else { (y, x) };
-                        builder.add((a, low, high));
-                    }
+            } else if key.custom.is_some() {
+                let (custom, _) = customs.next().expect("one per custom key");
+                if !custom.empty {
+                    return custom;
+                }
+            } else {
+                add_parts(key, keys, data, &mut builder);
+                if !builder.empty {
+                    return builder;
                 }
             }
+        }
+        let mut builder = KeyBuilder::new(self.seed);
+        if matches!(seen, Seen::Later(_)) {
+            for field in &keys.0 {
+                builder.add_part(field.id(), data.get(field.range()), None);
+            }
+        }
+        builder
+    }
+}
+
+/// Adds a field key's fields, as their raw bytes.
+fn add_parts(key: &FlowKey, keys: &Keys<'_>, data: &[u8], builder: &mut KeyBuilder) {
+    let bytes = |id: FieldId| {
+        let mut matches = keys.0.iter().filter(|field| field.id() == id);
+        let field = if key.innermost {
+            matches.next_back()
+        } else {
+            matches.next()
+        };
+        field.and_then(|field| data.get(field.range()))
+    };
+    for part in &key.parts {
+        match *part {
+            Part::One(id) => builder.add_part(id, bytes(id), None),
+            Part::Pair(a, b) => builder.add_part(a, bytes(a), Some(bytes(b))),
         }
     }
 }
