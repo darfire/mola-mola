@@ -1,14 +1,15 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use crate::connections::{Endpoints, Seen, Tracker, connection_key};
+use crate::connections::{Endpoints, Out, Seen, Tracker, connection_key};
 use crate::event::FieldSource;
 use crate::reassembly::{Arrival, Assembly, Reassembler};
+use crate::streams::StreamOut;
 use crate::{
-    ConnectionEnd, ConnectionLimits, ConnectionStats, Depth, Discard, DissectError, Event,
-    EventKind, Field, Fragment, Keys, Layer, LayerContext, Level, LinkType, Next, Origin, Packet,
-    Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Selector, Signal,
-    Timestamp, UndissectedReason,
+    ConnectionLimits, ConnectionStats, Depth, Discard, DissectError, Event, EventKind, Field,
+    Fragment, Keys, Layer, LayerContext, Level, LinkType, Next, Origin, Packet, Piece,
+    ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Selector, Signal,
+    StreamData, StreamEnd, StreamGap, Timestamp, UndissectedReason,
 };
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
@@ -100,7 +101,7 @@ impl Engine {
     pub fn finish(&mut self, mut sink: impl FnMut(Event<'_>)) {
         if let Some(tracker) = &mut self.connections {
             let packet = self.last_packet;
-            tracker.finish(&mut |end| sink(ended(packet, None, end)));
+            tracker.finish(&mut |out| sink(tracked(packet, None, None, out)));
         }
     }
 
@@ -121,7 +122,7 @@ impl Engine {
             });
         }
         if let Some(tracker) = &mut self.connections {
-            tracker.expire(now, &mut |end| sink(ended(packet, Some(now), end)));
+            tracker.expire(now, &mut |out| sink(tracked(packet, Some(now), None, out)));
         }
     }
 
@@ -143,8 +144,8 @@ impl Engine {
         }
         if let (Some(tracker), Some(now)) = (&mut self.connections, packet.timestamp) {
             if !tracker.is_idle() {
-                tracker.expire(now, &mut |end| {
-                    sink(ended(packet.number, packet.timestamp, end));
+                tracker.expire(now, &mut |out| {
+                    sink(tracked(packet.number, packet.timestamp, None, out));
                 });
             }
         }
@@ -153,6 +154,7 @@ impl Engine {
             packet: packet.number,
             timestamp: packet.timestamp,
             link_type: packet.link_type,
+            missing: (packet.original_len as usize).saturating_sub(packet.data.len()),
         };
         let mut layers = 0;
         let start = Selector::LinkType(packet.link_type);
@@ -224,6 +226,8 @@ struct At {
     packet: u64,
     timestamp: Option<Timestamp>,
     link_type: LinkType,
+    /// Bytes at its end that were not captured.
+    missing: usize,
 }
 
 impl Engine {
@@ -248,6 +252,8 @@ impl Engine {
         let timestamp = at.timestamp;
 
         let mut range = 0..data.len();
+        // Bytes that the payload had beyond the captured ones.
+        let mut missing = if pieces.is_none() { at.missing } else { 0 };
         // Inside a copy of another packet, which must not change any state.
         let mut quoted = false;
         if let Some(start) = start {
@@ -306,6 +312,7 @@ impl Engine {
             let (own_endpoints, own_connections) = (entry.endpoints, entry.connection);
             let mut fragment = None;
             let mut signal = None;
+            let mut segment = None;
             let mut context = LayerContext {
                 data: layer_data,
                 offset: range.start,
@@ -315,6 +322,8 @@ impl Engine {
                 selectors: &mut self.selectors,
                 fragment: &mut fragment,
                 signal: &mut signal,
+                segment: &mut segment,
+                missing: &mut missing,
             };
             // Dissectors can come from outside this crate, so check the range.
             let result = match dissector.parse_frame(layer_data, &mut context) {
@@ -345,7 +354,13 @@ impl Engine {
             {
                 let own = (layer_data, own_endpoints);
                 let seen = (protocol, connections.idle, range.len(), signal);
-                track(tracker, at, pieces, endpoints, own, seen, sink);
+                let segment = match (&result, segment) {
+                    (Ok(Next::Payload(payload)), Some(segment)) => {
+                        Some((segment, &layer_data[payload.clone()], missing))
+                    }
+                    _ => None,
+                };
+                track(tracker, at, pieces, endpoints, own, seen, segment, sink);
             }
             if !own_endpoints.is_empty() {
                 endpoints = Some((layer_data, own_endpoints));
@@ -373,9 +388,13 @@ impl Engine {
             }
             parent = Some(protocol);
             range = range.start + payload.start..range.start + payload.end;
-            let Some(fragment) = fragment else {
+            let Some(mut fragment) = fragment else {
                 continue;
             };
+            // A piece that was not captured whole cannot be put back.
+            if missing > 0 {
+                fragment.key = None;
+            }
 
             match self.piece(
                 at,
@@ -453,6 +472,7 @@ impl Engine {
 /// Records a packet in its connection, and reports which one it is. Out of
 /// line, so that the engine's common path stays small.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)] // One call, kept out of line.
 fn track(
     tracker: &mut Tracker,
     at: &At,
@@ -460,6 +480,7 @@ fn track(
     lower: Option<Endpoints<'_>>,
     own: Endpoints<'_>,
     (protocol, idle, len, signal): (ProtocolId, std::time::Duration, usize, Option<Signal>),
+    segment: Option<(crate::Segment, &[u8], usize)>,
     sink: &mut impl FnMut(Event<'_>),
 ) {
     let Some((key, sender_is_lower)) = connection_key(lower, own) else {
@@ -474,10 +495,64 @@ fn track(
         signal,
         idle,
     };
-    let (info, end) = tracker.track(seen, &mut |end| sink(ended(at.packet, at.timestamp, end)));
-    sink(event(at, pieces, EventKind::Connection(info)));
-    if let Some(end) = end {
-        sink(ended(at.packet, at.timestamp, end));
+    tracker.track(seen, segment, &mut |out| {
+        sink(tracked(at.packet, at.timestamp, pieces, out));
+    });
+}
+
+/// An event for what the connection tracker reports.
+fn tracked<'a>(
+    packet: u64,
+    timestamp: Option<Timestamp>,
+    pieces: Option<&'a [Piece]>,
+    out: Out<'a>,
+) -> Event<'a> {
+    let kind = match out {
+        Out::Connection(info) => EventKind::Connection(info),
+        Out::Ended(end) => EventKind::ConnectionEnded(end),
+        Out::Stream(
+            connection,
+            StreamOut::Data {
+                direction,
+                offset,
+                bytes,
+            },
+        ) => EventKind::StreamData(StreamData {
+            connection,
+            direction,
+            offset,
+            bytes: Cow::Borrowed(bytes),
+        }),
+        Out::Stream(
+            connection,
+            StreamOut::Gap {
+                direction,
+                offset,
+                len,
+            },
+        ) => EventKind::StreamGap(StreamGap {
+            connection,
+            direction,
+            offset,
+            len,
+        }),
+        Out::Stream(connection, StreamOut::End { direction, offset }) => {
+            EventKind::StreamEnd(StreamEnd {
+                connection,
+                direction,
+                offset,
+            })
+        }
+    };
+    let origin = match pieces {
+        None => Origin::Packet,
+        Some(pieces) => Origin::Reassembled(Cow::Borrowed(pieces)),
+    };
+    Event {
+        packet,
+        timestamp,
+        origin,
+        kind,
     }
 }
 
@@ -492,15 +567,6 @@ fn event<'a>(at: &At, pieces: Option<&'a [Piece]>, kind: EventKind<'a>) -> Event
         timestamp: at.timestamp,
         origin,
         kind,
-    }
-}
-
-fn ended(packet: u64, timestamp: Option<Timestamp>, end: ConnectionEnd) -> Event<'static> {
-    Event {
-        packet,
-        timestamp,
-        origin: Origin::Packet,
-        kind: EventKind::ConnectionEnded(end),
     }
 }
 

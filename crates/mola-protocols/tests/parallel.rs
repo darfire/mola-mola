@@ -142,6 +142,9 @@ fn merged(collectors: Vec<Collector>) -> Vec<Event<'static>> {
         match &mut event.kind {
             EventKind::Connection(info) => renumber(&mut info.id),
             EventKind::ConnectionEnded(end) => renumber(&mut end.id),
+            EventKind::StreamData(data) => renumber(&mut data.connection),
+            EventKind::StreamGap(gap) => renumber(&mut gap.connection),
+            EventKind::StreamEnd(end) => renumber(&mut end.connection),
             _ => {}
         }
     }

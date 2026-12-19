@@ -100,6 +100,11 @@ impl PacketDissector for Ipv6 {
             0 => data.len(),
             length => data.len().min(HEADER + length),
         };
+        // A length of zero says nothing, as in jumbograms.
+        let length = usize::from(be16(data, 4));
+        if length != 0 {
+            context.missing(HEADER + length - end);
+        }
         Ok(ipv6_ext::payload(data[6], None, HEADER..end, context))
     }
 }

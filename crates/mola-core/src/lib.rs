@@ -18,6 +18,7 @@ mod packet;
 mod parallel;
 mod reassembly;
 mod registry;
+mod streams;
 
 pub use connections::{ConnectionLimits, ConnectionStats};
 pub use depth::{Depth, Filter, Level, Settings};
@@ -29,7 +30,8 @@ pub use dissect::{
 pub use engine::{Engine, MAX_LAYERS};
 pub use event::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, DiscardReason, EndReason, Event,
-    EventKind, Field, Layer, Origin, Piece, UndissectedReason, Value,
+    EventKind, Field, Layer, Origin, Piece, StreamData, StreamEnd, StreamGap, UndissectedReason,
+    Value,
 };
 pub use id::{FieldId, ProtocolId};
 pub use keys::Keys;
@@ -39,3 +41,4 @@ pub use parallel::{
 };
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;
+pub use streams::Segment;

@@ -76,6 +76,12 @@ impl Event<'_> {
                 },
                 EventKind::Discarded(discard) => EventKind::Discarded(discard),
                 EventKind::Connection(info) => EventKind::Connection(info),
+                EventKind::StreamData(data) => EventKind::StreamData(StreamData {
+                    bytes: Cow::Owned(data.bytes.into_owned()),
+                    ..data
+                }),
+                EventKind::StreamGap(gap) => EventKind::StreamGap(gap),
+                EventKind::StreamEnd(end) => EventKind::StreamEnd(end),
                 EventKind::ConnectionEnded(end) => EventKind::ConnectionEnded(end),
             },
         }
@@ -105,6 +111,50 @@ pub enum EventKind<'a> {
     Connection(ConnectionInfo),
     /// A connection is over, or the capture ended while it was open.
     ConnectionEnded(ConnectionEnd),
+    /// The next bytes of one direction of a connection's stream, in order.
+    StreamData(StreamData<'a>),
+    /// Bytes of a stream that will never be seen.
+    StreamGap(StreamGap),
+    /// One direction of a stream is closed.
+    StreamEnd(StreamEnd),
+}
+
+/// The next bytes of a stream. Borrowed from the packet if they arrived in
+/// order, from a buffer if they had to wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamData<'a> {
+    /// The connection.
+    pub connection: ConnectionId,
+    /// Which side sent them.
+    pub direction: crate::Direction,
+    /// Where they start in that side's stream.
+    pub offset: u64,
+    /// The bytes.
+    pub bytes: Cow<'a, [u8]>,
+}
+
+/// A hole in a stream that will not fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamGap {
+    /// The connection.
+    pub connection: ConnectionId,
+    /// Which side's stream.
+    pub direction: crate::Direction,
+    /// Where the missing bytes start.
+    pub offset: u64,
+    /// How many there are.
+    pub len: u64,
+}
+
+/// One side of a stream is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamEnd {
+    /// The connection.
+    pub connection: ConnectionId,
+    /// Which side closed.
+    pub direction: crate::Direction,
+    /// The length of that side's stream.
+    pub offset: u64,
 }
 
 /// Tells connections apart, within one run of an engine or of all workers.

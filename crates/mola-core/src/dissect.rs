@@ -289,6 +289,8 @@ pub struct LayerContext<'a, 'p> {
     pub(crate) selectors: &'a mut Vec<Selector>,
     pub(crate) fragment: &'a mut Option<Fragment>,
     pub(crate) signal: &'a mut Option<Signal>,
+    pub(crate) segment: &'a mut Option<crate::streams::Segment>,
+    pub(crate) missing: &'a mut usize,
 }
 
 impl<'p> LayerContext<'_, 'p> {
@@ -319,6 +321,22 @@ impl<'p> LayerContext<'_, 'p> {
     /// connections.
     pub fn signal(&mut self, signal: Signal) {
         *self.signal = Some(signal);
+    }
+
+    /// Says how many bytes the payload had that are not in the packet, usually
+    /// because the capture cut it short. For protocols that know their length.
+    /// Layers inside take it over, unless they say otherwise, so that a stream
+    /// can tell where its bytes are missing. Counts at most the bytes that the
+    /// capture did cut off, so a packet cannot claim bytes it never had.
+    pub fn missing(&mut self, bytes: usize) {
+        *self.missing = bytes.min(*self.missing);
+    }
+
+    /// Says that the payload is the next piece of a stream, and where it goes,
+    /// for protocols that carry connections. The engine puts the pieces back in
+    /// order and reports the stream.
+    pub fn segment(&mut self, segment: crate::streams::Segment) {
+        *self.segment = Some(segment);
     }
 
     /// Says that `payload` is a piece of a larger payload, and where it belongs.

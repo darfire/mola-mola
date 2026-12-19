@@ -1341,6 +1341,8 @@ impl<'r, H> Distributor<'r, H> {
             self.selectors.clear();
             let mut fragment = None;
             let mut signal = None;
+            let mut segment = None;
+            let mut missing = 0;
             let mut context = LayerContext {
                 data: layer_data,
                 offset: range.start,
@@ -1350,6 +1352,8 @@ impl<'r, H> Distributor<'r, H> {
                 selectors: &mut self.selectors,
                 fragment: &mut fragment,
                 signal: &mut signal,
+                segment: &mut segment,
+                missing: &mut missing,
             };
             let result = entry.dissector.parse_frame(layer_data, &mut context);
             if !self.custom.is_empty() {

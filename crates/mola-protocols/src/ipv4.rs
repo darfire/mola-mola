@@ -132,11 +132,17 @@ impl PacketDissector for Ipv4 {
         let flags = be16(data, 6);
         let offset = usize::from(flags & 0x1fff) * 8;
         let more = flags & 0x2000 != 0;
+        // Tells padding from bytes that were not captured. A length of zero says
+        // nothing, as when the capturing machine sends large segments.
+        let total = usize::from(be16(data, 2));
+        if total != 0 {
+            context.missing(total - end.min(total));
+        }
         if offset == 0 && !more {
             return Ok(ip::payload(data[9], None, header..end, context));
         }
         // A fragment that was not captured whole cannot be put back in place.
-        let whole = end >= usize::from(be16(data, 2));
+        let whole = end >= total;
         let key = whole
             .then(|| FragmentKey::new(&[&data[12..20], &data[9..10], &data[4..6]]))
             .flatten();

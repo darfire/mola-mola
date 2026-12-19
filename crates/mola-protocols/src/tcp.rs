@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use mola_core::{
     Connections, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Level, Next,
-    NextProtocol, PacketDissector, ProtocolId, Require, Selector, Signal, Value, decode, fields,
+    NextProtocol, PacketDissector, ProtocolId, Require, Segment, Selector, Signal, Value, decode,
+    fields,
 };
 
 use crate::be16;
@@ -169,6 +170,12 @@ impl PacketDissector for Tcp {
         if let Some(signal) = signal {
             context.signal(signal);
         }
+        // Where its data belongs in the stream.
+        context.segment(Segment {
+            seq: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+            syn: flags & SYN_BIT != 0,
+            fin: flags & FIN_BIT != 0,
+        });
         let (src, dst) = (be16(data, 0), be16(data, 2));
         context.select(service(src.min(dst)));
         context.select(service(src.max(dst)));

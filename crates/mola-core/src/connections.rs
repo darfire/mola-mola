@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
 use crate::hash::Seeded;
+use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, FieldId, ProtocolId, Signal,
     Timestamp,
@@ -23,6 +24,11 @@ pub struct ConnectionLimits {
     /// packets, such as TCP's final acknowledgments, still count as part of
     /// it. 10 seconds by default.
     pub linger: Duration,
+    /// Early stream data held per direction while waiting for a hole to fill.
+    /// 64 KiB by default; past it, the hole is reported as a gap.
+    pub stream_buffer: usize,
+    /// Early stream data held in all. 64 MiB by default.
+    pub stream_memory: usize,
 }
 
 impl Default for ConnectionLimits {
@@ -31,6 +37,8 @@ impl Default for ConnectionLimits {
             connections: 1 << 20,
             idle: None,
             linger: Duration::from_secs(10),
+            stream_buffer: 64 << 10,
+            stream_memory: 64 << 20,
         }
     }
 }
@@ -50,6 +58,28 @@ pub struct ConnectionStats {
     pub timed_out: u64,
     /// See [`EndReason::Evicted`].
     pub evicted: u64,
+    /// Stream segments that arrived ahead of a hole.
+    pub out_of_order: u64,
+    /// Stream bytes that arrived again after being passed on.
+    pub retransmitted_bytes: u64,
+    /// Holes in streams that never filled.
+    pub gaps: u64,
+    /// Bytes in those holes.
+    pub gap_bytes: u64,
+    /// Early pieces of a stream that disagreed about the same bytes.
+    pub conflicts: u64,
+    /// Early stream data held now, in bytes.
+    pub buffered_bytes: usize,
+}
+
+/// What the tracker reports, in the order it happens.
+pub(crate) enum Out<'a> {
+    /// Which connection the packet belongs to.
+    Connection(ConnectionInfo),
+    /// What its stream's reassembly found.
+    Stream(ConnectionId, StreamOut<'a>),
+    /// A connection is over.
+    Ended(ConnectionEnd),
 }
 
 /// Both endpoints of a connection, the lower side first, as 64-bit words.
@@ -182,6 +212,8 @@ struct Flow {
     /// Whether its end was reported, so that only lingering is left.
     ended: bool,
     idle: Duration,
+    /// Each direction's stream, for protocols that report segments.
+    streams: Option<Box<[Stream; 2]>>,
 }
 
 /// The connections being tracked.
@@ -199,6 +231,7 @@ pub(crate) struct Tracker {
     /// When to look for silent connections next, in nanoseconds.
     next_check: i64,
     stats: ConnectionStats,
+    buffers: Buffers,
 }
 
 /// How often silent connections are looked for, in capture time. Timeouts are
@@ -235,6 +268,7 @@ impl Tracker {
             now: None,
             next_check: i64::MIN,
             stats: ConnectionStats::default(),
+            buffers: Buffers::new(limits.stream_buffer, limits.stream_memory),
         }
     }
 
@@ -251,17 +285,28 @@ impl Tracker {
 
     pub fn stats(&self) -> ConnectionStats {
         let open = self.table.values().filter(|flow| !flow.ended).count();
-        ConnectionStats { open, ..self.stats }
+        let counts = self.buffers.counts;
+        ConnectionStats {
+            open,
+            out_of_order: counts.out_of_order,
+            retransmitted_bytes: counts.retransmitted_bytes,
+            gaps: counts.gaps,
+            gap_bytes: counts.gap_bytes,
+            conflicts: counts.conflicts,
+            buffered_bytes: self.buffers.held,
+            ..self.stats
+        }
     }
 
-    /// Records a packet. Returns which connection it belongs to, and its end if
-    /// this packet closed or reset it. Reports connections evicted to make room
-    /// to `ended`.
+    /// Records a packet, and reports to `out`, in order: connections evicted to
+    /// make room, which connection the packet belongs to, what its stream
+    /// segment adds, and the connection's end if the packet ends it.
     pub fn track(
         &mut self,
         seen: Seen,
-        ended: &mut impl FnMut(ConnectionEnd),
-    ) -> (ConnectionInfo, Option<ConnectionEnd>) {
+        segment: Option<(Segment, &[u8], usize)>,
+        out: &mut impl FnMut(Out<'_>),
+    ) {
         if let Some(time) = seen.timestamp {
             self.now = Some(self.now.map_or(time, |now| now.max(time)));
         }
@@ -273,32 +318,51 @@ impl Tracker {
             Some(flow) if !(reopening && flow.ended) => observe(flow, &seen, false),
             found => {
                 if found.is_some() {
-                    self.remove(&id);
+                    if let Some(mut old) = self.remove(&id) {
+                        self.release(&mut old);
+                    }
                 }
                 if self.table.len() >= self.limits.connections.max(1) {
-                    self.evict_oldest(ended);
+                    self.evict_oldest(out);
                 }
                 self.start(id, &seen);
                 let flow = self.table.get_mut(&id).expect("just made");
                 observe(flow, &seen, true)
             }
         };
+        out(Out::Connection(info));
+        let flow = self.table.get_mut(&id).expect("still there");
+        if let (Some((segment, payload, missing)), false) = (segment, flow.ended) {
+            let streams = flow.streams.get_or_insert_with(Default::default);
+            let stream = &mut streams[index(info.direction)];
+            stream.segment(
+                info.direction,
+                segment,
+                payload,
+                missing,
+                &mut self.buffers,
+                &mut |s| {
+                    out(Out::Stream(info.id, s));
+                },
+            );
+        }
         let Some(reason) = reason else {
-            return (info, None);
+            return;
         };
         let linger = self.limits.linger;
-        let flow = self.table.get_mut(&id).expect("still there");
+        let mut flow = self.table.remove(&id).expect("still there");
+        self.flush(&mut flow, out);
         flow.ended = true;
         // Remembered a little longer, for its last packets.
         flow.idle = linger;
-        let end = end_of(flow, seen.protocol, reason);
         self.count(reason);
+        out(Out::Ended(end_of(&flow, seen.protocol, reason)));
+        self.table.insert(id, flow);
         self.queue(id);
-        (info, Some(end))
     }
 
     /// Ends connections that were silent too long.
-    pub fn expire(&mut self, now: Timestamp, ended: &mut impl FnMut(ConnectionEnd)) {
+    pub fn expire(&mut self, now: Timestamp, out: &mut impl FnMut(Out<'_>)) {
         let now = self.now.map_or(now, |seen| seen.max(now));
         self.now = Some(now);
         if now.as_nanos() < self.next_check {
@@ -319,10 +383,7 @@ impl Tracker {
                 if now.as_nanos().saturating_sub(last.as_nanos()) > idle {
                     self.queues[queue].1.pop_front();
                     if let Some(flow) = self.remove(&id) {
-                        if !flow.ended {
-                            self.count(EndReason::Timeout);
-                            ended(end_of(&flow, id.0, EndReason::Timeout));
-                        }
+                        self.end(flow, id.0, EndReason::Timeout, out);
                     }
                 } else if flow.queued_at != flow.last_seen {
                     // Active since it was queued: to the back, in order again.
@@ -336,13 +397,56 @@ impl Tracker {
     }
 
     /// Reports every open connection as unfinished, and forgets them all.
-    pub fn finish(&mut self, ended: &mut impl FnMut(ConnectionEnd)) {
-        let mut open: Vec<_> = self.table.drain().filter(|(_, flow)| !flow.ended).collect();
-        open.sort_by_key(|(_, flow)| flow.id);
-        for ((protocol, _), flow) in open {
-            ended(end_of(&flow, protocol, EndReason::Unfinished));
+    pub fn finish(&mut self, out: &mut impl FnMut(Out<'_>)) {
+        let mut all: Vec<_> = self.table.drain().collect();
+        all.sort_by_key(|(_, flow)| flow.id);
+        for ((protocol, _), flow) in all {
+            self.end(flow, protocol, EndReason::Unfinished, out);
         }
         self.queues.clear();
+    }
+
+    /// Ends a connection taken out of the table: passes on what its streams
+    /// still hold, then reports its end, unless that was done already.
+    fn end(
+        &mut self,
+        mut flow: Flow,
+        protocol: ProtocolId,
+        reason: EndReason,
+        out: &mut impl FnMut(Out<'_>),
+    ) {
+        if flow.ended {
+            self.release(&mut flow);
+            return;
+        }
+        self.flush(&mut flow, out);
+        self.count(reason);
+        out(Out::Ended(end_of(&flow, protocol, reason)));
+    }
+
+    /// Passes on what a connection's streams still hold, with gaps for the
+    /// holes, and gives their memory back.
+    fn flush(&mut self, flow: &mut Flow, out: &mut impl FnMut(Out<'_>)) {
+        let id = flow.id;
+        if let Some(streams) = &mut flow.streams {
+            for (stream, direction) in streams
+                .iter_mut()
+                .zip([Direction::FromInitiator, Direction::FromResponder])
+            {
+                stream.flush(direction, &mut self.buffers, &mut |s| {
+                    out(Out::Stream(id, s))
+                });
+            }
+        }
+        self.release(flow);
+    }
+
+    fn release(&mut self, flow: &mut Flow) {
+        if let Some(mut streams) = flow.streams.take() {
+            for stream in streams.iter_mut() {
+                stream.release(&mut self.buffers);
+            }
+        }
     }
 
     fn start(&mut self, id: Id, seen: &Seen) {
@@ -371,6 +475,7 @@ impl Tracker {
                 closed: [false; 2],
                 ended: false,
                 idle,
+                streams: None,
             },
         );
         self.queue(id);
@@ -405,7 +510,7 @@ impl Tracker {
     }
 
     /// Makes room by ending the connection that was queued longest ago.
-    fn evict_oldest(&mut self, ended: &mut impl FnMut(ConnectionEnd)) {
+    fn evict_oldest(&mut self, out: &mut impl FnMut(Out<'_>)) {
         let mut oldest: Option<(u64, usize)> = None;
         for (q, (_, queue)) in self.queues.iter_mut().enumerate() {
             while let Some(&(id, serial)) = queue.front() {
@@ -423,10 +528,7 @@ impl Tracker {
         };
         let (id, _) = self.queues[q].1.pop_front().expect("found above");
         if let Some(flow) = self.remove(&id) {
-            if !flow.ended {
-                self.count(EndReason::Evicted);
-                ended(end_of(&flow, id.0, EndReason::Evicted));
-            }
+            self.end(flow, id.0, EndReason::Evicted, out);
         }
     }
 
