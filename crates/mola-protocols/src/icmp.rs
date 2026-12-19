@@ -6,14 +6,17 @@
 //! often cut short, so errors in those layers are normal.
 
 use mola_core::{
-    DissectError, FieldId, FieldList, LayerContext, Next, PacketDissector, ProtocolId, decode,
-    fields,
+    Carries, DissectError, FieldId, FieldList, LayerContext, Next, OnLayer, PacketDissector,
+    ProtocolId, decode, fields,
 };
 
 use crate::ip;
 
 /// ICMP for IPv4.
 pub const ICMP: ProtocolId = ProtocolId::new("icmp");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(ICMP);
 
 fields! {
     /// Every field of ICMP.
@@ -55,6 +58,10 @@ pub struct Icmp;
 impl PacketDissector for Icmp {
     fn protocol(&self) -> ProtocolId {
         ICMP
+    }
+
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(ip::IP)])
     }
 
     fn fields(&self) -> &'static [FieldId] {

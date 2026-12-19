@@ -68,6 +68,10 @@ impl PacketDissector for Inner {
         &[LAST]
     }
 
+    fn probes(&self) -> Probes {
+        Probes::Anywhere
+    }
+
     fn probe(&self, data: &[u8], context: ProbeContext<'_>) -> Probe {
         if context.parent == Some(OUTER) && data[0] == b'i' {
             Probe::Likely

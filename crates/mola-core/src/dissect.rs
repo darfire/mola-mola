@@ -120,6 +120,40 @@ pub enum Probe {
     Likely,
 }
 
+/// Where a protocol may be looked for by [probing](PacketDissector::probe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probes {
+    /// Nowhere: only selectors lead to it.
+    Never,
+    /// At the start of a packet.
+    Start,
+    /// In any payload, and at the start of a packet.
+    Anywhere,
+}
+
+/// How a protocol may name what it carries. See
+/// [`PacketDissector::carries`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carries {
+    /// By a number in this protocol's numbering, as in
+    /// [`Selector::Protocol`].
+    Numbers(ProtocolId),
+    /// As whatever starts packets of this type, as in
+    /// [`Selector::LinkType`].
+    LinkType(LinkType),
+}
+
+impl Carries {
+    /// Whether the selector is of this kind.
+    pub(crate) fn covers(self, selector: Selector) -> bool {
+        match (self, selector) {
+            (Self::Numbers(space), Selector::Protocol(other, _)) => space == other,
+            (Self::LinkType(link), Selector::LinkType(other)) => link == other,
+            _ => false,
+        }
+    }
+}
+
 /// What surrounds data that is being probed.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeContext<'a> {
@@ -142,8 +176,22 @@ pub trait PacketDissector: Send + Sync {
     /// The protocol this dissects.
     fn protocol(&self) -> ProtocolId;
 
+    /// Where to look for this protocol by probing. Without it,
+    /// [`probe`](Self::probe) is never called.
+    fn probes(&self) -> Probes {
+        Probes::Never
+    }
+
+    /// Every way in which the protocol names what it carries: the selectors that
+    /// [`parse_frame`](Self::parse_frame) may name. With it, the engine can stop
+    /// early in packets that cannot have what it looks for. `None`, the default,
+    /// means that anything may follow.
+    fn carries(&self) -> Option<&'static [Carries]> {
+        None
+    }
+
     /// Judges whether `data` is this protocol. Consulted only when no selector
-    /// leads to a registered dissector.
+    /// leads to a registered dissector, and where [`probes`](Self::probes) says.
     fn probe(&self, _data: &[u8], _context: ProbeContext<'_>) -> Probe {
         Probe::No
     }
@@ -214,6 +262,9 @@ pub struct Connections {
     /// How long a connection may be silent before it is taken to be over, in
     /// capture time.
     pub idle: Duration,
+    /// Whether it carries streams of bytes, and reports their
+    /// [segments](LayerContext::segment).
+    pub streams: bool,
 }
 
 /// What a packet does to its connection, as a dissector sees it. See

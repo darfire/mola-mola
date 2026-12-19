@@ -4,15 +4,18 @@ use std::ops::Range;
 use std::time::Duration;
 
 use mola_core::{
-    Connections, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Level, Next,
-    NextProtocol, PacketDissector, ProtocolId, Require, Segment, Selector, Signal, Value, decode,
-    fields,
+    Carries, Connections, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Level,
+    Next, NextProtocol, OnLayer, PacketDissector, ProtocolId, Require, Segment, Selector, Signal,
+    Value, decode, fields,
 };
 
 use crate::be16;
 
 /// TCP.
 pub const TCP: ProtocolId = ProtocolId::new("tcp");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(TCP);
 
 fields! {
     /// Every field of TCP.
@@ -104,6 +107,10 @@ impl PacketDissector for Tcp {
         TCP
     }
 
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(TCP)])
+    }
+
     fn fields(&self) -> &'static [FieldId] {
         FIELDS
     }
@@ -119,6 +126,7 @@ impl PacketDissector for Tcp {
     fn connection(&self) -> Option<Connections> {
         Some(Connections {
             idle: Duration::from_secs(5 * 60),
+            streams: true,
         })
     }
 

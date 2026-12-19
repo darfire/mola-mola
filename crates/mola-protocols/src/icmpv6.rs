@@ -4,14 +4,17 @@
 //! further layers.
 
 use mola_core::{
-    DissectError, FieldId, FieldList, LayerContext, Next, PacketDissector, ProtocolId, decode,
-    fields,
+    Carries, DissectError, FieldId, FieldList, LayerContext, Next, OnLayer, PacketDissector,
+    ProtocolId, decode, fields,
 };
 
 use crate::{icmp, ip};
 
 /// ICMP for IPv6.
 pub const ICMPV6: ProtocolId = ProtocolId::new("icmpv6");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(ICMPV6);
 
 fields! {
     /// Every field of ICMPv6.
@@ -59,6 +62,10 @@ pub struct Icmpv6;
 impl PacketDissector for Icmpv6 {
     fn protocol(&self) -> ProtocolId {
         ICMPV6
+    }
+
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(ip::IP)])
     }
 
     fn fields(&self) -> &'static [FieldId] {

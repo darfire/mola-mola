@@ -1,14 +1,17 @@
 //! Ethernet II and IEEE 802.3.
 
 use mola_core::{
-    DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next, NextProtocol,
-    PacketDissector, ProtocolId, Selector, decode, fields,
+    Carries, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next, NextProtocol,
+    OnLayer, PacketDissector, ProtocolId, Selector, decode, fields,
 };
 
 use crate::be16;
 
 /// Ethernet.
 pub const ETHERNET: ProtocolId = ProtocolId::new("ethernet");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(ETHERNET);
 
 fields! {
     /// Every field of Ethernet.
@@ -45,6 +48,10 @@ pub struct Ethernet;
 impl PacketDissector for Ethernet {
     fn protocol(&self) -> ProtocolId {
         ETHERNET
+    }
+
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(ETHERNET)])
     }
 
     fn fields(&self) -> &'static [FieldId] {

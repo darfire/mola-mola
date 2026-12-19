@@ -3,14 +3,17 @@
 use std::time::Duration;
 
 use mola_core::{
-    Connections, DissectError, FieldId, Filter, LayerContext, Layout, Next, NextProtocol,
-    PacketDissector, ProtocolId, Selector, decode, fields,
+    Carries, Connections, DissectError, FieldId, Filter, LayerContext, Layout, Next, NextProtocol,
+    OnLayer, PacketDissector, ProtocolId, Selector, decode, fields,
 };
 
 use crate::be16;
 
 /// UDP.
 pub const UDP: ProtocolId = ProtocolId::new("udp");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(UDP);
 
 fields! {
     /// Every field of UDP.
@@ -52,6 +55,10 @@ impl PacketDissector for Udp {
         UDP
     }
 
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(UDP)])
+    }
+
     fn fields(&self) -> &'static [FieldId] {
         FIELDS
     }
@@ -67,6 +74,7 @@ impl PacketDissector for Udp {
     fn connection(&self) -> Option<Connections> {
         Some(Connections {
             idle: Duration::from_secs(60),
+            streams: false,
         })
     }
 

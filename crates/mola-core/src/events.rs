@@ -1,0 +1,193 @@
+//! The events that an application can register callbacks for.
+//!
+//! Each is a constant that says what its callbacks get. Those here are global;
+//! a protocol declares its own, such as [`OnLayer`] for its layers.
+
+use std::ops::Deref;
+
+use crate::{
+    ConnectionEnd, ConnectionInfo, Discard, Field, FieldId, Layer, Origin, PacketEvent, ProtocolId,
+    StreamData, StreamEnd, StreamGap, Timestamp, UndissectedReason, Value,
+};
+
+/// Something that happened, and where.
+///
+/// Gives direct access to the fields and methods of [`what`](Self::what).
+#[derive(Debug, Clone)]
+pub struct Notice<'a, T> {
+    /// The [`number`](crate::Packet::number) of the packet that caused it. For a
+    /// timeout, the packet that made time pass.
+    pub packet: u64,
+    /// The time it happened, if known.
+    pub timestamp: Option<Timestamp>,
+    /// Which bytes offsets and ranges refer to.
+    pub origin: Origin<'a>,
+    /// What happened.
+    pub what: T,
+}
+
+impl<T> Deref for Notice<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.what
+    }
+}
+
+/// A connection that was just seen for the first time.
+#[derive(Debug, Clone)]
+pub struct ConnectionStart<'a> {
+    /// Which connection, and which side sent this first packet.
+    pub connection: ConnectionInfo,
+    pub(crate) keys: &'a [Field<'a>],
+}
+
+impl ConnectionStart<'_> {
+    /// A key field of the packet, such as an address or a port, from the layer
+    /// that carries the connection or the nearest one below that has it.
+    pub fn key(&self, id: FieldId) -> Option<Value<'_>> {
+        self.keys
+            .iter()
+            .rev()
+            .find(|f| f.id() == id)
+            .map(Field::value)
+    }
+}
+
+/// Bytes that were left over, with nothing to analyze them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Undissected {
+    /// Why.
+    pub reason: UndissectedReason,
+    /// Where they start; see [`Notice::origin`].
+    pub offset: usize,
+    /// How many there are.
+    pub len: usize,
+}
+
+/// A callback, boxed. Workers share callbacks, so they cannot change what they
+/// capture; they change the application's state, `S`.
+pub(crate) type Callback<S, E> =
+    Box<dyn for<'a, 'b> Fn(&'b mut S, &'b mut <E as EventType>::Data<'a>) + Send + Sync>;
+
+/// Every registered callback.
+pub struct Callbacks<S> {
+    pub(crate) packet: Vec<Callback<S, global::OnPacket>>,
+    pub(crate) layer: Vec<(ProtocolId, Callback<S, OnLayer>)>,
+    pub(crate) undissected: Vec<Callback<S, global::OnUndissected>>,
+    pub(crate) discarded: Vec<Callback<S, global::OnDiscarded>>,
+    pub(crate) connection_start: Vec<Callback<S, global::OnConnectionStart>>,
+    pub(crate) connection_packet: Vec<Callback<S, global::OnConnectionPacket>>,
+    pub(crate) connection_end: Vec<Callback<S, global::OnConnectionEnd>>,
+    pub(crate) stream_data: Vec<Callback<S, global::OnStreamData>>,
+    pub(crate) stream_gap: Vec<Callback<S, global::OnStreamGap>>,
+    pub(crate) stream_end: Vec<Callback<S, global::OnStreamEnd>>,
+}
+
+impl<S> Default for Callbacks<S> {
+    fn default() -> Self {
+        Self {
+            packet: Vec::new(),
+            layer: Vec::new(),
+            undissected: Vec::new(),
+            discarded: Vec::new(),
+            connection_start: Vec::new(),
+            connection_packet: Vec::new(),
+            connection_end: Vec::new(),
+            stream_data: Vec::new(),
+            stream_gap: Vec::new(),
+            stream_end: Vec::new(),
+        }
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// A kind of event, for [`Builder::on`](crate::Builder::on).
+pub trait EventType: Copy + sealed::Sealed + 'static {
+    /// What callbacks get.
+    type Data<'a>;
+
+    #[doc(hidden)]
+    fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>);
+}
+
+/// Happens for each layer of one protocol. Protocols declare one each, such as
+/// `arp::LAYER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnLayer(ProtocolId);
+
+impl OnLayer {
+    /// The event for this protocol's layers.
+    pub const fn new(protocol: ProtocolId) -> Self {
+        Self(protocol)
+    }
+}
+
+impl sealed::Sealed for OnLayer {}
+
+impl EventType for OnLayer {
+    type Data<'a> = Notice<'a, Layer<'a>>;
+
+    fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>) {
+        callbacks.layer.push((self.0, callback));
+    }
+}
+
+/// The types of the global events. Use the constants instead, such as
+/// [`PACKET`].
+pub mod global {
+    use super::*;
+
+    macro_rules! global {
+        ($($(#[$doc:meta])* $name:ident = $type:ident => $data:ty, $list:ident;)*) => {$(
+            #[doc = concat!("The type of [`", stringify!($name), "`](crate::", stringify!($name), ").")]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            pub struct $type;
+
+            $(#[$doc])*
+            pub const $name: $type = $type;
+
+            impl sealed::Sealed for $type {}
+
+            impl EventType for $type {
+                type Data<'a> = $data;
+
+                fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>) {
+                    callbacks.$list.push(callback);
+                }
+            }
+        )*};
+    }
+
+    global! {
+        /// Happens once for each packet that passes the filter, after its other
+        /// events. Layers are found when the callback asks for them.
+        PACKET = OnPacket => PacketEvent<'a>, packet;
+        /// Happens when bytes are left over that nothing could analyze.
+        UNDISSECTED = OnUndissected => Notice<'a, Undissected>, undissected;
+        /// Happens when a fragmented payload is given up on. The filter does not
+        /// apply, since such a payload was never whole.
+        DISCARDED = OnDiscarded => Notice<'a, Discard>, discarded;
+        /// Happens at the first packet of a connection.
+        CONNECTION_START = OnConnectionStart => Notice<'a, ConnectionStart<'a>>, connection_start;
+        /// Happens for each packet of a connection, the first included.
+        CONNECTION_PACKET = OnConnectionPacket => Notice<'a, ConnectionInfo>, connection_packet;
+        /// Happens when a connection is over, or the capture ended while it was
+        /// open.
+        CONNECTION_END = OnConnectionEnd => Notice<'a, ConnectionEnd>, connection_end;
+        /// Happens for the next bytes of one direction of a stream, in order.
+        STREAM_DATA = OnStreamData => Notice<'a, StreamData<'a>>, stream_data;
+        /// Happens when bytes of a stream will never be seen.
+        STREAM_GAP = OnStreamGap => Notice<'a, StreamGap>, stream_gap;
+        /// Happens when one direction of a stream is closed.
+        STREAM_END = OnStreamEnd => Notice<'a, StreamEnd>, stream_end;
+    }
+}
+
+pub use global::{
+    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, PACKET, STREAM_DATA,
+    STREAM_END, STREAM_GAP, UNDISSECTED,
+};

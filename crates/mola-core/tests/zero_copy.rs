@@ -62,6 +62,10 @@ impl PacketDissector for Chunk {
         &[BYTES]
     }
 
+    fn probes(&self) -> Probes {
+        Probes::Anywhere
+    }
+
     fn probe(&self, _data: &[u8], _context: ProbeContext<'_>) -> Probe {
         Probe::Likely
     }

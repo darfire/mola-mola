@@ -1,0 +1,1075 @@
+//! The application's way in: a filter, and callbacks on events. Together they
+//! decide how much work each packet takes.
+
+use std::borrow::Cow;
+use std::ops::Range;
+
+use crate::connections::{Out, Seen, Tracker, connection_key};
+use crate::engine::recycle;
+use crate::event::FieldSource;
+use crate::events::{Callbacks, ConnectionStart};
+use crate::plan::{Ahead, Needs, Plan};
+use crate::reassembly::{Arrival, Reassembler};
+use crate::registry::Entry;
+use crate::streams::StreamOut;
+use crate::{
+    BuildError, ConnectionLimits, ConnectionStats, Discard, DissectError, EventType, Field, Filter,
+    Fragment, Keys, Layer, LayerContext, Level, MAX_LAYERS, Next, Notice, Origin, Packet, Piece,
+    ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector,
+    Signal, StreamData, StreamEnd, StreamGap, Timestamp, Undissected, UndissectedReason,
+};
+
+/// Analyzes packets, and calls back on events.
+///
+/// ```
+/// # use mola_core::*;
+/// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
+/// let mut mola = Mola::new(registry)
+///     .on(STREAM_DATA, |bytes: &mut usize, data| *bytes += data.bytes.len())
+///     .build(0)?;
+/// for packet in packets {
+///     mola.process(packet);
+/// }
+/// println!("{} bytes", mola.finish());
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Does only the work that the filter and the registered events need. For
+/// example, streams are put back in order only if a stream event is registered.
+///
+/// Callbacks run inside [`process`](Self::process), on its thread. They share the
+/// application's state, `S`.
+pub struct Mola<S> {
+    setup: Setup<S>,
+    live: Live<S>,
+}
+
+/// What stays the same during a run.
+struct Setup<S> {
+    registry: Registry,
+    plan: Plan,
+    callbacks: Callbacks<S>,
+    /// Which of the layer callbacks are for each registered protocol.
+    layer_callbacks: Box<[Vec<usize>]>,
+}
+
+/// What changes with each packet.
+struct Live<S> {
+    state: S,
+    reassembler: Reassembler,
+    tracker: Tracker,
+    /// Scratch space, kept to avoid allocating per packet.
+    steps: Vec<Step>,
+    selectors: Vec<Selector>,
+    keys: Vec<Vec<Field<'static>>>,
+    /// For events that no packet caused, such as timeouts.
+    last_packet: u64,
+}
+
+/// Sets up a [`Mola`].
+pub struct Builder<S> {
+    registry: Registry,
+    filter: Option<Filter>,
+    callbacks: Callbacks<S>,
+    defragment: bool,
+    fragment_limits: ReassemblyLimits,
+    connection_limits: ConnectionLimits,
+}
+
+impl<S> Mola<S> {
+    /// Starts setting one up, with the protocols in `registry`.
+    #[allow(clippy::new_ret_no_self)] // Where everyone looks first.
+    pub fn new(registry: Registry) -> Builder<S> {
+        Builder {
+            registry,
+            filter: None,
+            callbacks: Callbacks::default(),
+            defragment: false,
+            fragment_limits: ReassemblyLimits::default(),
+            connection_limits: ConnectionLimits::default(),
+        }
+    }
+}
+
+impl<S> Builder<S> {
+    /// Looks only at packets that match. The others cause no events, and never
+    /// become part of a connection or stream. Replaces any earlier filter.
+    ///
+    /// A field matches if any layer has the value, so tunnels are looked into.
+    /// A packet without the field does not match. Fragments that cannot be judged
+    /// alone are judged once their payload is whole, as part of the packet that
+    /// completed it.
+    pub fn filter(mut self, filter: Filter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// Calls `callback` on each `event`, with the application's state. Any number
+    /// can be registered, also for the same event, which then calls them in this
+    /// order.
+    pub fn on<E: EventType>(
+        mut self,
+        event: E,
+        callback: impl for<'a, 'b> Fn(&'b mut S, &'b mut E::Data<'a>) + Send + Sync + 'static,
+    ) -> Self {
+        event.register(Box::new(callback), &mut self.callbacks);
+        self
+    }
+
+    /// Makes [`PACKET`](crate::PACKET) callbacks see the layers of fragmented
+    /// payloads, in the packet that completes them. This takes looking for
+    /// fragments in every packet. Other events need no such request.
+    pub fn defragment(mut self) -> Self {
+        self.defragment = true;
+        self
+    }
+
+    /// Sets how much may be held while putting fragmented payloads back together.
+    pub fn fragment_limits(mut self, limits: ReassemblyLimits) -> Self {
+        self.fragment_limits = limits;
+        self
+    }
+
+    /// Sets how many connections to keep track of, and how much may be held for
+    /// their streams.
+    pub fn connection_limits(mut self, limits: ConnectionLimits) -> Self {
+        self.connection_limits = limits;
+        self
+    }
+
+    /// Finishes the setup. `state` is what callbacks get to work with, and
+    /// [`Mola::finish`] returns it.
+    pub fn build(self, state: S) -> Result<Mola<S>, BuildError> {
+        let callbacks = self.callbacks;
+        let streams = !callbacks.stream_data.is_empty()
+            || !callbacks.stream_gap.is_empty()
+            || !callbacks.stream_end.is_empty();
+        let needs = Needs {
+            layers: callbacks.layer.iter().map(|(p, _)| *p).collect(),
+            connections: !callbacks.connection_start.is_empty()
+                || !callbacks.connection_packet.is_empty()
+                || !callbacks.connection_end.is_empty(),
+            streams,
+            all: self.defragment
+                || !callbacks.undissected.is_empty()
+                || !callbacks.discarded.is_empty(),
+        };
+        let plan = Plan::new(&self.registry, self.filter.as_ref(), &needs)?;
+        let layer_callbacks = self
+            .registry
+            .entries()
+            .iter()
+            .map(|entry| {
+                let of_entry =
+                    |(i, (p, _)): (usize, &(ProtocolId, _))| (*p == entry.protocol).then_some(i);
+                callbacks
+                    .layer
+                    .iter()
+                    .enumerate()
+                    .filter_map(of_entry)
+                    .collect()
+            })
+            .collect();
+        Ok(Mola {
+            setup: Setup {
+                registry: self.registry,
+                plan,
+                callbacks,
+                layer_callbacks,
+            },
+            live: Live {
+                state,
+                reassembler: Reassembler::new(self.fragment_limits),
+                tracker: Tracker::new(self.connection_limits),
+                steps: Vec::new(),
+                selectors: Vec::new(),
+                keys: Vec::new(),
+                last_packet: 0,
+            },
+        })
+    }
+}
+
+impl<S> Mola<S> {
+    /// Analyzes one packet, and calls back on what happens.
+    ///
+    /// Copies no packet data, except fragments and early stream data, and
+    /// allocates nothing once its buffers fit the traffic.
+    pub fn process(&mut self, packet: &Packet<'_>) {
+        self.live.last_packet = packet.number;
+        if let Some(now) = packet.timestamp {
+            self.expire(packet.number, now);
+        }
+        let (setup, live) = (&self.setup, &mut self.live);
+        let matched = !setup.plan.has_filter();
+        live.steps.clear();
+        let mut walk = Walk {
+            setup,
+            live,
+            packet,
+            layers: 0,
+            matched,
+            reported: 0,
+            all: setup.plan.all,
+            lower: None,
+        };
+        let whole = Buffer {
+            data: packet.data,
+            pieces: None,
+            outer: None,
+            depth: 0,
+        };
+        if matched && !setup.plan.wants_layers() {
+            walk.end(&whole, false);
+            return;
+        }
+        let mut keys = Keys(recycle(walk.live.keys.pop().unwrap_or_default()));
+        walk.live.selectors.clear();
+        let start = Selector::LinkType(packet.link_type);
+        walk.live.selectors.push(start);
+        walk.run(&whole, None, &mut keys);
+        self.live.keys.push(recycle(keys.0));
+    }
+
+    /// Lets time pass without a packet, so that timeouts still happen on a quiet
+    /// link. Events it causes carry the number of the last packet.
+    pub fn tick(&mut self, now: Timestamp) {
+        self.expire(self.live.last_packet, now);
+    }
+
+    fn expire(&mut self, packet: u64, now: Timestamp) {
+        let callbacks = &self.setup.callbacks;
+        let live = &mut self.live;
+        let state = &mut live.state;
+        if !live.reassembler.is_idle() {
+            live.reassembler.expire(now, &mut |discard| {
+                discarded(callbacks, state, packet, Some(now), discard);
+            });
+        }
+        if !live.tracker.is_idle() {
+            let at = Source {
+                packet,
+                timestamp: Some(now),
+                pieces: None,
+                keys: &[],
+            };
+            live.tracker
+                .expire(now, &mut |out| connection(callbacks, state, &at, out));
+        }
+    }
+
+    /// Ends the run. Connections still open end as
+    /// [`Unfinished`](crate::EndReason::Unfinished). Returns the state.
+    pub fn finish(self) -> S {
+        let mut live = self.live;
+        let at = Source {
+            packet: live.last_packet,
+            timestamp: None,
+            pieces: None,
+            keys: &[],
+        };
+        let state = &mut live.state;
+        live.tracker
+            .finish(&mut |out| connection(&self.setup.callbacks, state, &at, out));
+        live.state
+    }
+
+    /// The application's state.
+    pub fn state(&self) -> &S {
+        &self.live.state
+    }
+
+    /// The application's state, for changing it between packets.
+    pub fn state_mut(&mut self) -> &mut S {
+        &mut self.live.state
+    }
+
+    /// What connection tracking has done so far. All zero if no event needs it.
+    pub fn connection_stats(&self) -> ConnectionStats {
+        self.live.tracker.stats()
+    }
+
+    /// What putting fragments together has done so far. All zero if neither the
+    /// filter nor an event needs it.
+    pub fn fragment_stats(&self) -> ReassemblyStats {
+        self.live.reassembler.stats()
+    }
+}
+
+/// Bytes being analyzed: a packet, or a payload put back together from
+/// fragments, with whatever its last fragment came in.
+#[derive(Clone, Copy)]
+struct Buffer<'a> {
+    data: &'a [u8],
+    pieces: Option<&'a [Piece]>,
+    outer: Option<&'a Buffer<'a>>,
+    depth: usize,
+}
+
+impl<'a> Buffer<'a> {
+    fn at(&self, depth: usize) -> Buffer<'a> {
+        let mut buffer = *self;
+        while buffer.depth > depth {
+            let Some(outer) = buffer.outer else { break };
+            buffer = *outer;
+        }
+        buffer
+    }
+}
+
+/// Where a layer is.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    /// Which [`Buffer`].
+    depth: usize,
+    offset: usize,
+    len: usize,
+    /// Its protocol's index in the registry.
+    entry: usize,
+}
+
+/// Something found in a packet, noted until the filter is decided, or for
+/// [`PacketEvent::layers`]. Refers to bytes by place, so that it can be kept.
+enum Step {
+    Layer {
+        place: Place,
+        error: Option<DissectError>,
+        /// How many keys there were, its own included.
+        keys: usize,
+        track: Option<Track>,
+    },
+    Undissected {
+        depth: usize,
+        what: Undissected,
+    },
+}
+
+/// A layer's part in a connection.
+struct Track {
+    signal: Option<Signal>,
+    /// The segment, its payload within the layer, and how many more bytes it had.
+    segment: Option<(Segment, Range<usize>, usize)>,
+    /// The nearest layer below with endpoints.
+    lower: Option<Place>,
+}
+
+/// The analysis of one packet.
+struct Walk<'w, S> {
+    setup: &'w Setup<S>,
+    live: &'w mut Live<S>,
+    packet: &'w Packet<'w>,
+    /// How many layers there were so far.
+    layers: usize,
+    /// Whether the packet passed the filter.
+    matched: bool,
+    /// How many steps were passed on to callbacks.
+    reported: usize,
+    /// Whether to go on to the end, whatever the events need.
+    all: bool,
+    /// The last layer with endpoints.
+    lower: Option<Place>,
+}
+
+impl<S> Walk<'_, S> {
+    /// Analyzes a buffer layer by layer, as far as needed, starting with the
+    /// selectors already named. `parent` is the protocol that carries it.
+    fn run<'d>(&mut self, buffer: &Buffer<'d>, mut parent: Option<usize>, keys: &mut Keys<'d>) {
+        let (registry, plan) = (&self.setup.registry, &self.setup.plan);
+        let data = buffer.data;
+        let depth = buffer.depth;
+        let mut range = 0..data.len();
+        let mut missing = match buffer.pieces {
+            None => (self.packet.original_len as usize).saturating_sub(data.len()),
+            Some(_) => 0,
+        };
+        // Inside a copy of another packet, which must not change any state.
+        let mut quoted = false;
+        loop {
+            if range.is_empty() {
+                break;
+            }
+            let undissected = |reason| Step::Undissected {
+                depth,
+                what: Undissected {
+                    reason,
+                    offset: range.start,
+                    len: range.len(),
+                },
+            };
+            if self.layers == MAX_LAYERS {
+                self.note(undissected(UndissectedReason::LayerLimit), buffer, keys);
+                break;
+            }
+            self.layers += 1;
+            let layer_data = &data[range.clone()];
+            let context = ProbeContext {
+                parent: parent.map(|i: usize| registry.entries()[i].protocol),
+                link_type: self.packet.link_type,
+                keys,
+            };
+            let found = registry.find_index(&self.live.selectors, layer_data, context);
+            let Some(index) = found else {
+                self.note(undissected(UndissectedReason::NoDissector), buffer, keys);
+                break;
+            };
+            // Is there any point in going on?
+            if !self.matched {
+                match plan.passes(keys, parent, Ahead::From(index)) {
+                    Some(false) => return,
+                    Some(true) => self.matched(buffer, keys),
+                    None => {}
+                }
+            }
+            if self.matched && !self.all && !plan.wants(Some(index), None) {
+                break;
+            }
+
+            let entry = &registry.entries()[index];
+            let selectors = &mut self.live.selectors;
+            let offset = range.start;
+            let parsed = parse(
+                entry,
+                layer_data,
+                offset,
+                self.packet.timestamp,
+                keys,
+                selectors,
+                &mut missing,
+            );
+            let place = Place {
+                depth,
+                offset,
+                len: layer_data.len(),
+                entry: index,
+            };
+            let track = (plan.track[index] && !quoted && parsed.next.is_ok()).then(|| Track {
+                signal: parsed.signal,
+                segment: match (&parsed.next, parsed.segment) {
+                    (Ok(Next::Payload(payload)), Some(segment)) if plan.streams => {
+                        Some((segment, payload.clone(), missing))
+                    }
+                    _ => None,
+                },
+                lower: self.lower,
+            });
+            let step = Step::Layer {
+                place,
+                error: parsed.next.as_ref().err().copied(),
+                keys: keys.0.len(),
+                track,
+            };
+            self.note(step, buffer, keys);
+            if !entry.endpoints.is_empty() {
+                self.lower = Some(place);
+            }
+
+            let (payload, fragment) = match parsed.next {
+                Ok(Next::Payload(payload)) => (payload, None),
+                Ok(Next::Quote(payload)) => {
+                    quoted = true;
+                    (payload, None)
+                }
+                Ok(Next::Fragment(payload)) => (payload, Some(parsed.fragment)),
+                Ok(Next::Done) | Err(_) => break,
+            };
+            parent = Some(index);
+            range = offset + payload.start..offset + payload.end;
+            if let Some(fragment) = fragment {
+                let mut fragment = fragment.unwrap_or(UNPLACED);
+                if quoted || missing > 0 {
+                    fragment.key = None;
+                }
+                match self.fragment(buffer, range.clone(), index, fragment, keys) {
+                    Some(false) => return,
+                    Some(true) => break,
+                    None => {}
+                }
+            }
+            if self.matched && !self.all && !plan.wants(None, Some(index)) {
+                break;
+            }
+        }
+        if !self.matched && plan.passes(keys, None, Ahead::Nothing) == Some(true) {
+            self.matched(buffer, keys);
+        }
+        let complete = self.all;
+        self.end(buffer, complete);
+    }
+
+    /// Handles a piece of a larger payload. Returns `None` if it can be analyzed
+    /// as it is: a first piece that cannot be put back. Otherwise returns whether
+    /// the packet ends here, rather than being dropped, waiting for the rest or
+    /// already dealt with.
+    #[cold]
+    #[inline(never)]
+    fn fragment(
+        &mut self,
+        buffer: &Buffer<'_>,
+        range: Range<usize>,
+        index: usize,
+        fragment: Fragment,
+        keys: &Keys<'_>,
+    ) -> Option<bool> {
+        let (registry, plan) = (&self.setup.registry, &self.setup.plan);
+        if fragment.key.is_none() && fragment.offset == 0 {
+            return None;
+        }
+        // What the whole payload will start with, if selectors say.
+        let next = registry.bound(&self.live.selectors);
+        if !self.matched {
+            let ahead = next.map_or(Ahead::After(index), Ahead::From);
+            match plan.passes(keys, Some(index), ahead) {
+                Some(false) => return Some(false),
+                Some(true) => self.matched(buffer, keys),
+                None => {}
+            }
+        }
+        if !range.is_empty() {
+            let what = Undissected {
+                reason: UndissectedReason::Fragment,
+                offset: range.start,
+                len: range.len(),
+            };
+            let depth = buffer.depth;
+            self.note(Step::Undissected { depth, what }, buffer, keys);
+        }
+        let Some(key) = fragment.key else {
+            return Some(true);
+        };
+        if self.matched && !self.all && !plan.wants(next, Some(index)) {
+            return Some(true);
+        }
+        let entry = &registry.entries()[index];
+        let arrival = Arrival {
+            protocol: entry.protocol,
+            key,
+            offset: fragment.offset,
+            more: fragment.more,
+            bytes: &buffer.data[range.clone()],
+            packet: self.packet.number,
+            packet_offset: range.start,
+            timestamp: self.packet.timestamp,
+            timeout: entry
+                .fragment_timeout
+                .unwrap_or(ReassemblyLimits::DEFAULT_TIMEOUT),
+        };
+        let (number, timestamp) = (self.packet.number, self.packet.timestamp);
+        let live = &mut *self.live;
+        let state = &mut live.state;
+        let assembly = live.reassembler.add(arrival, &mut |discard| {
+            discarded(&self.setup.callbacks, state, number, timestamp, discard);
+        });
+        let Some(assembly) = assembly else {
+            // If the filter is undecided, the whole payload will tell.
+            return Some(self.matched);
+        };
+        let inner = Buffer {
+            data: &assembly.data,
+            pieces: Some(&assembly.pieces),
+            outer: Some(buffer),
+            depth: buffer.depth + 1,
+        };
+        // Nobody can find these layers again later.
+        self.all |= !self.setup.callbacks.packet.is_empty();
+        // They see the keys of the layers around them.
+        let mut inner_keys = Keys(recycle(self.live.keys.pop().unwrap_or_default()));
+        inner_keys.0.extend(keys.0.iter().cloned());
+        self.run(&inner, Some(index), &mut inner_keys);
+        self.live.keys.push(recycle(inner_keys.0));
+        self.live.reassembler.recycle(assembly);
+        Some(false)
+    }
+
+    /// Notes a step, and passes it on if the packet passed the filter.
+    fn note(&mut self, step: Step, buffer: &Buffer<'_>, keys: &Keys<'_>) {
+        self.live.steps.push(step);
+        if self.matched {
+            self.report(buffer, keys);
+        }
+    }
+
+    /// Passes on everything noted before the filter was decided.
+    fn matched(&mut self, buffer: &Buffer<'_>, keys: &Keys<'_>) {
+        self.matched = true;
+        self.report(buffer, keys);
+    }
+
+    /// Passes on the steps that callbacks have not seen yet.
+    fn report(&mut self, buffer: &Buffer<'_>, keys: &Keys<'_>) {
+        let setup = self.setup;
+        let callbacks = &setup.callbacks;
+        let live = &mut *self.live;
+        let (number, timestamp) = (self.packet.number, self.packet.timestamp);
+        for step in &live.steps[self.reported..] {
+            match step {
+                Step::Undissected { depth, what } => {
+                    if !callbacks.undissected.is_empty() {
+                        let mut notice = Notice {
+                            packet: number,
+                            timestamp,
+                            origin: origin(buffer.at(*depth).pieces),
+                            what: *what,
+                        };
+                        for callback in &callbacks.undissected {
+                            callback(&mut live.state, &mut notice);
+                        }
+                    }
+                }
+                Step::Layer {
+                    place,
+                    error,
+                    keys: count,
+                    track,
+                } => {
+                    let wanted = &setup.layer_callbacks[place.entry];
+                    if !wanted.is_empty() {
+                        let entry = &setup.registry.entries()[place.entry];
+                        let mut notice = layer(entry, buffer, *place, *error, self.packet);
+                        for index in wanted {
+                            callbacks.layer[*index].1(&mut live.state, &mut notice);
+                        }
+                    }
+                    if let Some(track) = track {
+                        let (tracker, state) = (&mut live.tracker, &mut live.state);
+                        let keys = &keys.0[..*count];
+                        follow(
+                            setup,
+                            tracker,
+                            state,
+                            buffer,
+                            self.packet,
+                            place,
+                            track,
+                            keys,
+                        );
+                    }
+                }
+            }
+        }
+        self.reported = live.steps.len();
+    }
+
+    /// The packet is done. `complete` says that every layer was noted.
+    fn end(&mut self, buffer: &Buffer<'_>, complete: bool) {
+        let callbacks = &self.setup.callbacks.packet;
+        if !self.matched || callbacks.is_empty() {
+            return;
+        }
+        let live = &mut *self.live;
+        let mut event = PacketEvent {
+            packet: self.packet,
+            registry: &self.setup.registry,
+            found: complete.then_some((&live.steps, buffer)),
+            selectors: &mut live.selectors,
+            keys: &mut live.keys,
+        };
+        for callback in callbacks {
+            callback(&mut live.state, &mut event);
+        }
+    }
+}
+
+/// A fragment whose dissector did not say where it belongs.
+const UNPLACED: Fragment = Fragment {
+    key: None,
+    offset: 1,
+    more: true,
+};
+
+/// What a dissector made of a layer.
+struct Parsed {
+    next: Result<Next, DissectError>,
+    fragment: Option<Fragment>,
+    signal: Option<Signal>,
+    segment: Option<Segment>,
+}
+
+/// Has a layer's dissector parse its frame, and collects its keys. Afterwards,
+/// `selectors` are those it named.
+#[inline]
+fn parse<'d>(
+    entry: &Entry,
+    data: &'d [u8],
+    offset: usize,
+    timestamp: Option<Timestamp>,
+    keys: &mut Keys<'d>,
+    selectors: &mut Vec<Selector>,
+    missing: &mut usize,
+) -> Parsed {
+    // The dissector reports the others.
+    for id in entry.keys {
+        if let Some(position) = id.position() {
+            keys.0.extend(Field::encoded(*id, data, offset, position));
+        }
+    }
+    selectors.clear();
+    let (mut fragment, mut signal, mut segment) = (None, None, None);
+    let mut context = LayerContext {
+        data,
+        offset,
+        timestamp,
+        declared: entry.keys,
+        keys,
+        selectors,
+        fragment: &mut fragment,
+        signal: &mut signal,
+        segment: &mut segment,
+        missing,
+    };
+    let next = entry.dissector.parse_frame(data, &mut context);
+    debug_assert!(
+        entry.carries.is_none_or(|carries| selectors
+            .iter()
+            .all(|s| carries.iter().any(|c| c.covers(*s)))),
+        "`{}` named a selector that it does not list in `carries`",
+        entry.protocol
+    );
+    // Dissectors can come from outside this crate, so check the range.
+    let next = match next {
+        Ok(Next::Payload(p) | Next::Quote(p) | Next::Fragment(p))
+            if data.get(p.clone()).is_none() =>
+        {
+            Err(DissectError::Truncated)
+        }
+        next => next,
+    };
+    Parsed {
+        next,
+        fragment,
+        signal,
+        segment,
+    }
+}
+
+fn origin(pieces: Option<&[Piece]>) -> Origin<'_> {
+    match pieces {
+        None => Origin::Packet,
+        Some(pieces) => Origin::Reassembled(Cow::Borrowed(pieces)),
+    }
+}
+
+/// A layer, as callbacks see it.
+fn layer<'a>(
+    entry: &'a Entry,
+    buffer: &Buffer<'a>,
+    place: Place,
+    error: Option<DissectError>,
+    packet: &Packet<'_>,
+) -> Notice<'a, Layer<'a>> {
+    let buffer = buffer.at(place.depth);
+    Notice {
+        packet: packet.number,
+        timestamp: packet.timestamp,
+        origin: origin(buffer.pieces),
+        what: Layer {
+            protocol: entry.protocol,
+            level: Level::Full,
+            offset: place.offset,
+            len: place.len,
+            error,
+            source: FieldSource::Dissector {
+                dissector: &*entry.dissector,
+                data: &buffer.data[place.offset..place.offset + place.len],
+            },
+        },
+    }
+}
+
+/// Records a layer in its connection, and passes on what that leads to.
+#[allow(clippy::too_many_arguments)] // One call, kept out of line.
+#[inline(never)]
+fn follow<S>(
+    setup: &Setup<S>,
+    tracker: &mut Tracker,
+    state: &mut S,
+    buffer: &Buffer<'_>,
+    packet: &Packet<'_>,
+    place: &Place,
+    track: &Track,
+    keys: &[Field<'_>],
+) {
+    let entries = setup.registry.entries();
+    let entry = &entries[place.entry];
+    let bytes = |place: &Place| {
+        let data = buffer.at(place.depth).data;
+        &data[place.offset..place.offset + place.len]
+    };
+    let own = bytes(place);
+    let lower = track.lower.as_ref();
+    let lower = lower.map(|below| (bytes(below), entries[below.entry].endpoints));
+    let (Some(connections), Some((key, sender_is_lower))) = (
+        entry.connection,
+        connection_key(lower, (own, entry.endpoints)),
+    ) else {
+        return;
+    };
+    let seen = Seen {
+        protocol: entry.protocol,
+        key,
+        sender_is_lower,
+        len: own.len(),
+        timestamp: packet.timestamp,
+        signal: track.signal,
+        idle: connections.idle,
+    };
+    let segment = track.segment.as_ref();
+    let segment =
+        segment.map(|(segment, range, missing)| (*segment, &own[range.clone()], *missing));
+    let at = Source {
+        packet: packet.number,
+        timestamp: packet.timestamp,
+        pieces: buffer.at(place.depth).pieces,
+        keys,
+    };
+    tracker.track(seen, segment, &mut |out| {
+        connection(&setup.callbacks, state, &at, out);
+    });
+}
+
+/// What an event about a connection comes from.
+struct Source<'a> {
+    packet: u64,
+    timestamp: Option<Timestamp>,
+    pieces: Option<&'a [Piece]>,
+    keys: &'a [Field<'a>],
+}
+
+impl<'a> Source<'a> {
+    fn notice<T>(&self, what: T) -> Notice<'a, T> {
+        Notice {
+            packet: self.packet,
+            timestamp: self.timestamp,
+            origin: origin(self.pieces),
+            what,
+        }
+    }
+}
+
+/// Passes on what happened to a connection.
+fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: Out<'_>) {
+    match out {
+        Out::Connection(info) => {
+            if info.started {
+                for callback in &callbacks.connection_start {
+                    let what = ConnectionStart {
+                        connection: info,
+                        keys: at.keys,
+                    };
+                    callback(state, &mut at.notice(what));
+                }
+            }
+            for callback in &callbacks.connection_packet {
+                callback(state, &mut at.notice(info));
+            }
+        }
+        Out::Ended(end) => {
+            for callback in &callbacks.connection_end {
+                callback(state, &mut at.notice(end));
+            }
+        }
+        Out::Stream(
+            connection,
+            StreamOut::Data {
+                direction,
+                offset,
+                bytes,
+            },
+        ) => {
+            for callback in &callbacks.stream_data {
+                let what = StreamData {
+                    connection,
+                    direction,
+                    offset,
+                    bytes: Cow::Borrowed(bytes),
+                };
+                callback(state, &mut at.notice(what));
+            }
+        }
+        Out::Stream(
+            connection,
+            StreamOut::Gap {
+                direction,
+                offset,
+                len,
+            },
+        ) => {
+            for callback in &callbacks.stream_gap {
+                let what = StreamGap {
+                    connection,
+                    direction,
+                    offset,
+                    len,
+                };
+                callback(state, &mut at.notice(what));
+            }
+        }
+        Out::Stream(connection, StreamOut::End { direction, offset }) => {
+            for callback in &callbacks.stream_end {
+                let what = StreamEnd {
+                    connection,
+                    direction,
+                    offset,
+                };
+                callback(state, &mut at.notice(what));
+            }
+        }
+    }
+}
+
+fn discarded<S>(
+    callbacks: &Callbacks<S>,
+    state: &mut S,
+    packet: u64,
+    timestamp: Option<Timestamp>,
+    what: Discard,
+) {
+    for callback in &callbacks.discarded {
+        let mut notice = Notice {
+            packet,
+            timestamp,
+            origin: Origin::Packet,
+            what,
+        };
+        callback(state, &mut notice);
+    }
+}
+
+/// A packet that passed the filter. See [`PACKET`](crate::PACKET).
+pub struct PacketEvent<'a> {
+    /// The packet.
+    pub packet: &'a Packet<'a>,
+    registry: &'a Registry,
+    /// Every step, if the engine went through the whole packet.
+    found: Option<(&'a [Step], &'a Buffer<'a>)>,
+    selectors: &'a mut Vec<Selector>,
+    keys: &'a mut Vec<Vec<Field<'static>>>,
+}
+
+impl PacketEvent<'_> {
+    /// The packet's layers, outermost first. They are found as you ask for them,
+    /// unless other events needed that already.
+    ///
+    /// Layers of fragmented payloads are included only if something else needed
+    /// them put together; see [`Builder::defragment`].
+    pub fn layers(&mut self) -> Layers<'_> {
+        let source = match self.found {
+            Some((steps, buffer)) => Found::Steps(steps.iter(), buffer),
+            None => {
+                self.selectors.clear();
+                self.selectors
+                    .push(Selector::LinkType(self.packet.link_type));
+                Found::Ahead {
+                    keys: Keys(recycle(self.keys.pop().unwrap_or_default())),
+                    pool: self.keys,
+                    selectors: self.selectors,
+                    range: 0..self.packet.data.len(),
+                    parent: None,
+                    left: MAX_LAYERS,
+                }
+            }
+        };
+        Layers {
+            packet: self.packet,
+            registry: self.registry,
+            source,
+        }
+    }
+}
+
+/// The layers of a packet. See [`PacketEvent::layers`].
+pub struct Layers<'a> {
+    packet: &'a Packet<'a>,
+    registry: &'a Registry,
+    source: Found<'a>,
+}
+
+enum Found<'a> {
+    Steps(std::slice::Iter<'a, Step>, &'a Buffer<'a>),
+    /// Still to be looked for.
+    Ahead {
+        keys: Keys<'a>,
+        /// Where the memory of `keys` goes back to.
+        pool: &'a mut Vec<Vec<Field<'static>>>,
+        selectors: &'a mut Vec<Selector>,
+        range: Range<usize>,
+        parent: Option<ProtocolId>,
+        left: usize,
+    },
+}
+
+impl<'a> Iterator for Layers<'a> {
+    type Item = Notice<'a, Layer<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (packet, registry) = (self.packet, self.registry);
+        match &mut self.source {
+            Found::Steps(steps, buffer) => steps.find_map(|step| match step {
+                Step::Layer { place, error, .. } => {
+                    let entry = &registry.entries()[place.entry];
+                    Some(layer(entry, buffer, *place, *error, packet))
+                }
+                Step::Undissected { .. } => None,
+            }),
+            Found::Ahead {
+                keys,
+                selectors,
+                range,
+                parent,
+                left,
+                ..
+            } => {
+                if range.start >= range.end || *left == 0 {
+                    return None;
+                }
+                *left -= 1;
+                let data = &packet.data[range.clone()];
+                let context = ProbeContext {
+                    parent: *parent,
+                    link_type: packet.link_type,
+                    keys,
+                };
+                let Some(index) = registry.find_index(selectors, data, context) else {
+                    *left = 0;
+                    return None;
+                };
+                let entry = &registry.entries()[index];
+                let offset = range.start;
+                let time = packet.timestamp;
+                let parsed = parse(entry, data, offset, time, keys, selectors, &mut 0);
+                *parent = Some(entry.protocol);
+                let place = Place {
+                    depth: 0,
+                    offset,
+                    len: data.len(),
+                    entry: index,
+                };
+                let error = parsed.next.as_ref().err().copied();
+                let later = parsed.fragment.unwrap_or(UNPLACED).offset != 0;
+                *range = match parsed.next {
+                    // Only a first fragment makes sense alone.
+                    Ok(Next::Fragment(_)) if later => 0..0,
+                    Ok(Next::Payload(p) | Next::Quote(p) | Next::Fragment(p)) => {
+                        offset + p.start..offset + p.end
+                    }
+                    Ok(Next::Done) | Err(_) => 0..0,
+                };
+                let whole = Buffer {
+                    data: packet.data,
+                    pieces: None,
+                    outer: None,
+                    depth: 0,
+                };
+                Some(layer(entry, &whole, place, error, packet))
+            }
+        }
+    }
+}
+
+impl Drop for Found<'_> {
+    fn drop(&mut self) {
+        if let Self::Ahead { keys, pool, .. } = self {
+            pool.push(recycle(std::mem::take(&mut keys.0)));
+        }
+    }
+}

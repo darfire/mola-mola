@@ -1,14 +1,18 @@
 //! The Internet Protocol, version 4.
 
 use mola_core::{
-    DissectError, FieldId, FieldList, FragmentKey, LayerContext, Layout, LinkType, Next,
-    NextProtocol, PacketDissector, Probe, ProbeContext, ProtocolId, Require, decode, fields,
+    Carries, DissectError, FieldId, FieldList, FragmentKey, LayerContext, Layout, LinkType, Next,
+    NextProtocol, OnLayer, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Require,
+    decode, fields,
 };
 
 use crate::{be16, ip};
 
 /// IPv4.
 pub const IPV4: ProtocolId = ProtocolId::new("ipv4");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(IPV4);
 
 fields! {
     /// Every field of IPv4.
@@ -58,6 +62,10 @@ impl PacketDissector for Ipv4 {
         IPV4
     }
 
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(ip::IP)])
+    }
+
     fn fields(&self) -> &'static [FieldId] {
         FIELDS
     }
@@ -91,6 +99,10 @@ impl PacketDissector for Ipv4 {
             next: NextProtocol::Number(9..10, ip::IP),
             fragments: &[],
         })
+    }
+
+    fn probes(&self) -> Probes {
+        Probes::Start
     }
 
     fn probe(&self, data: &[u8], context: ProbeContext<'_>) -> Probe {

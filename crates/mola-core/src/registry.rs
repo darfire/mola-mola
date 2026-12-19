@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::hash::FastMap;
-use crate::{FieldId, PacketDissector, Probe, ProbeContext, ProtocolId, Selector};
+use crate::{Carries, FieldId, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Selector};
 
 /// The dissectors an engine can use, and how to choose between them.
 #[derive(Clone, Default)]
@@ -19,6 +19,8 @@ pub(crate) struct Entry {
     pub fragment_timeout: Option<std::time::Duration>,
     pub endpoints: &'static [(FieldId, FieldId)],
     pub connection: Option<crate::Connections>,
+    pub probes: Probes,
+    pub carries: Option<&'static [Carries]>,
 }
 
 impl Registry {
@@ -72,6 +74,8 @@ impl Registry {
             protocol,
             endpoints,
             connection: dissector.connection(),
+            probes: dissector.probes(),
+            carries: dissector.carries(),
             fragment_timeout: dissector.fragment_timeout(),
             dissector: Arc::new(dissector),
             keys,
@@ -164,20 +168,69 @@ impl Registry {
         data: &[u8],
         context: ProbeContext<'_>,
     ) -> Option<&Entry> {
-        let bound = selectors.iter().find_map(|selector| {
-            let protocol = self.bindings.get(selector)?;
-            self.packet.iter().find(|e| e.protocol == *protocol)
-        });
-        bound.or_else(|| {
+        self.find_index(selectors, data, context)
+            .map(|index| &self.packet[index])
+    }
+
+    /// Like [`find`](Self::find), as an index into
+    /// [`entries`](Self::entries).
+    pub(crate) fn find_index(
+        &self,
+        selectors: &[Selector],
+        data: &[u8],
+        context: ProbeContext<'_>,
+    ) -> Option<usize> {
+        self.bound(selectors).or_else(|| {
             let mut best = (Probe::No, None);
-            for entry in &self.packet {
-                let probe = entry.dissector.probe(data, context);
-                if probe > best.0 {
-                    best = (probe, Some(entry));
+            for (index, entry) in self.packet.iter().enumerate() {
+                let look = match entry.probes {
+                    Probes::Never => false,
+                    Probes::Start => context.parent.is_none(),
+                    Probes::Anywhere => true,
+                };
+                if look {
+                    let probe = entry.dissector.probe(data, context);
+                    if probe > best.0 {
+                        best = (probe, Some(index));
+                    }
                 }
             }
             best.1
         })
+    }
+
+    /// The protocol that selectors alone lead to.
+    pub(crate) fn bound(&self, selectors: &[Selector]) -> Option<usize> {
+        selectors.iter().find_map(|selector| {
+            let protocol = self.bindings.get(selector)?;
+            self.index(*protocol)
+        })
+    }
+
+    /// Where a protocol is in [`entries`](Self::entries).
+    pub(crate) fn index(&self, protocol: ProtocolId) -> Option<usize> {
+        self.packet.iter().position(|e| e.protocol == protocol)
+    }
+
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.packet
+    }
+
+    /// The protocols that can come right after the one at `index`.
+    pub(crate) fn followers(&self, index: usize) -> Vec<usize> {
+        let all = 0..self.packet.len();
+        let Some(carries) = self.packet[index].carries else {
+            return all.collect();
+        };
+        let mut found: Vec<usize> = all
+            .filter(|i| self.packet[*i].probes == Probes::Anywhere)
+            .collect();
+        for (selector, protocol) in &self.bindings {
+            if carries.iter().any(|c| c.covers(*selector)) {
+                found.extend(self.index(*protocol));
+            }
+        }
+        found
     }
 }
 

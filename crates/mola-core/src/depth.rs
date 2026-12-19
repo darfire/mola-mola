@@ -131,6 +131,9 @@ impl Depth {
 }
 
 /// Selects traffic by its key fields.
+///
+/// Combine filters with [`and`](Self::and), [`or`](Self::or) and
+/// [`not`](Self::not).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Filter {
@@ -141,12 +144,41 @@ pub enum Filter {
     All(Vec<Filter>),
     /// At least one filter matches.
     Any(Vec<Filter>),
-    /// The filter does not match. Stays undecided, and so does not match either,
-    /// until the field it asks about has been seen.
+    /// The filter does not match. In a [`Mola`](crate::Mola) filter, this includes
+    /// packets without the field it asks about. In a [`Depth`] rule, it stays
+    /// undecided, and so does not match either, until that field has been seen.
     Not(Box<Filter>),
 }
 
 impl Filter {
+    /// Matches what both filters match.
+    pub fn and(self, other: Filter) -> Filter {
+        match self {
+            Self::All(mut filters) => {
+                filters.push(other);
+                Self::All(filters)
+            }
+            first => Self::All(vec![first, other]),
+        }
+    }
+
+    /// Matches what either filter matches.
+    pub fn or(self, other: Filter) -> Filter {
+        match self {
+            Self::Any(mut filters) => {
+                filters.push(other);
+                Self::Any(filters)
+            }
+            first => Self::Any(vec![first, other]),
+        }
+    }
+
+    /// Matches what this filter does not.
+    #[allow(clippy::should_implement_trait)] // Reads better, without an import.
+    pub fn not(self) -> Filter {
+        Self::Not(Box::new(self))
+    }
+
     /// Whether the traffic matches, or `None` if too little is known yet.
     pub fn matches(&self, keys: &Keys<'_>) -> Option<bool> {
         match self {

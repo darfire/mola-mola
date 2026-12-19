@@ -1,14 +1,17 @@
 //! IEEE 802.1Q VLAN tags, including stacked ones.
 
 use mola_core::{
-    DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next, NextProtocol,
-    PacketDissector, ProtocolId, decode, fields,
+    Carries, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next, NextProtocol,
+    OnLayer, PacketDissector, ProtocolId, decode, fields,
 };
 
 use crate::ethernet;
 
 /// A VLAN tag.
 pub const VLAN: ProtocolId = ProtocolId::new("vlan");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(VLAN);
 
 fields! {
     /// Every field of a VLAN tag.
@@ -38,6 +41,10 @@ pub struct Vlan;
 impl PacketDissector for Vlan {
     fn protocol(&self) -> ProtocolId {
         VLAN
+    }
+
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(crate::ethernet::ETHERNET)])
     }
 
     fn fields(&self) -> &'static [FieldId] {

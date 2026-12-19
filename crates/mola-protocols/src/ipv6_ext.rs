@@ -5,14 +5,17 @@ use std::ops::Range;
 use std::time::Duration;
 
 use mola_core::{
-    DissectError, FieldId, FieldList, FragmentKey, Keys, LayerContext, Next, PacketDissector,
-    ProtocolId, Value, decode, fields,
+    Carries, DissectError, FieldId, FieldList, FragmentKey, Keys, LayerContext, Next, OnLayer,
+    PacketDissector, ProtocolId, Value, decode, fields,
 };
 
 use crate::{be16, ip, ipv6};
 
 /// A hop-by-hop or destination options header.
 pub const IPV6_OPTIONS: ProtocolId = ProtocolId::new("ipv6_options");
+
+/// Happens for each such header.
+pub const OPTIONS_LAYER: OnLayer = OnLayer::new(IPV6_OPTIONS);
 
 fields! {
     /// Every field of an options header.
@@ -26,6 +29,9 @@ fields! {
 
 /// A routing header.
 pub const IPV6_ROUTING: ProtocolId = ProtocolId::new("ipv6_routing");
+
+/// Happens for each such header.
+pub const ROUTING_LAYER: OnLayer = OnLayer::new(IPV6_ROUTING);
 
 fields! {
     /// Every field of a routing header.
@@ -43,6 +49,9 @@ fields! {
 
 /// A fragment header.
 pub const IPV6_FRAGMENT: ProtocolId = ProtocolId::new("ipv6_fragment");
+
+/// Happens for each such header.
+pub const FRAGMENT_LAYER: OnLayer = OnLayer::new(IPV6_FRAGMENT);
 
 fields! {
     /// Every field of a fragment header.
@@ -105,6 +114,10 @@ impl PacketDissector for Ipv6Options {
         IPV6_OPTIONS
     }
 
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(crate::ip::IP)])
+    }
+
     fn fields(&self) -> &'static [FieldId] {
         OPTIONS_FIELDS
     }
@@ -133,6 +146,10 @@ impl PacketDissector for Ipv6Routing {
         IPV6_ROUTING
     }
 
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(crate::ip::IP)])
+    }
+
     fn fields(&self) -> &'static [FieldId] {
         ROUTING_FIELDS
     }
@@ -159,6 +176,10 @@ pub struct Ipv6Fragment;
 impl PacketDissector for Ipv6Fragment {
     fn protocol(&self) -> ProtocolId {
         IPV6_FRAGMENT
+    }
+
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(crate::ip::IP)])
     }
 
     fn fields(&self) -> &'static [FieldId] {

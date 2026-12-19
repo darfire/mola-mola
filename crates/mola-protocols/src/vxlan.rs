@@ -1,14 +1,17 @@
 //! VXLAN, which carries Ethernet frames over UDP.
 
 use mola_core::{
-    DissectError, FieldId, LayerContext, Layout, LinkType, Next, NextProtocol, PacketDissector,
-    ProtocolId, Require, Selector, decode, fields,
+    Carries, DissectError, FieldId, LayerContext, Layout, LinkType, Next, NextProtocol, OnLayer,
+    PacketDissector, ProtocolId, Require, Selector, decode, fields,
 };
 
 use crate::{ethernet, udp};
 
 /// VXLAN.
 pub const VXLAN: ProtocolId = ProtocolId::new("vxlan");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(VXLAN);
 
 fields! {
     /// Every field of VXLAN.
@@ -32,6 +35,10 @@ pub struct Vxlan;
 impl PacketDissector for Vxlan {
     fn protocol(&self) -> ProtocolId {
         VXLAN
+    }
+
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::LinkType(LinkType::ETHERNET)])
     }
 
     fn fields(&self) -> &'static [FieldId] {

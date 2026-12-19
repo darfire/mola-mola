@@ -3,12 +3,15 @@
 use crate::be16;
 
 use mola_core::{
-    DissectError, FieldId, FieldList, LayerContext, Next, PacketDissector, ProtocolId, decode,
-    fields,
+    Carries, DissectError, FieldId, FieldList, LayerContext, Next, OnLayer, PacketDissector,
+    ProtocolId, decode, fields,
 };
 
 /// ARP.
 pub const ARP: ProtocolId = ProtocolId::new("arp");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(ARP);
 
 fields! {
     /// Every field of ARP.
@@ -56,6 +59,10 @@ pub struct Arp;
 impl PacketDissector for Arp {
     fn protocol(&self) -> ProtocolId {
         ARP
+    }
+
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[])
     }
 
     fn fields(&self) -> &'static [FieldId] {
