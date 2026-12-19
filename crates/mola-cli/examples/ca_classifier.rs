@@ -5,13 +5,16 @@
 //! ```
 //!
 //! Only looks at TCP port 443, and drops each connection once its certificate was
-//! seen. TLS 1.3 and resumed sessions do not show one; those are only counted.
+//! seen. TLS 1.3 and resumed sessions do not show one. If another connection for
+//! the same server name did, its authority is assumed, and marked as such.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::process::ExitCode;
 
-use mola_core::{BuildError, Mola, Notice, Origin, Parallel, ProtocolEvent, Value};
+use mola_core::{
+    BuildError, CONNECTION_END, ConnectionId, Mola, Notice, Origin, Parallel, ProtocolEvent, Value,
+};
 use mola_io::ChunkReader;
 use mola_protocols::x509::{Certificate, Name};
 use mola_protocols::{flow_keys, registry, tcp, tls};
@@ -19,11 +22,20 @@ use mola_protocols::{flow_keys, registry, tcp, tls};
 /// What each worker finds.
 #[derive(Default)]
 struct Found {
-    /// Connections by server, its name and its authority.
-    servers: BTreeMap<(String, String, String), u64>,
-    /// Connections by authority.
-    authorities: BTreeMap<String, u64>,
-    handshakes: u64,
+    /// Handshakes whose certificate was not seen yet, until their connection ends.
+    open: HashMap<ConnectionId, Handshake>,
+    /// Connections that showed a certificate, by server, name and authority.
+    seen: BTreeMap<(String, String, String), u64>,
+    /// Connections that showed none, by server and name.
+    hidden: BTreeMap<(String, Option<String>), u64>,
+}
+
+#[derive(Default)]
+struct Handshake {
+    /// The server name that the client asked for.
+    name: Option<String>,
+    /// The server, once it accepted.
+    server: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -46,31 +58,51 @@ fn main() -> ExitCode {
 fn classifier(workers: usize) -> Result<Parallel<Found>, BuildError> {
     Mola::new(registry())
         .filter(tcp::port(443))
-        .on(tls::SERVER_HELLO, |found: &mut Found, hello| {
+        .on(tls::CLIENT_HELLO, |found: &mut Found, hello| {
+            if let Some(id) = hello.connection_id() {
+                let name = hello.value(tls::SERVER_NAME);
+                found.open.entry(id).or_default().name = name.map(|n| clean(&n.to_string()));
+            }
+        })
+        .on(tls::SERVER_HELLO, |found, hello| {
             // Not if it only asks for another client hello.
             if hello.value(tls::RANDOM) != Some(tls::RETRY_RANDOM[..].into()) {
-                found.handshakes += 1;
+                if let Some(connection) = hello.connection() {
+                    let handshake = found.open.entry(connection.id()).or_default();
+                    handshake.server = sender(hello);
+                }
             }
         })
         .on(tls::CERTIFICATE, certificate)
+        .on(CONNECTION_END, |found, end| {
+            let handshake = found.open.remove(&end.id).unwrap_or_default();
+            if let Some(server) = handshake.server {
+                *found.hidden.entry((server, handshake.name)).or_default() += 1;
+            }
+        })
         // Both sides of a connection go to the same worker. Other packets go to
         // none.
         .parallel(workers, flow_keys())?
         .distribute_only(tcp::port(443))
 }
 
+/// The server's address, if this is from the server.
+fn sender(event: &Notice<'_, ProtocolEvent<'_>>) -> Option<String> {
+    let Origin::Stream { direction, .. } = event.origin else {
+        return None;
+    };
+    let sender = event.connection()?.side(direction);
+    (sender.port() == Some(443)).then(|| sender.to_string())
+}
+
 fn certificate(found: &mut Found, event: &mut Notice<'_, ProtocolEvent<'_>>) {
-    let (Some(connection), Origin::Stream { direction, .. }) = (event.connection(), &event.origin)
-    else {
+    // The client can have one too.
+    let (Some(server), Some(id)) = (sender(event), event.connection_id()) else {
         return;
     };
-    let server = connection.side(*direction);
-    if server.port() != Some(443) {
-        // The client has a certificate too.
-        return;
-    }
     // Nothing else about this connection matters.
     event.skip_connection();
+    let name = found.open.remove(&id).and_then(|handshake| handshake.name);
     // The server's own comes first.
     let Some(Value::Bytes(der)) = event.value(tls::CERTIFICATE_DER) else {
         return;
@@ -80,16 +112,19 @@ fn certificate(found: &mut Found, event: &mut Notice<'_, ProtocolEvent<'_>>) {
         Some(c) => (show(&c.subject), authority(&c.issuer)),
         None => ("?".to_owned(), "unreadable certificate".to_owned()),
     };
-    *found.authorities.entry(authority.clone()).or_default() += 1;
-    let server = (server.to_string(), subject, authority);
-    *found.servers.entry(server).or_default() += 1;
+    let key = (server, name.unwrap_or(subject), authority);
+    *found.seen.entry(key).or_default() += 1;
+}
+
+/// Names from the network can hold anything, such as terminal commands.
+fn clean(name: &str) -> String {
+    name.replace(char::is_control, "?")
 }
 
 /// The organization, or the whole name if there is none.
 fn authority(name: &Name<'_>) -> String {
     match name.organization() {
-        // Anything could be in there.
-        Some(organization) => organization.replace(char::is_control, "?"),
+        Some(organization) => clean(&organization),
         None => show(name),
     }
 }
@@ -114,28 +149,51 @@ fn classify(file: &std::path::Path, workers: usize) -> Result<(), Box<dyn Error>
 
     let mut all = Found::default();
     for found in workers {
-        all.handshakes += found.handshakes;
-        for (server, count) in found.servers {
-            *all.servers.entry(server).or_default() += count;
+        for (key, count) in found.seen {
+            *all.seen.entry(key).or_default() += count;
         }
-        for (authority, count) in found.authorities {
-            *all.authorities.entry(authority).or_default() += count;
+        for (key, count) in found.hidden {
+            *all.hidden.entry(key).or_default() += count;
         }
     }
-    for ((server, subject, authority), count) in &all.servers {
-        println!("{server}  {subject}  issued by {authority}  ({count} connections)");
-    }
-    println!("\nConnections by authority:");
-    let mut ranked: Vec<_> = all.authorities.iter().collect();
-    ranked.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
-    for (authority, count) in &ranked {
-        println!("{count:>8}  {authority}");
-    }
-    let seen: u64 = all.authorities.values().sum();
-    let hidden = all.handshakes.saturating_sub(seen);
-    println!("{hidden:>8}  no certificate seen (TLS 1.3, a resumed session or lost packets)");
+    report(&all);
     match failure {
         Some(error) => Err(error.into()),
         None => Ok(()),
     }
+}
+
+fn report(all: &Found) {
+    let mut authorities: BTreeMap<&str, u64> = BTreeMap::new();
+    // How often each name was seen with each authority.
+    let mut known: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
+    for ((server, name, authority), count) in &all.seen {
+        println!("{count:>8}  {server}  {name}  {authority}");
+        *authorities.entry(authority).or_default() += count;
+        *known.entry(name).or_default().entry(authority).or_default() += count;
+    }
+    let (mut assumed, mut unknown) = (0, 0);
+    for ((server, name), count) in &all.hidden {
+        let shown = name.as_deref().unwrap_or("(no name)");
+        let seen = name.as_deref().and_then(|name| known.get(name));
+        match seen.and_then(|seen| seen.iter().max_by_key(|(_, count)| **count)) {
+            Some((authority, _)) => {
+                assumed += count;
+                println!("{count:>8}  {server}  {shown}  {authority} (assumed)");
+            }
+            None => {
+                unknown += count;
+                println!("{count:>8}  {server}  {shown}  unknown");
+            }
+        }
+    }
+    println!("\nConnections by authority, where a certificate was seen:");
+    let mut ranked: Vec<_> = authorities.into_iter().collect();
+    ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    for (authority, count) in ranked {
+        println!("{count:>8}  {authority}");
+    }
+    println!("\nConnections that showed none (TLS 1.3, a resumed session or lost packets):");
+    println!("{assumed:>8}  assumed, from others with the same server name");
+    println!("{unknown:>8}  unknown");
 }
