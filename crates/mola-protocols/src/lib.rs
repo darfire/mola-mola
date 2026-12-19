@@ -12,6 +12,7 @@ pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_ext;
 pub mod tcp;
+pub mod tls;
 pub mod udp;
 pub mod vlan;
 pub mod vxlan;
@@ -97,7 +98,9 @@ pub fn registry() -> Registry {
         .register(udp::Udp)
         .bind(ip::protocol(17), udp::UDP)
         .register(vxlan::Vxlan)
-        .bind(vxlan::selector(), vxlan::VXLAN);
+        .bind(vxlan::selector(), vxlan::VXLAN)
+        .register_stream(tls::Tls)
+        .bind(tcp::service(443), tls::TLS);
     registry
 }
 

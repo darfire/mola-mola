@@ -67,6 +67,32 @@ pub(crate) struct Room {
 const MAX_SPARE: usize = 256;
 
 impl Room {
+    /// Adds to a buffer. Returns whether there was room.
+    fn append(&mut self, buffer: &mut Vec<u8>, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if buffer.len() + bytes.len() > self.per_direction || self.held + bytes.len() > self.total {
+            return false;
+        }
+        if buffer.capacity() == 0 {
+            *buffer = self.spare.pop().unwrap_or_default();
+        }
+        self.held += bytes.len();
+        buffer.extend_from_slice(bytes);
+        true
+    }
+
+    /// Takes away the first `len` bytes of a buffer.
+    fn remove(&mut self, buffer: &mut Vec<u8>, len: usize) {
+        if len == buffer.len() {
+            self.give_back(std::mem::take(buffer));
+        } else {
+            self.held -= len;
+            buffer.drain(..len);
+        }
+    }
+
     fn give_back(&mut self, mut buffer: Vec<u8>) {
         self.held -= buffer.len();
         if buffer.capacity() > 0 && self.spare.len() < MAX_SPARE {
@@ -107,9 +133,18 @@ impl fmt::Debug for Conversation {
 struct Side {
     /// The start of a message that is not complete.
     left: Vec<u8>,
+    kept: Kept,
     /// How many more bytes nobody needs.
     skip: u64,
     done: bool,
+}
+
+/// Parts of one message that a dissector collects.
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    pub bytes: Vec<u8>,
+    /// Where they came from in the stream, from the first to the last.
+    pub place: Range<u64>,
 }
 
 fn index(direction: Direction) -> usize {
@@ -210,54 +245,11 @@ impl Conversation {
                 bytes,
             });
         };
-        let mut context = StreamContext {
-            declared: protocol.events(),
-            wanted,
-            direction,
-            offset: 0,
-            data: &[],
-            emit: &mut emit,
-            stopped: &mut stopped,
-        };
-        match found {
+        let (offset, bytes) = match found {
             StreamOut::Data { offset, bytes, .. } => {
                 let skipped = side.skip.min(bytes.len() as u64);
                 side.skip -= skipped;
-                let bytes = &bytes[skipped as usize..];
-                let offset = offset + skipped;
-                if bytes.is_empty() {
-                    return true;
-                }
-                let alive = if side.left.is_empty() {
-                    match read(&mut *self.dissector, &mut context, bytes, offset) {
-                        Some(used) => {
-                            side.keep(&bytes[used.min(bytes.len())..], room) && {
-                                side.skip = (used - used.min(bytes.len())) as u64;
-                                true
-                            }
-                        }
-                        None => false,
-                    }
-                } else {
-                    let start = offset - side.left.len() as u64;
-                    side.keep(bytes, room) && {
-                        let mut left = std::mem::take(&mut side.left);
-                        let used = read(&mut *self.dissector, &mut context, &left, start);
-                        if let Some(used) = used {
-                            let gone = used.min(left.len());
-                            side.skip = (used - gone) as u64;
-                            left.drain(..gone);
-                            room.held -= gone;
-                        }
-                        // Nothing is kept for a connection that is between messages.
-                        match left.is_empty() {
-                            true => room.give_back(left),
-                            false => side.left = left,
-                        }
-                        used.is_some()
-                    }
-                };
-                alive && !stopped
+                (offset + skipped, &bytes[skipped as usize..])
             }
             StreamOut::Gap { len, .. } => {
                 let skipped = side.skip.min(len);
@@ -265,20 +257,56 @@ impl Conversation {
                 if skipped == len {
                     return true;
                 }
+                let lost = side.left.len() as u64 + len - skipped;
                 side.clear(room);
-                if self.dissector.gap(direction, len - skipped) == Resync::GiveUp {
-                    side.done = true;
-                }
-                self.sides.iter().any(|side| !side.done)
+                side.done = self.dissector.gap(direction, lost) == Resync::GiveUp;
+                return self.sides.iter().any(|side| !side.done);
             }
-            StreamOut::End { offset, .. } => {
-                side.clear(room);
-                side.done = true;
-                context.offset = offset;
-                self.dissector.end(&mut context);
-                !stopped && self.sides.iter().any(|side| !side.done)
-            }
+            StreamOut::End { offset, .. } => (offset, &[][..]),
+        };
+        let mut context = StreamContext {
+            declared: protocol.events(),
+            wanted,
+            direction,
+            offset,
+            data: &[],
+            kept: &mut side.kept,
+            room,
+            emit: &mut emit,
+            stopped: &mut stopped,
+        };
+        if matches!(found, StreamOut::End { .. }) {
+            self.dissector.end(&mut context);
+            side.clear(room);
+            side.done = true;
+            return !stopped && self.sides.iter().any(|side| !side.done);
         }
+        let (left, skip) = (&mut side.left, &mut side.skip);
+        let alive = if bytes.is_empty() {
+            true
+        } else if left.is_empty() {
+            match read(&mut *self.dissector, &mut context, bytes, offset) {
+                Some(used) => {
+                    let gone = used.min(bytes.len());
+                    *skip = (used - gone) as u64;
+                    context.room.append(left, &bytes[gone..])
+                }
+                None => false,
+            }
+        } else {
+            let start = offset - left.len() as u64;
+            context.room.append(left, bytes)
+                && match read(&mut *self.dissector, &mut context, left, start) {
+                    Some(used) => {
+                        let gone = used.min(left.len());
+                        *skip = (used - gone) as u64;
+                        context.room.remove(left, gone);
+                        true
+                    }
+                    None => false,
+                }
+        };
+        alive && !stopped
     }
 }
 
@@ -292,13 +320,14 @@ fn read(
 ) -> Option<usize> {
     let mut at = 0;
     while at < bytes.len() {
-        // Only for this call.
         let mut context = StreamContext {
             declared: context.declared,
             wanted: context.wanted,
             direction: context.direction,
             offset: offset + at as u64,
             data: &bytes[at..],
+            kept: context.kept,
+            room: context.room,
             emit: context.emit,
             stopped: context.stopped,
         };
@@ -312,25 +341,24 @@ fn read(
 }
 
 impl Side {
-    /// Keeps the start of a message. Returns whether there was room.
-    fn keep(&mut self, bytes: &[u8], room: &mut Room) -> bool {
-        if bytes.is_empty() {
-            return true;
-        }
-        let len = self.left.len() + bytes.len();
-        if len > room.per_direction || room.held + bytes.len() > room.total {
-            return false;
-        }
-        if self.left.capacity() == 0 {
-            self.left = room.spare.pop().unwrap_or_default();
-        }
-        room.held += bytes.len();
-        self.left.extend_from_slice(bytes);
-        true
-    }
-
     fn clear(&mut self, room: &mut Room) {
         room.give_back(std::mem::take(&mut self.left));
+        self.kept.clear(room);
         self.skip = 0;
+    }
+}
+
+impl Kept {
+    /// Returns whether there was room.
+    pub fn add(&mut self, bytes: &[u8], place: Range<u64>, room: &mut Room) -> bool {
+        if self.bytes.is_empty() {
+            self.place = place.clone();
+        }
+        self.place.end = place.end;
+        room.append(&mut self.bytes, bytes)
+    }
+
+    pub fn clear(&mut self, room: &mut Room) {
+        room.give_back(std::mem::take(&mut self.bytes));
     }
 }

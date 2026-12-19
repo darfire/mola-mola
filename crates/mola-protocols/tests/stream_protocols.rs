@@ -22,11 +22,7 @@ const JOINED: EventId = EventId::new(NOTES, "joined");
 
 struct Notes;
 
-#[derive(Default)]
-struct Reader {
-    parts: Vec<u8>,
-    start: u64,
-}
+struct Reader;
 
 impl StreamProtocol for Notes {
     fn protocol(&self) -> ProtocolId {
@@ -49,7 +45,7 @@ impl StreamProtocol for Notes {
     }
 
     fn open(&self) -> Box<dyn StreamDissector> {
-        Box::<Reader>::default()
+        Box::new(Reader)
     }
 
     fn parse_fields(&self, event: EventId, data: &[u8], list: &mut FieldList<'_>) {
@@ -76,22 +72,16 @@ impl StreamDissector for Reader {
             context.event(LARGE, 0..2);
             return Ok(2 + len);
         }
-        let Some(text) = rest.get(..len) else {
+        if rest.len() < len {
             return Ok(0);
-        };
+        }
         match kind {
             b'n' => context.event(NOTE, 0..2 + len),
-            b'p' => {
-                if self.parts.is_empty() {
-                    self.start = context.offset();
-                }
-                self.parts.extend(text);
-            }
+            b'p' | b'j' if !context.keep(2..2 + len) => context.clear_kept(),
+            b'p' => {}
             b'j' => {
-                self.parts.extend(text);
-                let end = context.offset() + 2 + len as u64;
-                context.event_from(JOINED, &self.parts, self.start..end);
-                self.parts.clear();
+                context.event_kept(JOINED);
+                context.clear_kept();
             }
             b'q' => context.stop(),
             _ => return Err(DissectError::Invalid("no such message")),
@@ -99,9 +89,11 @@ impl StreamDissector for Reader {
         Ok(2 + len)
     }
 
-    fn gap(&mut self, direction: Direction, _len: u64) -> Resync {
+    fn gap(&mut self, direction: Direction, len: u64) -> Resync {
         match direction {
-            Direction::FromInitiator => Resync::Continue,
+            // Everything after the first message, the lost bytes included.
+            Direction::FromInitiator if len >= 14 => Resync::Continue,
+            Direction::FromInitiator => panic!("{len} bytes"),
             Direction::FromResponder => Resync::GiveUp,
         }
     }
@@ -179,7 +171,10 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
         event.id.name(),
         place.start,
         place.end,
-        String::from_utf8_lossy(event.bytes.get(2..).unwrap_or_default()),
+        match event.id == JOINED {
+            true => String::from_utf8_lossy(event.bytes),
+            false => String::from_utf8_lossy(&event.bytes[2..]),
+        },
     ));
 }
 
@@ -330,7 +325,7 @@ fn messages_can_be_put_together() {
     ]);
     assert_eq!(
         found,
-        ["1 client note 0..3 x", "3 client joined 3..15 abcd"]
+        ["1 client note 0..3 x", "3 client joined 5..15 ..abcd"]
     );
 }
 
@@ -486,7 +481,7 @@ fn stream_fields_cannot_have_a_fixed_position() {
             &[]
         }
         fn open(&self) -> Box<dyn StreamDissector> {
-            Box::<Reader>::default()
+            Box::new(Reader)
         }
     }
     Registry::new().register_stream(Fixed);

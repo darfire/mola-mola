@@ -2,6 +2,7 @@ use std::fmt;
 use std::ops::Range;
 use std::time::Duration;
 
+use crate::messages::{Kept, Room};
 use crate::{EventId, Field, FieldId, Keys, LinkType, ProtocolId, Timestamp, Value};
 
 /// A key that leads to the protocol of a payload.
@@ -535,9 +536,10 @@ pub trait StreamDissector: Send {
     fn data(&mut self, data: &[u8], context: &mut StreamContext<'_>)
     -> Result<usize, DissectError>;
 
-    /// Reports `len` missing bytes, after which the next data comes. An incomplete
-    /// message before them is lost. Missing bytes that were to be skipped anyway
-    /// are not reported.
+    /// Reports that bytes went missing. The next data comes `len` bytes after the
+    /// last message that was read: an incomplete one after it is lost too, as is
+    /// what was [kept](StreamContext::keep). Missing bytes that were to be skipped
+    /// anyway are not reported.
     fn gap(&mut self, _direction: Direction, _len: u64) -> Resync {
         Resync::GiveUp
     }
@@ -556,6 +558,8 @@ pub struct StreamContext<'a> {
     pub(crate) direction: Direction,
     pub(crate) offset: u64,
     pub(crate) data: &'a [u8],
+    pub(crate) kept: &'a mut Kept,
+    pub(crate) room: &'a mut Room,
     pub(crate) emit: &'a mut Emit<'a>,
     pub(crate) stopped: &'a mut bool,
 }
@@ -580,23 +584,52 @@ impl StreamContext<'_> {
     /// Reports an event about some of the data. Does nothing if nobody wants it, or
     /// if the range does not fit.
     pub fn event(&mut self, event: EventId, range: Range<usize>) {
-        let data = self.data;
-        if let Some(bytes) = data.get(range.clone()) {
-            let place = self.offset + range.start as u64..self.offset + range.end as u64;
-            self.event_from(event, bytes, place);
+        self.check(event);
+        let place = self.place(range.clone());
+        if let (true, Some(bytes)) = (self.wants(event), self.data.get(range)) {
+            (self.emit)(event, bytes, place);
         }
     }
 
-    /// Reports an event about bytes that the dissector put together itself, from
-    /// somewhere within `place` in this side's stream.
-    pub fn event_from(&mut self, event: EventId, bytes: &[u8], place: Range<u64>) {
+    /// Copies some of the data, after what was kept from this side before, for a
+    /// message that comes in separate parts. Returns whether there was room: the
+    /// [limits](crate::ConnectionLimits::stream_buffer) apply.
+    #[must_use]
+    pub fn keep(&mut self, range: Range<usize>) -> bool {
+        let Some(bytes) = self.data.get(range.clone()) else {
+            return false;
+        };
+        let place = self.place(range);
+        self.kept.add(bytes, place, self.room)
+    }
+
+    /// What was kept from this side.
+    pub fn kept(&self) -> &[u8] {
+        &self.kept.bytes
+    }
+
+    /// Reports an event about everything that was kept from this side.
+    pub fn event_kept(&mut self, event: EventId) {
+        self.check(event);
+        if self.wants(event) {
+            (self.emit)(event, &self.kept.bytes, self.kept.place.clone());
+        }
+    }
+
+    /// Forgets what was kept from this side.
+    pub fn clear_kept(&mut self) {
+        self.kept.clear(self.room);
+    }
+
+    fn place(&self, range: Range<usize>) -> Range<u64> {
+        self.offset + range.start as u64..self.offset + range.end as u64
+    }
+
+    fn check(&self, event: EventId) {
         debug_assert!(
             self.declared.contains(&event),
             "`{event}` is not a listed event"
         );
-        if self.wants(event) {
-            (self.emit)(event, bytes, place);
-        }
     }
 
     /// Says that nothing more of interest comes in this connection, from either
