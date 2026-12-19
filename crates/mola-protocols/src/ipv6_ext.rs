@@ -2,6 +2,7 @@
 
 use std::net::IpAddr;
 use std::ops::Range;
+use std::time::Duration;
 
 use mola_core::{
     DissectError, FieldId, FieldList, FragmentKey, Keys, LayerContext, Next, PacketDissector,
@@ -162,6 +163,11 @@ impl PacketDissector for Ipv6Fragment {
 
     fn fields(&self) -> &'static [FieldId] {
         FRAGMENT_FIELDS
+    }
+
+    /// As RFC 8200 says.
+    fn fragment_timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(60))
     }
 
     fn parse_frame(

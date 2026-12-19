@@ -13,12 +13,20 @@ pub struct ReassemblyLimits {
     pub memory: usize,
     /// Incomplete payloads at once. 1024 by default.
     pub payloads: usize,
-    /// How long to wait for missing pieces, in capture time. 30 seconds by
-    /// default, as in Linux.
-    pub timeout: Duration,
+    /// How long to wait for missing pieces, in capture time, for every
+    /// protocol. By default, each protocol's own
+    /// [`fragment_timeout`](crate::PacketDissector::fragment_timeout), or
+    /// [`DEFAULT_TIMEOUT`](Self::DEFAULT_TIMEOUT) for those without one.
+    pub timeout: Option<Duration>,
     /// The largest payload put back together. 65535 bytes by default, the most
     /// that IPv4 and IPv6 can split up.
     pub max_payload: usize,
+}
+
+impl ReassemblyLimits {
+    /// The wait for protocols that do not say: 30 seconds, as Linux has for
+    /// IPv4.
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 }
 
 impl Default for ReassemblyLimits {
@@ -26,7 +34,7 @@ impl Default for ReassemblyLimits {
         Self {
             memory: 4 << 20,
             payloads: 1024,
-            timeout: Duration::from_secs(30),
+            timeout: None,
             max_payload: 65535,
         }
     }
@@ -58,10 +66,10 @@ type Id = (ProtocolId, FragmentKey);
 pub(crate) struct Reassembler {
     limits: ReassemblyLimits,
     open: HashMap<Id, Box<Assembly>>,
-    /// Open payloads in the order they started, for timeouts and eviction.
-    /// Entries whose serial number no longer matches are left over from
-    /// payloads that are gone, and are skipped.
-    order: VecDeque<(Id, u64)>,
+    /// Open payloads in the order they started, one queue per timeout, for
+    /// timeouts and eviction. Entries whose serial number no longer matches
+    /// are left over from payloads that are gone, and are skipped.
+    order: Vec<(Duration, VecDeque<(Id, u64)>)>,
     /// Emptied assemblies, kept to avoid allocating. Boxed, so that handing
     /// one out and taking it back moves a pointer rather than the whole thing.
     #[allow(clippy::vec_box)]
@@ -99,6 +107,8 @@ pub(crate) struct Arrival<'a> {
     /// Where the bytes are in their packet.
     pub packet_offset: usize,
     pub timestamp: Option<Timestamp>,
+    /// How long to wait for the rest, if this piece starts a payload.
+    pub timeout: Duration,
 }
 
 /// Most emptied assemblies kept for reuse.
@@ -109,7 +119,7 @@ impl Reassembler {
         Self {
             limits,
             open: HashMap::new(),
-            order: VecDeque::new(),
+            order: Vec::new(),
             spare: Vec::new(),
             held: 0,
             serial: 0,
@@ -138,22 +148,24 @@ impl Reassembler {
     pub fn expire(&mut self, now: Timestamp, discard: &mut impl FnMut(Discard)) {
         let now = self.now.map_or(now, |seen| seen.max(now));
         self.now = Some(now);
-        let timeout = i64::try_from(self.limits.timeout.as_nanos()).unwrap_or(i64::MAX);
-        while let Some(&(id, serial)) = self.order.front() {
-            match self.open.get(&id) {
-                Some(assembly) if assembly.serial == serial => {
-                    // Payloads without capture times never time out.
-                    let Some(seen) = assembly.first_seen else {
-                        return;
-                    };
-                    if now.as_nanos().saturating_sub(seen.as_nanos()) <= timeout {
-                        return;
+        for queue in 0..self.order.len() {
+            let timeout = i64::try_from(self.order[queue].0.as_nanos()).unwrap_or(i64::MAX);
+            while let Some(&(id, serial)) = self.order[queue].1.front() {
+                match self.open.get(&id) {
+                    Some(assembly) if assembly.serial == serial => {
+                        // Payloads without capture times never time out.
+                        let Some(seen) = assembly.first_seen else {
+                            break;
+                        };
+                        if now.as_nanos().saturating_sub(seen.as_nanos()) <= timeout {
+                            break;
+                        }
+                        self.order[queue].1.pop_front();
+                        self.give_up(&id, DiscardReason::Timeout, discard);
                     }
-                    self.order.pop_front();
-                    self.give_up(&id, DiscardReason::Timeout, discard);
-                }
-                _ => {
-                    self.order.pop_front();
+                    _ => {
+                        self.order[queue].1.pop_front();
+                    }
                 }
             }
         }
@@ -263,32 +275,53 @@ impl Reassembler {
         assembly.first_seen = arrival.timestamp;
         assembly.first_packet = arrival.packet;
         self.open.insert(id, assembly);
-        self.order.push_back((id, self.serial));
+        let timeout = self.limits.timeout.unwrap_or(arrival.timeout);
+        let queue = match self.order.iter().position(|(t, _)| *t == timeout) {
+            Some(queue) => queue,
+            None => {
+                self.order.push((timeout, VecDeque::new()));
+                self.order.len() - 1
+            }
+        };
+        self.order[queue].1.push_back((id, self.serial));
         // Left-over entries pile up behind a payload that never times out.
-        if self.order.len() > 2 * self.open.len() + 16 {
+        let queued: usize = self.order.iter().map(|(_, q)| q.len()).sum();
+        if queued > 2 * self.open.len() + 16 {
             let open = &self.open;
-            self.order
-                .retain(|(id, serial)| open.get(id).is_some_and(|a| a.serial == *serial));
+            for (_, queue) in &mut self.order {
+                queue.retain(|(id, serial)| open.get(id).is_some_and(|a| a.serial == *serial));
+            }
         }
     }
 
     /// Gives up on the oldest payload other than `keep`. Returns whether there
     /// was one.
     fn evict_oldest(&mut self, keep: &Id, discard: &mut impl FnMut(Discard)) -> bool {
-        let mut index = 0;
-        while let Some(&(id, serial)) = self.order.get(index) {
-            let live = self.open.get(&id).is_some_and(|a| a.serial == serial);
-            if !live {
-                self.order.remove(index);
-            } else if id == *keep {
-                index += 1;
-            } else {
-                self.order.remove(index);
-                self.give_up(&id, DiscardReason::Evicted, discard);
-                return true;
+        // The oldest is the live one with the lowest serial number, at or near
+        // the front of some queue.
+        let mut oldest: Option<(u64, usize, usize)> = None;
+        for (q, (_, queue)) in self.order.iter_mut().enumerate() {
+            let mut index = 0;
+            while let Some(&(id, serial)) = queue.get(index) {
+                let live = self.open.get(&id).is_some_and(|a| a.serial == serial);
+                if !live {
+                    queue.remove(index);
+                } else if id == *keep {
+                    index += 1;
+                } else {
+                    if oldest.is_none_or(|(s, _, _)| serial < s) {
+                        oldest = Some((serial, q, index));
+                    }
+                    break;
+                }
             }
         }
-        false
+        let Some((_, q, index)) = oldest else {
+            return false;
+        };
+        let (id, _) = self.order[q].1.remove(index).expect("found above");
+        self.give_up(&id, DiscardReason::Evicted, discard);
+        true
     }
 
     fn give_up(&mut self, id: &Id, reason: DiscardReason, discard: &mut impl FnMut(Discard)) {
@@ -355,6 +388,7 @@ mod tests {
             packet: seconds as u64,
             packet_offset: 0,
             timestamp: Some(Timestamp::from_nanos(seconds * 1_000_000_000)),
+            timeout: ReassemblyLimits::DEFAULT_TIMEOUT,
         }
     }
 
@@ -362,7 +396,7 @@ mod tests {
         ReassemblyLimits {
             memory: 100,
             payloads: 2,
-            timeout: Duration::from_secs(5),
+            timeout: Some(Duration::from_secs(5)),
             max_payload: 60,
         }
     }
@@ -472,6 +506,27 @@ mod tests {
         assert!(feed(&mut reassembler, &late).0.is_empty());
         let stats = reassembler.stats();
         assert_eq!((stats.open, stats.timed_out), (3, 1));
+    }
+
+    #[test]
+    fn each_protocol_waits_as_long_as_it_says() {
+        let mut reassembler = Reassembler::new(ReassemblyLimits {
+            timeout: None,
+            payloads: 10,
+            ..limits()
+        });
+        let patient = Arrival {
+            timeout: Duration::from_secs(60),
+            ..arrival(1, 0, true, b"a", 0)
+        };
+        let quick = arrival(2, 0, true, b"b", 1);
+        let later = arrival(3, 0, true, b"c", 40);
+        let (_, discarded) = feed(&mut reassembler, &[patient, quick, later]);
+        // The quick one expired behind the patient one, which still waits.
+        assert_eq!(discarded, [DiscardReason::Timeout]);
+        assert_eq!(reassembler.stats().open, 2);
+        let (_, discarded) = feed(&mut reassembler, &[arrival(4, 0, true, b"d", 61)]);
+        assert_eq!(discarded, [DiscardReason::Timeout]);
     }
 
     #[test]

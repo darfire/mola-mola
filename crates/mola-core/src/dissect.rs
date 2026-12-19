@@ -1,5 +1,6 @@
 use std::fmt;
 use std::ops::Range;
+use std::time::Duration;
 
 use crate::{Field, FieldId, Keys, Level, LinkType, ProtocolId, Timestamp, Value};
 
@@ -177,6 +178,12 @@ pub trait PacketDissector: Send + Sync {
     /// `data` can be anything but empty. There is no need to check ranges,
     /// though: fields that do not fit are left out.
     fn parse_fields(&self, _data: &[u8], _list: &mut FieldList<'_>) {}
+
+    /// How long to wait for the missing pieces of a payload that this protocol
+    /// split up, if its standard says.
+    fn fragment_timeout(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// What a dissector knows about the one layer it is working on, and where it

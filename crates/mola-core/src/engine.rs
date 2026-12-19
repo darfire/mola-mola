@@ -230,6 +230,7 @@ impl Engine {
                 return None;
             };
             let protocol = entry.protocol;
+            let fragment_timeout = entry.fragment_timeout;
             let dissector = &*entry.dissector;
             let level = self.depth.level(protocol, keys);
             if level == Level::Skip {
@@ -313,6 +314,7 @@ impl Engine {
                 protocol,
                 fragment,
                 quoted,
+                fragment_timeout,
                 sink,
             ) {
                 None => continue,
@@ -337,6 +339,7 @@ impl Engine {
         protocol: ProtocolId,
         fragment: Fragment,
         quoted: bool,
+        timeout: Option<std::time::Duration>,
         sink: &mut impl FnMut(Event<'_>),
     ) -> Option<Option<(Box<Assembly>, ProtocolId)>> {
         let reassembler = match &mut self.reassembler {
@@ -368,6 +371,7 @@ impl Engine {
             packet: at.packet,
             packet_offset: range.start,
             timestamp: at.timestamp,
+            timeout: timeout.unwrap_or(ReassemblyLimits::DEFAULT_TIMEOUT),
         };
         let assembly = reassembler.add(arrival, &mut |discard| {
             sink(discarded(at.packet, at.timestamp, discard));

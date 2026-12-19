@@ -300,10 +300,40 @@ fn missing_fragments_time_out() {
 }
 
 #[test]
+fn ipv6_waits_longer_than_ipv4() {
+    let v4 = v4_fragments(7, &datagram(), &[16]).remove(0);
+    let v6 = v6_fragments(7, &datagram(), &[24]).remove(0);
+    let timed_out = |seconds: i64| {
+        let mut engine = engine();
+        for (data, link_type) in [(&v4, LinkType::IPV4), (&v6, LinkType::IPV6)] {
+            let packet = Packet {
+                number: 1,
+                timestamp: Some(Timestamp::from_nanos(0)),
+                link_type,
+                interface: 0,
+                original_len: data.len() as u32,
+                data,
+            };
+            engine.process(&packet, |_| {});
+        }
+        let mut gone = Vec::new();
+        let now = Timestamp::from_nanos(seconds * 1_000_000_000);
+        engine.tick(now, |e| {
+            if let EventKind::Discarded(discard) = e.kind {
+                gone.push(discard.protocol.name());
+            }
+        });
+        gone
+    };
+    assert_eq!(timed_out(31), ["ipv4"]);
+    assert_eq!(timed_out(61), ["ipv4", "ipv6_fragment"]);
+}
+
+#[test]
 fn limits_are_settings() {
     let limits = ReassemblyLimits {
         payloads: 1,
-        timeout: Duration::from_secs(1),
+        timeout: Some(Duration::from_secs(1)),
         ..ReassemblyLimits::default()
     };
     let a = v4_fragments(7, &datagram(), &[16]);

@@ -16,6 +16,7 @@ pub(crate) struct Entry {
     pub protocol: ProtocolId,
     pub dissector: Arc<dyn PacketDissector>,
     pub keys: &'static [FieldId],
+    pub fragment_timeout: Option<std::time::Duration>,
 }
 
 impl Registry {
@@ -58,6 +59,7 @@ impl Registry {
         }
         let entry = Entry {
             protocol,
+            fragment_timeout: dissector.fragment_timeout(),
             dissector: Arc::new(dissector),
             keys,
         };
