@@ -4,6 +4,8 @@
 //! shorthands for filters.
 
 pub mod arp;
+pub mod dhcp;
+pub mod dhcpv6;
 pub mod dns;
 pub mod ethernet;
 pub mod grpc;
@@ -132,6 +134,13 @@ pub fn registry() -> Registry {
         .register_stream(dns::Dns)
         .bind(udp::service(53), dns::DNS)
         .bind(tcp::service(53), dns::DNS)
+        .register(dhcp::Dhcp)
+        .bind(udp::service(67), dhcp::DHCP)
+        .bind(udp::service(68), dhcp::DHCP)
+        .register(dhcpv6::Dhcpv6)
+        .bind(udp::service(546), dhcpv6::DHCPV6)
+        .bind(udp::service(547), dhcpv6::DHCPV6)
+        .bind(dhcpv6::relayed(), dhcpv6::DHCPV6)
         .register_stream(tls::Tls::new())
         .bind(tcp::service(443), tls::TLS)
         .register_stream(http::Http)

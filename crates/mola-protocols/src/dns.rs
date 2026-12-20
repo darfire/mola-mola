@@ -194,7 +194,7 @@ fn read_name(message: &[u8], start: usize) -> Option<String> {
 }
 
 /// Where the name at `at` ends. Does not look at what it refers to.
-fn name_end(message: &[u8], mut at: usize) -> Option<usize> {
+pub(crate) fn name_end(message: &[u8], mut at: usize) -> Option<usize> {
     loop {
         let len = *message.get(at)?;
         at += 1;
