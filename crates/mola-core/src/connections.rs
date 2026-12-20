@@ -529,6 +529,12 @@ impl Tracker {
                 let Some(last) = flow.facts.last_seen else {
                     break;
                 };
+                // Its last packet came after it was queued, and those behind it were
+                // queued later still: none can be silent too long yet.
+                let recent = |at: Timestamp| now.as_nanos().saturating_sub(at.as_nanos()) <= idle;
+                if flow.queued_at.is_some_and(recent) {
+                    break;
+                }
                 if now.as_nanos().saturating_sub(last.as_nanos()) > idle {
                     self.queues[queue].1.pop_front();
                     if let Some(flow) = self.remove(&id) {
