@@ -404,3 +404,31 @@ fn only_as_much_as_is_wanted() {
         .on(tls::STREAM_DATA, log_data);
     assert!(run(builder, &recording, 1400).0.is_empty());
 }
+
+/// Every request of a browser, usually.
+#[test]
+fn http2_inside() {
+    let recording = recording(include_str!("data/http2_tls.txt"));
+    let builder = knowing(&recording.keys)
+        .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
+        .on(http::REQUEST, |log: &mut Log, request| {
+            let target = request.value(http::TARGET).unwrap();
+            log.push(format!("{} {target}", request.path()));
+        });
+    let (found, stats) = run(builder, &recording, 1400);
+    assert_eq!(stats.errors, []);
+    let paths = [
+        "/first",
+        "/large",
+        "/echo",
+        "/none",
+        "/trailers",
+        "/a?b=c%20d",
+        "/reset",
+        "/first",
+    ];
+    let expected = (0..).zip(paths);
+    let expected =
+        expected.map(|(i, path)| format!("tcp > tls > http2[{}] > http {path}", 2 * i + 1));
+    assert_eq!(found, expected.collect::<Vec<_>>());
+}

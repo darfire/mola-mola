@@ -4,6 +4,7 @@
 use std::fmt;
 use std::ops::Range;
 
+use crate::dissect::reports;
 use crate::parallel::big_endian;
 use crate::registry::Registry;
 use crate::{EventId, FieldId, Filter, Keys, NextProtocol, Probes, ProtocolId, Value};
@@ -127,12 +128,7 @@ impl Plan {
             .collect();
         let connections = needs.connections;
         // Events of protocols in streams take the streams.
-        let in_streams = |event: &EventId| {
-            registry
-                .streams()
-                .iter()
-                .any(|d| d.events().contains(event))
-        };
+        let in_streams = |event: &EventId| registry.streams().iter().any(|d| reports(&**d, *event));
         let inside =
             needs.unrecognized || !needs.inner.is_empty() || needs.events.iter().any(in_streams);
         let streams = inside || !needs.streams.is_empty();

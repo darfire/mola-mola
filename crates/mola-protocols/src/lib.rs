@@ -6,9 +6,9 @@
 pub mod arp;
 pub mod dns;
 pub mod ethernet;
-#[allow(dead_code)] // Until HTTP/2 uses it.
 mod hpack;
 pub mod http;
+pub mod http2;
 pub mod icmp;
 pub mod icmpv6;
 pub mod ip;
@@ -114,7 +114,8 @@ pub fn registry() -> Registry {
         .register_stream(tls::Tls::new())
         .bind(tcp::service(443), tls::TLS)
         .register_stream(http::Http)
-        .bind(tcp::service(80), http::HTTP);
+        .bind(tcp::service(80), http::HTTP)
+        .register_stream(http2::Http2);
     registry
 }
 

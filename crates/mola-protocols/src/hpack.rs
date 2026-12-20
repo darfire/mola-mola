@@ -10,6 +10,9 @@ const DEFAULT_TABLE: usize = 4096;
 /// How much of a table is kept, whatever its sender says. Browsers use this much.
 const MAX_TABLE: usize = 64 << 10;
 
+/// The largest buffers to keep for the next block.
+const MAX_SPARE: usize = 4096;
+
 /// What each entry counts for besides its name and value.
 const OVERHEAD: usize = 32;
 
@@ -128,12 +131,14 @@ impl Decoder {
                 }
             }
         }
+        self.name.shrink_to(MAX_SPARE);
+        self.value.shrink_to(MAX_SPARE);
         Ok(left.is_some())
     }
 
-    /// About how much memory the table takes.
+    /// About how much memory it takes.
     pub fn memory(&self) -> usize {
-        self.size
+        self.size + self.name.capacity() + self.value.capacity()
     }
 
     /// Makes room for this much, or as much as there can be.
@@ -423,7 +428,7 @@ mod tests {
     /// Reads a block, and checks its headers and the size of the table after it.
     fn check(decoder: &mut Decoder, hex: &str, expected: &[&str], size: usize) {
         assert_eq!(read(decoder, &bytes(hex)).unwrap(), expected, "{hex}");
-        assert_eq!(decoder.memory(), size, "{hex}");
+        assert_eq!(decoder.size, size, "{hex}");
     }
 
     // The examples of RFC 7541, appendix C.
@@ -662,9 +667,9 @@ mod tests {
         read(&mut decoder, &bytes("3fff ffff ff07")).unwrap();
         for _ in 0..200 {
             decoder.decode(&large(1000), 0, |_| {}).unwrap();
-            assert!(decoder.memory() <= MAX_TABLE);
+            assert!(decoder.size <= MAX_TABLE);
         }
         decoder.decode(&large(MAX_TABLE), 0, |_| {}).unwrap();
-        assert_eq!(decoder.memory(), 0);
+        assert_eq!(decoder.size, 0);
     }
 }

@@ -1,4 +1,5 @@
-//! The Hypertext Transfer Protocol, versions 1.0 and 1.1.
+//! The Hypertext Transfer Protocol, versions 1.0 and 1.1. [HTTP/2](crate::http2)
+//! reports the same events, except those that only make sense here.
 //!
 //! [`REQUEST`] and [`RESPONSE`] happen once the head of a message is there: its
 //! first line and its headers. Its body, if it has one, then comes in pieces, as
@@ -78,7 +79,7 @@ fields! {
     pub const METHOD = FieldId::new(HTTP, "method", decode::text);
     /// What a request is about: usually a path and query. The host is in a header.
     pub const TARGET = FieldId::new(HTTP, "target", decode::text);
-    /// The version that the sender speaks: `1.0` or `1.1`.
+    /// The version that the sender speaks: `1.0`, `1.1` or `2`.
     pub const VERSION = FieldId::new(HTTP, "version", decode::text);
     /// How it went, such as 200 if well.
     pub const STATUS = FieldId::new(HTTP, "status", decimal);
@@ -267,9 +268,9 @@ fn trimmed(data: &[u8], mut range: Range<usize>) -> Range<usize> {
 
 /// The names and values of headers, up to the empty line. Leaves out lines that are
 /// not headers.
-struct Headers<'a> {
-    data: &'a [u8],
-    at: usize,
+pub(crate) struct Headers<'a> {
+    pub data: &'a [u8],
+    pub at: usize,
 }
 
 impl Iterator for Headers<'_> {
@@ -327,7 +328,7 @@ struct StatusLine {
 }
 
 /// A character that methods can have.
-fn is_token(byte: u8) -> bool {
+pub(crate) fn is_token(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 

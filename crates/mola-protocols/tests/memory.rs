@@ -11,7 +11,7 @@ use mola_core::{
     Builder, CONNECTION_PACKET, Capture, CaptureStats, Captured, LinkType, Mola, Packet,
     PacketBlock, Stats, Timestamp,
 };
-use mola_protocols::{flow_keys, http, registry, tcp};
+use mola_protocols::{flow_keys, http, http2, registry, tcp};
 
 #[path = "common/veil.rs"]
 mod veil;
@@ -189,6 +189,29 @@ const FLOODS: &[(&str, Flood)] = &[
         packet[22..24].copy_from_slice(&veil::PORT.to_be_bytes());
         packet
     }),
+    ("http2 streams", |i| {
+        // Each packet opens as many as fit, with headers that all go into the table.
+        let (connection, n) = (i / 40, i % 40);
+        let mut data = Vec::new();
+        for stream in n * 20..(n + 1) * 20 {
+            let path = format!("{stream:040}");
+            let block = [b"\x82\x44\x28", path.as_bytes()].concat();
+            data.extend([0, 0, block.len() as u8, 1, 4]);
+            data.extend((2 * stream as u32 + 1).to_be_bytes());
+            data.extend(block);
+        }
+        let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        let seq = match n {
+            0 => 1,
+            _ => 1 + preface.len() as u64 + n * data.len() as u64,
+        };
+        if n == 0 {
+            data.splice(0..0, *preface);
+        }
+        let mut packet = segment(connection, seq, ACK, &data);
+        packet[22..24].copy_from_slice(&9000u16.to_be_bytes());
+        packet
+    }),
     ("heads that grow", |i| {
         let (connection, n) = (i / 40, i % 40);
         match n {
@@ -281,6 +304,9 @@ fn with_secrets(mut registry: mola_core::Registry) -> Builder<()> {
 /// How many connections were.
 static DECRYPTED: AtomicUsize = AtomicUsize::new(0);
 
+/// How many requests were in HTTP/2.
+static HTTP2: AtomicUsize = AtomicUsize::new(0);
+
 fn builder(limit: usize) -> Builder<()> {
     let mut registry = registry();
     veil::register(&mut registry);
@@ -288,7 +314,12 @@ fn builder(limit: usize) -> Builder<()> {
         .on(veil::OPENED, |_, opened| opened.read_as(http::HTTP))
         .on(CONNECTION_PACKET, |(), _| {})
         .on(tcp::STREAM_DATA, |_, _| {})
-        .on(http::REQUEST, |_, _| {})
+        .on(http::REQUEST, |_, request| {
+            if request.path().contains(http2::HTTP2) {
+                HTTP2.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+        .on(http2::STREAM_START, |_, stream| stream.read_as(http::HTTP))
         .defragment()
         .memory(limit)
 }
@@ -334,6 +365,7 @@ fn the_limit_holds() {
         let rest = 3 * MB;
         assert!(several <= limit + rest, "{name}: {several} of {limit}");
     }
+    assert!(HTTP2.load(Ordering::Relaxed) > 1000);
     let decrypted = DECRYPTED.load(Ordering::Relaxed);
     assert_eq!(decrypted > 1000, cfg!(feature = "decrypt"), "{decrypted}");
 }
