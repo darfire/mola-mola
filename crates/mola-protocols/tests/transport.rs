@@ -256,16 +256,16 @@ fn icmp_errors_quote_the_packet_at_fault() {
     let run = |kind, code| run_on(V4, &error(kind, code));
     let detail = |kind, code, id| layers(&run(kind, code))[1].value(id).map(Value::into_owned);
 
-    assert_eq!(names(&run(11, 0)), ["ipv4", "icmp", "ipv4", "udp"]);
+    assert_eq!(names(&run(11, 0)), ["ipv4", "icmp"]);
+    assert_eq!(detail(11, 0, icmp::QUOTE), Some(quote[..].into()));
     assert_eq!(detail(3, 4, icmp::MTU), Some(1500u16.into()));
     assert_eq!(detail(3, 3, icmp::MTU), None);
     assert_eq!(detail(12, 0, icmp::POINTER), Some(10u8.into()));
     let gateway = IpAddr::from(Ipv4Addr::new(10, 0, 5, 0xdc));
     assert_eq!(detail(5, 1, icmp::GATEWAY), Some(gateway.into()));
 
-    // A filter on the port covers errors about it.
-    assert!(passes(udp::port(55), V4, &error(3, 3)));
-    assert!(!passes(udp::port(54), V4, &error(3, 3)));
+    // A filter does not look inside the quote.
+    assert!(!passes(udp::port(55), V4, &error(3, 3)));
 }
 
 #[test]
@@ -274,10 +274,11 @@ fn extensions_after_a_quote_are_not_part_of_it() {
     let mut message = vec![11, 0, 0, 0, 0, quote.len() as u8 / 4, 0, 0];
     message.extend(&quote);
     message.extend([0x20, 0, 0, 0]);
-    // Claims more than was quoted, as the original did.
-    message[8 + 3] = 200;
     let events = run_on(V4, &v4(1, &message));
-    assert_eq!(events.last(), Some(&no_dissector(56, 4)));
+    assert_eq!(
+        layers(&events)[1].value(icmp::QUOTE),
+        Some(quote[..].into())
+    );
 }
 
 #[test]
@@ -291,10 +292,15 @@ fn icmpv6_messages() {
     assert_eq!(layers(&extended)[1].value(icmpv6::SEQ), Some(9u8.into()));
 
     let mut too_big = vec![2, 0, 0, 0, 0, 0, 5, 0];
-    too_big.extend(v6(6, &segment(0x10, &[], b"")));
+    let quote = v6(6, &segment(0x10, &[], b""));
+    too_big.extend(&quote);
     let too_big = run(&too_big);
-    assert_eq!(names(&too_big), ["ipv6", "icmpv6", "ipv6", "tcp"]);
+    assert_eq!(names(&too_big), ["ipv6", "icmpv6"]);
     assert_eq!(layers(&too_big)[1].value(icmpv6::MTU), Some(1280u16.into()));
+    assert_eq!(
+        layers(&too_big)[1].value(icmpv6::QUOTE),
+        Some(quote[..].into())
+    );
 
     // An unknown option, then the link-layer address of the sender.
     let mut solicitation = vec![135, 0, 0, 0, 0, 0, 0, 0];

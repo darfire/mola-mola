@@ -463,7 +463,7 @@ fn layers_found_on_demand_agree() {
         (whole(&good), "ipv4 tcp"),
         (whole(&wrong), "ipv4 tcp!"),
         (whole(&header), "ipv4!"),
-        (whole(&quote), "ipv4 icmp ipv4 tcp"),
+        (whole(&quote), "ipv4 icmp"),
         (whole(&first), "ipv4 tcp"),
         (cut, "ipv4 tcp"),
     ] {

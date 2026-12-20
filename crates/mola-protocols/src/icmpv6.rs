@@ -1,7 +1,7 @@
 //! The Internet Control Message Protocol for IPv6, with neighbor discovery.
 //!
-//! As in [`crate::icmp`], error messages quote a packet, which shows up as
-//! further layers.
+//! As in [`crate::icmp`], error messages quote a packet, as the [`QUOTE`] field,
+//! which is not analyzed further.
 //!
 //! Machines learn much from it that DHCP and ARP tell them for IPv4:
 //!
@@ -32,7 +32,7 @@ use mola_core::{
     PacketDissector, ProtocolId, Value, decode, fields,
 };
 
-use crate::{be16, checksum, dns, icmp, ip, names};
+use crate::{be16, checksum, dns, icmp, names};
 
 /// ICMP for IPv6.
 pub const ICMPV6: ProtocolId = ProtocolId::new("icmpv6");
@@ -116,6 +116,8 @@ fields! {
     pub const MTU = FieldId::new(ICMPV6, "mtu", decode::unsigned);
     /// Offset of the byte at fault, in a parameter problem.
     pub const POINTER = FieldId::new(ICMPV6, "pointer", decode::unsigned);
+    /// The start of the packet that an error is about, as it was sent.
+    pub const QUOTE = FieldId::new(ICMPV6, "quote", decode::bytes);
     /// The address that a neighbor message is about, or the better next hop in a
     /// redirect.
     pub const TARGET = FieldId::new(ICMPV6, "target", decode::ip);
@@ -279,7 +281,8 @@ impl PacketDissector for Icmpv6 {
     }
 
     fn carries(&self) -> Option<&'static [Carries]> {
-        Some(&[Carries::Numbers(ip::IP)])
+        // Not even in errors: see `QUOTE`.
+        Some(&[])
     }
 
     fn fields(&self) -> &'static [FieldId] {
@@ -319,13 +322,7 @@ impl PacketDissector for Icmpv6 {
         if let Some(event) = event {
             context.event(event, 0..data.len());
         }
-        let quoted_units = match data[0] {
-            kind::UNREACHABLE | kind::TIME_EXCEEDED => data[4],
-            kind::PACKET_TOO_BIG | kind::PARAMETER_PROBLEM => 0,
-            _ => return Ok(Next::Done),
-        };
-        context.select(ip::protocol(41));
-        Ok(icmp::quote(data, usize::from(quoted_units) * 8))
+        Ok(Next::Done)
     }
 
     fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {
@@ -336,9 +333,26 @@ impl PacketDissector for Icmpv6 {
             list.add(REASON, 1..2);
         }
         match kind {
-            kind::UNREACHABLE | kind::TIME_EXCEEDED => return,
-            kind::PACKET_TOO_BIG => return list.add(MTU, 4..8),
-            kind::PARAMETER_PROBLEM => return list.add(POINTER, 4..8),
+            kind::UNREACHABLE | kind::TIME_EXCEEDED => {
+                // How long the quote is, in units of eight bytes, if extensions follow it.
+                let units = data.get(4).map_or(0, |units| usize::from(*units));
+                if let Some(range) = icmp::quote(data, units * 8) {
+                    list.add(QUOTE, range);
+                }
+                return;
+            }
+            kind::PACKET_TOO_BIG | kind::PARAMETER_PROBLEM => {
+                let field = if kind == kind::PACKET_TOO_BIG {
+                    MTU
+                } else {
+                    POINTER
+                };
+                list.add(field, 4..8);
+                if let Some(range) = icmp::quote(data, 0) {
+                    list.add(QUOTE, range);
+                }
+                return;
+            }
             128 | 129 => {
                 list.add(ID, 4..6);
                 list.add(SEQ, 6..8);

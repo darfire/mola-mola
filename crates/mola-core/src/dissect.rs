@@ -64,9 +64,6 @@ pub enum Next {
     /// [`LayerContext::fragment`], which says where the piece belongs.
     /// Returned directly, the piece is treated as one that cannot be put back.
     Fragment(Range<usize>),
-    /// Like `Payload`, but a copy of part of another packet, such as the one an
-    /// ICMP error is about. Fragments in it are never put together.
-    Quote(Range<usize>),
 }
 
 /// Where a piece of a payload that was split up on the way belongs. See
@@ -422,7 +419,7 @@ impl<'p> LayerContext<'_, 'p> {
     /// Reports one of the protocol's [events](PacketDissector::events), about
     /// these bytes, as a range of those given to the dissector. Can be called
     /// several times, also for the same event. Does nothing if nobody wants it,
-    /// if the range does not fit, or in a [quote](Next::Quote).
+    /// if the range does not fit.
     pub fn event(&mut self, event: EventId, range: Range<usize>) {
         debug_assert!(
             self.declared_events.contains(&event),
@@ -455,8 +452,7 @@ impl<'p> LayerContext<'_, 'p> {
 
     /// Whether the application wants [only what has no wrong
     /// checksum](crate::Builder::verify_checksums). If so, return
-    /// [`DissectError::BadChecksum`] for a layer whose checksum is certainly wrong. Never so
-    /// in a [quote](Next::Quote).
+    /// [`DissectError::BadChecksum`] for a layer whose checksum is certainly wrong.
     pub fn verifies_checksums(&self) -> bool {
         self.verify
     }

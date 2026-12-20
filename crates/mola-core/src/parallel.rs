@@ -1628,7 +1628,7 @@ impl<'r, H> Distributor<'r, H> {
                 }
             }
             let payload = match result {
-                Ok(Next::Payload(payload) | Next::Quote(payload)) => payload,
+                Ok(Next::Payload(payload)) => payload,
                 Ok(Next::Fragment(payload)) => {
                     let Some(Fragment { key, offset, .. }) = fragment else {
                         break;

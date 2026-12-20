@@ -319,9 +319,9 @@ fn an_icmp_error_does_not_ask_again() {
     let error = [&[3, 3, 0, 0, 0, 0, 0, 0][..], &quoted].concat();
     let error = ipv4(1, true, &error);
     assert_eq!(analyze(BOTH, std::slice::from_ref(&error)), []);
-    // Its layer is still there.
+    // The query is only a field of the error.
     let events = run_on(LinkType::IPV4, &error);
-    assert_eq!(names(&events), ["ipv4", "icmp", "ipv4", "udp", "dns"]);
+    assert_eq!(names(&events), ["ipv4", "icmp"]);
 }
 
 #[test]

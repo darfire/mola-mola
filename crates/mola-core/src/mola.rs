@@ -744,8 +744,6 @@ impl<S> Walk<'_, S> {
             Some(_) => 0,
         };
         let mut verifiable = buffer.verifiable;
-        // Inside a copy of another packet, which must not change any state.
-        let mut quoted = false;
         loop {
             // 1. Is there anything left, and may it have another layer?
             if range.is_empty() {
@@ -798,11 +796,7 @@ impl<S> Walk<'_, S> {
             let live = &mut *self.live;
             let offset = range.start;
             let events = live.events.len();
-            // What a copy of a packet says did not happen again.
-            let wanted: &[EventId] = match quoted {
-                true => &[],
-                false => &self.setup.wanted[index],
-            };
+            let wanted: &[EventId] = &self.setup.wanted[index];
             let parsed = parse(
                 entry,
                 layer_data,
@@ -811,7 +805,7 @@ impl<S> Walk<'_, S> {
                 keys,
                 &mut live.selectors,
                 (&mut missing, &mut verifiable),
-                plan.verify && !quoted,
+                plan.verify,
                 (wanted, &mut live.events),
             );
             let events = events..live.events.len();
@@ -838,7 +832,7 @@ impl<S> Walk<'_, S> {
                 }
                 _ => None,
             };
-            let track = (plan.track[index] && !quoted && parsed.next.is_ok()).then(|| Track {
+            let track = (plan.track[index] && parsed.next.is_ok()).then(|| Track {
                 signal: parsed.signal,
                 segment: match (&parsed.next, parsed.segment) {
                     (Ok(Next::Payload(payload)), Some(segment)) if plan.streams => {
@@ -871,10 +865,6 @@ impl<S> Walk<'_, S> {
             // 7. Move on to what it carries.
             let (payload, fragment) = match parsed.next {
                 Ok(Next::Payload(payload)) => (payload, None),
-                Ok(Next::Quote(payload)) => {
-                    quoted = true;
-                    (payload, None)
-                }
                 Ok(Next::Fragment(payload)) => (payload, Some(parsed.fragment)),
                 Ok(Next::Done) | Err(_) => break,
             };
@@ -888,7 +878,7 @@ impl<S> Walk<'_, S> {
             // again, on the whole payload.
             if let Some(fragment) = fragment {
                 let mut fragment = fragment.unwrap_or(UNPLACED);
-                if quoted || missing > 0 {
+                if missing > 0 {
                     fragment.key = None;
                 }
                 let around = Buffer {
@@ -1239,9 +1229,7 @@ fn parse<'d>(
     );
     // Dissectors can come from outside this crate, so check the range.
     let next = match next {
-        Ok(Next::Payload(p) | Next::Quote(p) | Next::Fragment(p))
-            if data.get(p.clone()).is_none() =>
-        {
+        Ok(Next::Payload(p) | Next::Fragment(p)) if data.get(p.clone()).is_none() => {
             Err(DissectError::Truncated)
         }
         next => next,
@@ -1732,7 +1720,6 @@ impl PacketEvent<'_> {
                     missing: (self.packet.original_len as usize)
                         .saturating_sub(self.packet.data.len()),
                     verifiable: true,
-                    quoted: false,
                     parent: None,
                     left: MAX_LAYERS,
                 }
@@ -1768,10 +1755,9 @@ enum Found<'a> {
         pool: &'a mut Vec<Vec<Key<'static>>>,
         selectors: &'a mut Vec<Selector>,
         range: Range<usize>,
-        /// These three as in `Walk::run`.
+        /// These two as in `Walk::run`.
         missing: usize,
         verifiable: bool,
-        quoted: bool,
         parent: Option<ProtocolId>,
         left: usize,
     },
@@ -1805,7 +1791,6 @@ impl<'a> Layers<'a> {
                 range,
                 missing,
                 verifiable,
-                quoted,
                 parent,
                 left,
                 ..
@@ -1835,7 +1820,7 @@ impl<'a> Layers<'a> {
                     keys,
                     selectors,
                     (missing, verifiable),
-                    self.plan.verify && !*quoted,
+                    self.plan.verify,
                     none,
                 );
                 *parent = Some(entry.protocol);
@@ -1846,7 +1831,6 @@ impl<'a> Layers<'a> {
                     entry: index,
                 };
                 let error = parsed.next.as_ref().err().copied();
-                *quoted |= matches!(parsed.next, Ok(Next::Quote(_)));
                 // The rest of the payload is elsewhere.
                 *verifiable &= !matches!(parsed.next, Ok(Next::Fragment(_)));
                 let later = parsed.fragment.unwrap_or(UNPLACED).offset != 0;
@@ -1854,9 +1838,7 @@ impl<'a> Layers<'a> {
                     _ if self.plan.stop[index] => 0..0,
                     // Only a first fragment makes sense alone.
                     Ok(Next::Fragment(_)) if later => 0..0,
-                    Ok(Next::Payload(p) | Next::Quote(p) | Next::Fragment(p)) => {
-                        offset + p.start..offset + p.end
-                    }
+                    Ok(Next::Payload(p) | Next::Fragment(p)) => offset + p.start..offset + p.end,
                     Ok(Next::Done) | Err(_) => 0..0,
                 };
                 let whole = Buffer {

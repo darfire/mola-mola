@@ -1,11 +1,11 @@
 //! The Internet Control Message Protocol, for IPv4.
 //!
-//! An error message quotes the start of the packet that caused it, which shows
-//! up as further layers. A [`Filter`](mola_core::Filter) sees those too, so
-//! that one on an address or port also covers the errors about it. Quotes are
-//! often cut short, so errors in those layers are normal.
+//! An error message quotes the start of the packet that caused it, as the [`QUOTE`]
+//! field. The quote is only a copy, often cut short, so it is not analyzed further:
+//! it changes no connection, stream or reassembly, and a
+//! [`Filter`](mola_core::Filter) does not look inside.
 //!
-//! There is an event for each common kind of message. Those in quotes do not count:
+//! There is an event for each common kind of message:
 //!
 //! ```
 //! use mola_core::Mola;
@@ -24,7 +24,7 @@ use mola_core::{
     PacketDissector, ProtocolId, Value, decode, fields,
 };
 
-use crate::{checksum, ip, names};
+use crate::{checksum, names};
 
 /// ICMP for IPv4.
 pub const ICMP: ProtocolId = ProtocolId::new("icmp");
@@ -96,6 +96,8 @@ fields! {
     pub const ROUTER = FieldId::new(ICMP, "router", decode::ip);
     /// For how many seconds those can be used.
     pub const ROUTER_LIFETIME = FieldId::new(ICMP, "router_lifetime", decode::unsigned);
+    /// The start of the packet that an error is about, as it was sent.
+    pub const QUOTE = FieldId::new(ICMP, "quote", decode::bytes);
     /// What follows the header, if it has no other fields. Not there in error messages.
     pub const DATA = FieldId::new(ICMP, "data", decode::bytes).detail();
 }
@@ -172,7 +174,8 @@ impl PacketDissector for Icmp {
     }
 
     fn carries(&self) -> Option<&'static [Carries]> {
-        Some(&[Carries::Numbers(ip::IP)])
+        // Not even in errors: see `QUOTE`.
+        Some(&[])
     }
 
     fn fields(&self) -> &'static [FieldId] {
@@ -204,13 +207,7 @@ impl PacketDissector for Icmp {
         if let Some(event) = event {
             context.event(event, 0..data.len());
         }
-        let quoted_words = match data[0] {
-            kind::UNREACHABLE | kind::TIME_EXCEEDED | kind::PARAMETER_PROBLEM => data[5],
-            kind::SOURCE_QUENCH | kind::REDIRECT => 0,
-            _ => return Ok(Next::Done),
-        };
-        context.select(ip::protocol(4));
-        Ok(quote(data, usize::from(quoted_words) * 4))
+        Ok(Next::Done)
     }
 
     fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {
@@ -237,11 +234,18 @@ impl PacketDissector for Icmp {
             _ => {}
         }
         match kind {
-            kind::UNREACHABLE
-            | kind::SOURCE_QUENCH
-            | kind::REDIRECT
-            | kind::TIME_EXCEEDED
-            | kind::PARAMETER_PROBLEM => {}
+            kind::UNREACHABLE | kind::TIME_EXCEEDED | kind::PARAMETER_PROBLEM => {
+                // How long the quote is, in words, if extensions follow it.
+                let words = data.get(5).map_or(0, |words| usize::from(*words));
+                if let Some(range) = quote(data, words * 4) {
+                    list.add(QUOTE, range);
+                }
+            }
+            kind::SOURCE_QUENCH | kind::REDIRECT => {
+                if let Some(range) = quote(data, 0) {
+                    list.add(QUOTE, range);
+                }
+            }
             kind::TIMESTAMP_REQUEST | kind::TIMESTAMP_REPLY => {
                 list.add(ORIGINATE_TIME, 8..12);
                 list.add(RECEIVE_TIME, 12..16);
@@ -265,13 +269,12 @@ impl PacketDissector for Icmp {
     }
 }
 
-/// The quoted packet in an error message. `len` is zero if the message does not
-/// say where the quote ends and extensions begin. A quote is only a copy, so a
-/// fragment in it is not put together with others.
-pub(crate) fn quote(data: &[u8], len: usize) -> Next {
+/// Where the quoted packet is in an error message, if anything is there. `len` is zero
+/// if the message does not say where the quote ends and extensions begin.
+pub(crate) fn quote(data: &[u8], len: usize) -> Option<Range<usize>> {
     let end = match len {
         0 => data.len(),
         len => data.len().min(HEADER + len),
     };
-    Next::Quote(HEADER..end)
+    (end > HEADER).then_some(HEADER..end)
 }
