@@ -1,6 +1,6 @@
 //! Events that protocols declare, and being done with a connection.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use mola_core::*;
 use mola_protocols::{ethernet, registry, tcp, udp};
@@ -12,8 +12,11 @@ const NAME: FieldId = FieldId::new(CHAT, "name", decode::unsigned).at(0..1);
 const HELLO: EventId = EventId::new(CHAT, "hello");
 const BYE: EventId = EventId::new(CHAT, "bye");
 
-/// How often the dissector did work that only serves `BYE`.
-static BYE_WORK: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// How often the dissector did work that only serves `BYE`. Other tests run at the
+    /// same time, in threads of their own.
+    static BYE_WORK: Cell<usize> = const { Cell::new(0) };
+}
 
 struct Chat;
 
@@ -43,7 +46,7 @@ impl PacketDissector for Chat {
             match byte {
                 b'H' => context.event(HELLO, at..at + 1),
                 b'B' if context.wants(BYE) => {
-                    BYE_WORK.fetch_add(1, Ordering::Relaxed);
+                    BYE_WORK.set(BYE_WORK.get() + 1);
                     context.event(BYE, at..at + 1);
                 }
                 _ => {}
@@ -118,9 +121,9 @@ fn protocols_report_their_own_events() {
         })
         .build(Log::new())
         .unwrap();
-    let before = BYE_WORK.load(Ordering::Relaxed);
+    let before = BYE_WORK.get();
     run(&mut mola, &[udp(1, &[9, b'H', b'B', b'H']), udp(1, &[8])]);
-    assert_eq!(BYE_WORK.load(Ordering::Relaxed), before, "nobody wants it");
+    assert_eq!(BYE_WORK.get(), before, "nobody wants it");
     // 14 bytes of Ethernet, 20 of IPv4 and 8 of UDP come first.
     assert_eq!(
         mola.finish(),
