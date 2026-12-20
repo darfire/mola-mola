@@ -69,7 +69,7 @@ pub(crate) struct Room {
 const MAX_SPARE: usize = 256;
 
 impl Room {
-    fn count_error(&mut self, index: usize) {
+    pub fn count_error(&mut self, index: usize) {
         if self.errors.len() <= index {
             self.errors.resize(index + 1, 0);
         }
@@ -292,6 +292,7 @@ impl Conversation {
             kept: &mut side.kept,
             room,
             emit: &mut emit,
+            index: self.index,
             stopped: &mut stopped,
         };
         if matches!(found, StreamOut::End { .. }) {
@@ -354,6 +355,7 @@ fn read(
             kept: context.kept,
             room: context.room,
             emit: context.emit,
+            index: context.index,
             stopped: context.stopped,
         };
         let used = dissector.data(&bytes[at..], &mut context).ok()?;

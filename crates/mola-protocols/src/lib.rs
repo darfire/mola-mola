@@ -6,6 +6,7 @@
 pub mod arp;
 pub mod dns;
 pub mod ethernet;
+pub mod http;
 pub mod icmp;
 pub mod icmpv6;
 pub mod ip;
@@ -107,7 +108,9 @@ pub fn registry() -> Registry {
         .bind(udp::service(53), dns::DNS)
         .bind(tcp::service(53), dns::DNS)
         .register_stream(tls::Tls)
-        .bind(tcp::service(443), tls::TLS);
+        .bind(tcp::service(443), tls::TLS)
+        .register_stream(http::Http)
+        .bind(tcp::service(80), http::HTTP);
     registry
 }
 

@@ -565,6 +565,8 @@ pub struct StreamContext<'a> {
     pub(crate) kept: &'a mut Kept,
     pub(crate) room: &'a mut Room,
     pub(crate) emit: &'a mut Emit<'a>,
+    /// The protocol's place among the registered ones.
+    pub(crate) index: usize,
     pub(crate) stopped: &'a mut bool,
 }
 
@@ -634,6 +636,12 @@ impl StreamContext<'_> {
             self.declared.contains(&event),
             "`{event}` is not a listed event"
         );
+    }
+
+    /// Counts a malformed message, for a dissector that goes on looking for the next
+    /// one. Returning an error counts too, but ends it for this connection.
+    pub fn malformed(&mut self) {
+        self.room.count_error(self.index);
     }
 
     /// Says that nothing more of interest comes in this connection, from either
