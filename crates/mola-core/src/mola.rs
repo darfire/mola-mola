@@ -1226,6 +1226,8 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 callback(state, &mut at.notice(of, what));
             }
         }
+        // What else was noticed is only counted.
+        Out::Stream(..) => {}
     }
 }
 

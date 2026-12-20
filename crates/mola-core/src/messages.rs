@@ -173,6 +173,12 @@ impl Follower {
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
     ) {
+        if !matches!(
+            found,
+            StreamOut::Data { .. } | StreamOut::Gap { .. } | StreamOut::End { .. }
+        ) {
+            return;
+        }
         if let (Self::Undecided(hint), StreamOut::Data { bytes, .. }) = (&*self, &found) {
             *self = match choose(protocols, *hint, bytes) {
                 Some(index) => Self::Following(Box::new(Conversation {
@@ -230,7 +236,10 @@ impl Conversation {
         let (protocol, wanted) = &protocols.list[self.index];
         let (StreamOut::Data { direction, .. }
         | StreamOut::Gap { direction, .. }
-        | StreamOut::End { direction, .. }) = found;
+        | StreamOut::End { direction, .. }) = found
+        else {
+            return true;
+        };
         let side = &mut self.sides[index(direction)];
         if side.done {
             return true;
@@ -263,6 +272,7 @@ impl Conversation {
                 return self.sides.iter().any(|side| !side.done);
             }
             StreamOut::End { offset, .. } => (offset, &[][..]),
+            _ => return true,
         };
         let mut context = StreamContext {
             declared: protocol.events(),
