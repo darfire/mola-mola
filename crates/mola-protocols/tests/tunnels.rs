@@ -240,3 +240,25 @@ fn a_panic_in_a_callback_is_caught() {
     let found = run(builder, 80, &parts, 1400).0;
     assert_eq!(found[3..], ["26 unrecognized hi", "on purpose"]);
 }
+
+/// How the bytes are divided is up to the network.
+#[test]
+fn a_guess_waits_for_enough() {
+    let parts = [Client(CONNECT), Server(YES), Client(HELLO), Server(ANSWER)];
+    for size in [1, 2, 3, 1400] {
+        let (found, stats) = run(guessing(), 80, &parts, size);
+        assert_eq!(found[3..], ["<26 tls.record", ">19 tls.record"], "{size}");
+        assert_eq!(stats.connections.buffered_bytes, 0);
+    }
+    // Like the start of a request, until it is not.
+    let parts = [
+        Client(CONNECT),
+        Server(YES),
+        Client(b"P"),
+        Client(b"O"),
+        Client(b"NG"),
+    ];
+    let (found, stats) = run(guessing(), 80, &parts, 1400);
+    assert_eq!(found[3..], ["26 unrecognized PONG"]);
+    assert_eq!(stats.connections.buffered_bytes, 0);
+}

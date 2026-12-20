@@ -169,8 +169,12 @@ impl StreamProtocol for Http {
     fn probe(&self, data: &[u8]) -> Probe {
         let method = data.split(|byte| *byte == b' ').next().unwrap_or(data);
         let request = data.len() > method.len() && METHODS.contains(&method);
-        match request || data.starts_with(RESPONSE_START) {
-            true => Probe::Likely,
+        if request || data.starts_with(RESPONSE_START) {
+            return Probe::Likely;
+        }
+        let begun = METHODS.iter().any(|method| method.starts_with(data));
+        match begun || RESPONSE_START.starts_with(data) {
+            true => Probe::TooShort,
             false => Probe::No,
         }
     }

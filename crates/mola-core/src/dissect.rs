@@ -121,6 +121,9 @@ impl fmt::Debug for FragmentKey {
 pub enum Probe {
     /// It does not.
     No,
+    /// There is too little to tell, but this could be the start of it. A stream is then
+    /// judged again with more. For packets it is the same as `No`.
+    TooShort,
     /// It could.
     Maybe,
     /// It almost certainly does.

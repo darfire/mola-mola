@@ -116,18 +116,13 @@ fn run_in(builder: Builder<Log>, parts: &[Part], size: usize) -> (Log, Stats) {
     (mola.finish(), stats)
 }
 
-/// For segments that are too short to guess by.
-fn told<S>(builder: Builder<S>) -> Builder<S> {
-    builder.on(CONNECTION_START, |_, start| start.read_as(http2::HTTP2))
-}
-
 /// Runs it in segments of several sizes, which must not matter.
 fn run(builder: impl Fn() -> Builder<Log>, parts: &[Part]) -> Log {
     let (found, stats) = run_in(builder(), parts, 1400);
     assert_eq!(stats.errors, []);
     assert_eq!(stats.connections.buffered_bytes, 0);
     for size in [1, 7, 100] {
-        let (again, stats) = run_in(told(builder()), parts, size);
+        let (again, stats) = run_in(builder(), parts, size);
         assert_eq!(stats.errors, []);
         // Bodies come in more pieces then.
         assert_eq!(without_data(&again), without_data(&found), "{size}");
@@ -349,7 +344,7 @@ fn a_recorded_session() {
         ("GET /first 200", vec![], b"hello /first".to_vec(), ""),
     ];
     for size in [1400, 1, 50] {
-        let mut mola = told(collect()).build(BTreeMap::new()).unwrap();
+        let mut mola = collect().build(BTreeMap::new()).unwrap();
         process(&mut mola, &recording(), size);
         let stats = mola.stats();
         assert_eq!(
@@ -560,9 +555,8 @@ fn streams_are_read_as_asked() {
     let builder = || {
         Mola::new(registry())
             .on(http2::STREAM_START, |_, stream| {
-                // Not a guess, since the first bytes may come one by one.
                 if http::header(stream, ":method") == Some("CONNECT".into()) {
-                    stream.read_as(http::HTTP);
+                    stream.read_as(Guess);
                 }
             })
             .on(http::REQUEST, |log: &mut Log, request| {
@@ -750,6 +744,6 @@ fn damage_does_no_harm() {
                 }
             }
         }
-        run_in(told(everything()), &parts, [1400, 100, 9][round % 3]);
+        run_in(everything(), &parts, [1400, 100, 9][round % 3]);
     }
 }

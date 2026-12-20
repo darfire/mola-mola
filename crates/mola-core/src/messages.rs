@@ -184,6 +184,45 @@ pub(crate) struct Start {
     before: Option<Box<Before>>,
     /// Sides that nothing more comes from.
     done: [bool; 2],
+    /// The first bytes of each side and where they start, if they were too few to choose
+    /// by.
+    waiting: Option<Box<Waiting>>,
+}
+
+type Waiting = [(u64, Vec<u8>); 2];
+
+/// What keeping them takes, besides the bytes.
+const WAITING: usize = size_of::<Waiting>() + ALLOCATION;
+
+/// How many bytes to choose by at most.
+const MAX_WAITING: usize = 1024;
+
+impl Start {
+    /// Keeps bytes to choose by later. Returns whether there was room.
+    fn wait(&mut self, at: usize, offset: u64, bytes: &[u8], room: &mut Room) -> bool {
+        if self.waiting.is_none() {
+            if !room.pool.fits(WAITING) {
+                return false;
+            }
+            room.pool.add(WAITING);
+        }
+        let side = &mut self.waiting.get_or_insert_default()[at];
+        if side.1.is_empty() {
+            side.0 = offset;
+        }
+        room.append(&mut side.1, bytes)
+    }
+}
+
+/// What to do with a part of a stream.
+#[derive(Debug, Clone, Copy)]
+enum Ready {
+    /// Nothing yet.
+    Wait,
+    /// Read it.
+    Now,
+    /// Read what waited, which includes it.
+    Unread,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -441,6 +480,7 @@ impl StreamContext<'_> {
             depth: self.depth + 1,
             before: None,
             done: [false; 2],
+            waiting: None,
         };
         let inner = Box::new(Inner {
             protocol: self.protocols.get(self.index).protocol(),
@@ -536,6 +576,7 @@ impl Follower {
             depth: 0,
             before: None,
             done: [false; 2],
+            waiting: None,
         })
     }
 
@@ -546,6 +587,7 @@ impl Follower {
             depth: 0,
             before: None,
             done: [false; 2],
+            waiting: None,
         })
     }
 
@@ -566,7 +608,12 @@ impl Follower {
     /// Stops reading what one side sends.
     fn lose(&mut self, direction: Direction, room: &mut Room) {
         match self {
-            Self::Undecided(start) => start.done[index(direction)] = true,
+            Self::Undecided(start) => {
+                start.done[index(direction)] = true;
+                if let Some(waiting) = &mut start.waiting {
+                    room.give_back(std::mem::take(&mut waiting[index(direction)].1));
+                }
+            }
             Self::Following(conversation) => {
                 let side = &mut conversation.sides[index(direction)];
                 side.clear(room);
@@ -589,56 +636,144 @@ impl Follower {
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
     ) {
-        if !matches!(
+        let matters = matches!(
             found,
             StreamOut::Data { .. } | StreamOut::Gap { .. } | StreamOut::End { .. }
-        ) {
+        );
+        if !matters || matches!(self, Self::Done) {
             return;
         }
-        let mut turn = self.read(protocols, &within, found, room, out);
-        // What the old protocol did not read is for the new one, which may itself make
-        // way for another one.
+        // What was not read yet. A side's bytes can wait here for a protocol to be chosen,
+        // or were left by one that makes way for another, which may do the same.
         let mut unread: [Option<(u64, Vec<u8>)>; 2] = [None, None];
-        while let (Some(choice), Self::Following(conversation)) = (turn.take(), &mut *self) {
-            let depth = conversation.depth + 1;
-            let mut done = [false; 2];
-            for (i, side) in conversation.sides.iter_mut().enumerate() {
-                done[i] = side.done || side.skip > 0;
-                if !side.left.is_empty() {
-                    let left = std::mem::take(&mut side.left);
-                    unread[i] = Some((side.end - left.len() as u64, left));
+        let mut turn = None;
+        let ready = self.decide(protocols, &found, &mut unread, room);
+        match ready {
+            Ready::Wait => return,
+            Ready::Unread => {}
+            Ready::Now => turn = self.read(protocols, &within, &found, room, out),
+        }
+        loop {
+            if let (Some(choice), Self::Following(conversation)) = (turn.take(), &mut *self) {
+                let depth = conversation.depth + 1;
+                let mut done = [false; 2];
+                for (i, side) in conversation.sides.iter_mut().enumerate() {
+                    done[i] = side.done || side.skip > 0;
+                    if !side.left.is_empty() {
+                        let left = std::mem::take(&mut side.left);
+                        unread[i] = Some((side.end - left.len() as u64, left));
+                    }
+                }
+                let protocol = protocols.get(conversation.index).protocol();
+                let mut before = conversation.before.take();
+                self.finish(room);
+                if usize::from(depth) >= MAX_LAYERS || !room.pool.fits(BEFORE) {
+                    forget(&mut before, room);
+                } else {
+                    room.pool.add(BEFORE);
+                    let before = Some(Box::new(Before { protocol, before }));
+                    *self = Self::Undecided(Start {
+                        how: How::asked(protocols, choice),
+                        depth,
+                        before,
+                        done,
+                        waiting: None,
+                    });
                 }
             }
-            let protocol = protocols.get(conversation.index).protocol();
-            let mut before = conversation.before.take();
-            self.finish(room);
-            if usize::from(depth) >= MAX_LAYERS || !room.pool.fits(BEFORE) {
-                forget(&mut before, room);
-            } else {
-                room.pool.add(BEFORE);
-                let before = Some(Box::new(Before { protocol, before }));
-                *self = Self::Undecided(Start {
-                    how: How::asked(protocols, choice),
-                    depth,
-                    before,
-                    done,
-                });
+            let Some(i) = unread.iter().position(Option::is_some) else {
+                break;
+            };
+            let Some((offset, bytes)) = unread[i].take() else {
+                break;
+            };
+            let data = StreamOut::Data {
+                direction: DIRECTIONS[i],
+                offset,
+                bytes: &bytes,
+            };
+            if let Ready::Now = self.decide(protocols, &data, &mut unread, room) {
+                turn = self.read(protocols, &within, &data, room, out);
             }
-            for (direction, unread) in DIRECTIONS.into_iter().zip(&mut unread) {
-                let Some((offset, bytes)) = unread.take() else {
-                    continue;
-                };
-                let data = StreamOut::Data {
-                    direction,
-                    offset,
-                    bytes: &bytes,
-                };
-                turn = self.read(protocols, &within, data, room, out);
-                room.give_back(bytes);
-                if turn.is_some() {
-                    break;
+            room.give_back(bytes);
+        }
+        if matches!(ready, Ready::Unread) && !matches!(found, StreamOut::Data { .. }) {
+            // What was waiting came before it.
+            self.take(protocols, within, found, room, out);
+        }
+    }
+
+    /// Chooses the protocol if that is still to be done, unless there is too little to
+    /// tell. Then it is kept.
+    fn decide(
+        &mut self,
+        protocols: &Protocols,
+        found: &StreamOut<'_>,
+        unread: &mut [Option<(u64, Vec<u8>)>; 2],
+        room: &mut Room,
+    ) -> Ready {
+        let Self::Undecided(start) = self else {
+            return Ready::Now;
+        };
+        if matches!(start.how, How::Known(_) | How::Missing) {
+            return Ready::Now;
+        }
+        let (direction, offset, bytes) = match *found {
+            StreamOut::Data {
+                direction,
+                offset,
+                bytes,
+            } => (direction, offset, bytes),
+            StreamOut::Gap { direction, .. } | StreamOut::End { direction, .. } => {
+                (direction, 0, &[][..])
+            }
+            _ => return Ready::Now,
+        };
+        let at = index(direction);
+        let waits = start
+            .waiting
+            .as_deref()
+            .is_some_and(|w| !w[at].1.is_empty());
+        if bytes.is_empty() && !waits {
+            return Ready::Now;
+        }
+        let mut chosen = None;
+        let mut short = false;
+        if !waits {
+            chosen = choose(protocols, start.how, bytes);
+            short = is_short(chosen) && start.wait(at, offset, bytes, room);
+        } else if start.wait(at, offset, bytes, room) {
+            let all = start.waiting.as_deref().map_or(&[][..], |w| &w[at].1);
+            chosen = choose(protocols, start.how, all);
+            // Nothing more comes after a gap or the end.
+            short = is_short(chosen) && !bytes.is_empty() && all.len() < MAX_WAITING;
+        }
+        if short {
+            return Ready::Wait;
+        }
+        let chosen = chosen.filter(|_| !is_short(chosen));
+        match (chosen, start.how) {
+            (Some((_, index)), _) => start.how = How::Known(index as u32),
+            (None, How::Probe) => {
+                self.finish(room);
+                return Ready::Now;
+            }
+            (None, _) => start.how = How::Missing,
+        }
+        if let Some(waiting) = start.waiting.take() {
+            room.pool.remove(WAITING);
+            for (i, (offset, bytes)) in waiting.into_iter().enumerate() {
+                // The other side's do not matter if nothing fits.
+                if bytes.is_empty() || (chosen.is_none() && i != at) {
+                    room.give_back(bytes);
+                } else {
+                    unread[i] = Some((offset, bytes));
                 }
             }
+        }
+        match waits {
+            true => Ready::Unread,
+            false => Ready::Now,
         }
     }
 
@@ -648,7 +783,7 @@ impl Follower {
         &mut self,
         protocols: &Protocols,
         within: &Path<'_>,
-        found: StreamOut<'_>,
+        found: &StreamOut<'_>,
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
     ) -> Option<ReadAs> {
@@ -659,10 +794,13 @@ impl Follower {
                 offset,
                 bytes,
             },
-        ) = (&mut *self, &found)
+        ) = (&mut *self, found)
         {
-            let chosen = choose(protocols, start.how, bytes);
-            if matches!((chosen, start.how), (None, How::Guess | How::Missing)) {
+            let chosen = match start.how {
+                How::Known(index) => Some(index as usize),
+                _ => None,
+            };
+            if chosen.is_none() {
                 out(Message {
                     direction: *direction,
                     path: Path::after(start.before.as_deref(), within),
@@ -698,7 +836,7 @@ impl Follower {
         let Self::Following(conversation) = self else {
             return None;
         };
-        match conversation.take(protocols, within, found, room, out) {
+        match conversation.take(protocols, within, *found, room, out) {
             Then::GoOn => None,
             Then::Stop => {
                 self.finish(room);
@@ -712,6 +850,10 @@ impl Follower {
     pub fn finish(&mut self, room: &mut Room) {
         if let Self::Undecided(start) = self {
             forget(&mut start.before, room);
+            if let Some(waiting) = start.waiting.take() {
+                room.pool.remove(WAITING);
+                waiting.into_iter().for_each(|side| room.give_back(side.1));
+            }
         }
         if let Self::Following(conversation) = self {
             forget(&mut conversation.before, room);
@@ -726,25 +868,26 @@ impl Follower {
     }
 }
 
-/// Chooses a stream's protocol, perhaps by its first bytes. `None` if none fits.
-fn choose(protocols: &Protocols, how: How, bytes: &[u8]) -> Option<usize> {
-    let all = match how {
-        How::Known(index) => return Some(index as usize),
-        How::Missing => return None,
-        How::Guess => true,
-        How::Probe => false,
-    };
-    let mut best = (Probe::No, None);
+fn is_short(chosen: Option<(Probe, usize)>) -> bool {
+    chosen.is_some_and(|(probe, _)| probe == Probe::TooShort)
+}
+
+/// Chooses a stream's protocol by its first bytes. `None` if none fits.
+fn choose(protocols: &Protocols, how: How, bytes: &[u8]) -> Option<(Probe, usize)> {
+    let all = matches!(how, How::Guess);
+    let mut best = None;
+    let mut sure = Probe::No;
     for index in 0..protocols.list.len() {
         if !all && !protocols.list[index].follow {
             continue;
         }
         let probe = protocols.get(index).probe(bytes);
-        if probe > best.0 {
-            best = (probe, Some(index));
+        if probe > sure {
+            sure = probe;
+            best = Some((probe, index));
         }
     }
-    best.1
+    best
 }
 
 impl Conversation {

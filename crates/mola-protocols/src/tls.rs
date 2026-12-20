@@ -234,7 +234,7 @@ impl StreamProtocol for Tls {
     fn probe(&self, data: &[u8]) -> Probe {
         match record(data) {
             Some(_) => Probe::Likely,
-            None if unsure(data) => Probe::Maybe,
+            None if unsure(data) => Probe::TooShort,
             None => Probe::No,
         }
     }

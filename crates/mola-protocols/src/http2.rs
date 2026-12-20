@@ -138,11 +138,16 @@ impl StreamProtocol for Http2 {
     }
 
     fn probe(&self, data: &[u8]) -> Probe {
+        let line = &PREFACE[..PREFACE_LINE];
         // The server can be first, with its settings.
-        let settings = || first_settings(data).is_some_and(|known| known);
-        match data.starts_with(&PREFACE[..PREFACE_LINE]) || settings() {
-            true => Probe::Likely,
-            false => Probe::No,
+        if data.starts_with(line) || first_settings(data) == Some(true) {
+            Probe::Likely
+        } else if data.starts_with(NO_SETTINGS) {
+            Probe::Maybe
+        } else if line.starts_with(data) || begins_settings(data) {
+            Probe::TooShort
+        } else {
+            Probe::No
         }
     }
 
@@ -233,6 +238,9 @@ const VERSION_AT: usize = 5;
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 const PREFACE_LINE: usize = 16;
 
+/// A frame of settings, without any.
+const NO_SETTINGS: &[u8] = &[0, 0, 0, SETTINGS_FRAME, 0, 0, 0, 0, 0];
+
 /// The length of a frame's header.
 const HEADER: usize = 9;
 
@@ -317,6 +325,16 @@ fn first_settings(data: &[u8]) -> Option<bool> {
     let frame = Frame::read(data).filter(|f| f.kind == SETTINGS_FRAME && f.left <= 100)?;
     let first = data.get(HEADER..HEADER + 2).filter(|_| frame.left > 0);
     Some(frame.flags == 0 && first.is_some_and(|id| matches!(number(id), 1..=9)))
+}
+
+/// Whether this could be the start of settings, but is too short to tell.
+fn begins_settings(data: &[u8]) -> bool {
+    let fits = |(i, byte): (usize, &u8)| match i {
+        2 => byte % SETTING_LEN as u8 == 0 && (1..=100).contains(byte),
+        3 => *byte == SETTINGS_FRAME,
+        _ => *byte == 0,
+    };
+    data.len() < HEADER + 2 && data.iter().enumerate().all(fits)
 }
 
 /// Whether the data probably starts with a frame, when it is not known where one does.

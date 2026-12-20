@@ -256,7 +256,7 @@ impl Registry {
         context: ProbeContext<'_>,
     ) -> Option<usize> {
         self.bound(selectors).or_else(|| {
-            let mut best = (Probe::No, None);
+            let mut best = (Probe::TooShort, None);
             for (index, entry) in self.packet.iter().enumerate() {
                 let look = match entry.probes {
                     Probes::Never => false,

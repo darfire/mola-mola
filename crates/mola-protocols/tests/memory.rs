@@ -189,6 +189,12 @@ const FLOODS: &[(&str, Flood)] = &[
         packet[22..24].copy_from_slice(&veil::PORT.to_be_bytes());
         packet
     }),
+    ("guesses that wait", |i| {
+        // This could become a request.
+        let mut packet = segment(i, 1, ACK, b"P");
+        packet[22..24].copy_from_slice(&9000u16.to_be_bytes());
+        packet
+    }),
     ("http2 streams", |i| {
         // Each packet opens as many as fit, with headers that all go into the table.
         let (connection, n) = (i / 40, i % 40);
