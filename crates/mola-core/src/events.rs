@@ -11,7 +11,7 @@ use crate::connection::{Connection, Link};
 use crate::panics;
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, Field, FieldId, Layer, Origin,
-    PacketEvent, Panicked, ProtocolId, StreamConflict, StreamData, StreamEnd, StreamGap,
+    PacketEvent, Panicked, ProtocolId, ReadAs, StreamConflict, StreamData, StreamEnd, StreamGap,
     StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
 };
 
@@ -31,6 +31,7 @@ pub struct Notice<'a, T> {
     pub what: T,
     pub(crate) connection: Link<'a>,
     pub(crate) skip: Option<&'a Cell<bool>>,
+    pub(crate) choice: Option<&'a Cell<Option<ReadAs>>>,
 }
 
 impl<T> Notice<'_, T> {
@@ -76,6 +77,41 @@ impl<T> Notice<'_, T> {
     pub fn skip_connection(&self) {
         if let Some(skip) = self.skip {
             skip.set(true);
+        }
+    }
+
+    /// Says how to read what comes next in this connection: as some protocol, or as
+    /// whatever its first bytes [look like](ReadAs::Guess).
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(registry: Registry, ours: ProtocolId) -> Builder<()> {
+    /// Mola::new(registry).on(CONNECTION_START, move |_, start| {
+    ///     let Some(to) = start.connection().map(|c| c.responder()) else {
+    ///         return;
+    ///     };
+    ///     if to.port() == Some(9000) {
+    ///         start.read_as(ours);
+    ///     } else {
+    ///         start.read_as(Guess);
+    ///     }
+    /// })
+    /// # }
+    /// ```
+    ///
+    /// Works in events that say so, and does nothing in others:
+    ///
+    /// - [`CONNECTION_START`], where it goes before the connection's port.
+    /// - Events of protocols that make way for another one, such as a proxy's tunnel.
+    ///   What comes next is left alone if no callback asks for it.
+    ///
+    /// The other protocol's events then happen as usual, for the same connection, if
+    /// they are registered. [`STREAM_UNRECOGNIZED`] happens if there is no
+    /// such protocol. If several callbacks ask, the last one counts. At most
+    /// [`MAX_LAYERS`](crate::MAX_LAYERS) protocols can follow each other.
+    pub fn read_as(&self, protocol: impl Into<ReadAs>) {
+        if let Some(choice) = self.choice {
+            choice.set(Some(protocol.into()));
         }
     }
 }
@@ -195,6 +231,7 @@ pub struct Callbacks<S> {
     pub(crate) stream_retransmission: Vec<Callback<S, global::OnStreamRetransmission>>,
     pub(crate) stream_out_of_order: Vec<Callback<S, global::OnStreamOutOfOrder>>,
     pub(crate) stream_conflict: Vec<Callback<S, global::OnStreamConflict>>,
+    pub(crate) stream_unrecognized: Vec<Callback<S, global::OnStreamUnrecognized>>,
     pub(crate) panicked: Vec<Callback<S, global::OnPanicked>>,
 }
 
@@ -215,6 +252,7 @@ impl<S> Default for Callbacks<S> {
             stream_retransmission: Vec::new(),
             stream_out_of_order: Vec::new(),
             stream_conflict: Vec::new(),
+            stream_unrecognized: Vec::new(),
             panicked: Vec::new(),
         }
     }
@@ -240,6 +278,7 @@ impl<S> Callbacks<S> {
         all(&mut self.stream_retransmission);
         all(&mut self.stream_out_of_order);
         all(&mut self.stream_conflict);
+        all(&mut self.stream_unrecognized);
         all(&mut self.panicked);
     }
 }
@@ -324,7 +363,8 @@ pub mod global {
         /// Happens when a fragmented payload is given up on. The filter does not
         /// apply, since such a payload was never whole.
         DISCARDED = OnDiscarded => Notice<'a, Discard>, discarded;
-        /// Happens at the first packet of a connection.
+        /// Happens at the first packet of a connection. Its callbacks can say [how to
+        /// read](Notice::read_as) the stream.
         CONNECTION_START = OnConnectionStart => Notice<'a, ConnectionStart<'a>>, connection_start;
         /// Happens for each packet of a connection, the first included.
         CONNECTION_PACKET = OnConnectionPacket => Notice<'a, ConnectionInfo>, connection_packet;
@@ -350,6 +390,11 @@ pub mod global {
         /// else than the receiver. Noticed only while the first version waits for
         /// data before it, since nothing is kept once it was passed on.
         STREAM_CONFLICT = OnStreamConflict => Notice<'a, StreamConflict<'a>>, stream_conflict;
+        /// Happens when a callback asked to [read a stream](Notice::read_as) as a
+        /// protocol that is not in the registry, or to guess and nothing fits. Has the
+        /// first bytes that could not be read. Does not happen for other connections
+        /// whose protocol is unknown.
+        STREAM_UNRECOGNIZED = OnStreamUnrecognized => Notice<'a, StreamData<'a>>, stream_unrecognized;
         /// Happens when a callback or a dissector panicked. Registering it keeps the
         /// panic from ending the run; without it, panics go on as usual.
         ///
@@ -373,5 +418,5 @@ pub mod global {
 pub use global::{
     CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, PACKET, PANICKED,
     STREAM_CONFLICT, STREAM_DATA, STREAM_END, STREAM_GAP, STREAM_OUT_OF_ORDER,
-    STREAM_RETRANSMISSION, UNDISSECTED,
+    STREAM_RETRANSMISSION, STREAM_UNRECOGNIZED, UNDISSECTED,
 };

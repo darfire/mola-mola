@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
 use std::time::Duration;
@@ -487,6 +488,21 @@ pub enum Direction {
     FromResponder,
 }
 
+/// How to read a stream; see [`Notice::read_as`](crate::Notice::read_as).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadAs {
+    /// As the protocol that its first bytes look like, whatever its port.
+    Guess,
+    /// As this protocol.
+    Protocol(ProtocolId),
+}
+
+impl From<ProtocolId> for ReadAs {
+    fn from(protocol: ProtocolId) -> Self {
+        Self::Protocol(protocol)
+    }
+}
+
 /// What a stream dissector wants after data went missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resync {
@@ -500,7 +516,7 @@ pub enum Resync {
 ///
 /// Connections get one by their port, if it is [bound](crate::Registry::bind) to
 /// one, or else by [probing](Self::probe). This happens only if the application
-/// registered one of its events.
+/// registered one of its events. The application can also [choose](crate::Notice::read_as).
 pub trait StreamProtocol: Send + Sync {
     /// The protocol this dissects.
     fn protocol(&self) -> ProtocolId;
@@ -552,8 +568,9 @@ pub trait StreamDissector: Send {
     fn end(&mut self, _context: &mut StreamContext<'_>) {}
 }
 
-/// Passes on an event: its bytes, and where they were in the stream.
-pub(crate) type Emit<'a> = dyn FnMut(EventId, &[u8], Range<u64>) + 'a;
+/// Passes on an event: which side it is about, its bytes, and where they were in that
+/// side's stream.
+pub(crate) type Emit<'a> = dyn FnMut(EventId, Direction, &[u8], Range<u64>) + 'a;
 
 /// Where a stream dissector is, and where it reports events.
 pub struct StreamContext<'a> {
@@ -563,11 +580,17 @@ pub struct StreamContext<'a> {
     pub(crate) offset: u64,
     pub(crate) data: &'a [u8],
     pub(crate) kept: &'a mut Kept,
+    /// What was kept from the other side.
+    pub(crate) other_kept: &'a mut Kept,
     pub(crate) room: &'a mut Room,
     pub(crate) emit: &'a mut Emit<'a>,
     /// The protocol's place among the registered ones.
     pub(crate) index: usize,
     pub(crate) stopped: &'a mut bool,
+    /// Where callbacks leave what they ask for.
+    pub(crate) choice: &'a Cell<Option<ReadAs>>,
+    /// How to read what comes next, once this protocol is done.
+    pub(crate) turned: &'a mut Option<ReadAs>,
 }
 
 impl StreamContext<'_> {
@@ -593,7 +616,7 @@ impl StreamContext<'_> {
         self.check(event);
         let place = self.place(range.clone());
         if let (true, Some(bytes)) = (self.wants(event), self.data.get(range)) {
-            (self.emit)(event, bytes, place);
+            (self.emit)(event, self.direction, bytes, place);
         }
     }
 
@@ -618,7 +641,8 @@ impl StreamContext<'_> {
     pub fn event_kept(&mut self, event: EventId) {
         self.check(event);
         if self.wants(event) {
-            (self.emit)(event, &self.kept.bytes, self.kept.place.clone());
+            let place = self.kept.place.clone();
+            (self.emit)(event, self.direction, &self.kept.bytes, place);
         }
     }
 
@@ -649,6 +673,28 @@ impl StreamContext<'_> {
     /// no longer put in order.
     pub fn stop(&mut self) {
         *self.stopped = true;
+    }
+
+    /// Says that from here on, both sides speak another protocol. Reports `event`,
+    /// about everything that was [kept](Self::keep) from the side `from`, whose
+    /// callbacks can then say [how to read it](crate::Notice::read_as). If none does,
+    /// this is the same as [`stop`](Self::stop).
+    ///
+    /// The other protocol starts after the length that
+    /// [`data`](StreamDissector::data) then returns, and on the other side with
+    /// whatever was not read yet.
+    pub fn hand_over(&mut self, event: EventId, from: Direction) {
+        self.check(event);
+        *self.stopped = true;
+        if self.wants(event) {
+            let kept = match from == self.direction {
+                true => &*self.kept,
+                false => &*self.other_kept,
+            };
+            self.choice.set(None);
+            (self.emit)(event, from, &kept.bytes, kept.place.clone());
+            *self.turned = self.choice.get();
+        }
     }
 }
 

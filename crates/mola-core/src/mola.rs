@@ -237,13 +237,14 @@ impl<S> Builder<S> {
             || !callbacks.stream_out_of_order.is_empty()
             || !callbacks.stream_conflict.is_empty()
             || !callbacks.stream_end.is_empty();
+        let unrecognized = !callbacks.stream_unrecognized.is_empty();
         let needs = Needs {
             layers: callbacks.layer.iter().map(|(p, _)| *p).collect(),
             events: callbacks.protocol.iter().map(|(id, _)| *id).collect(),
             connections: !callbacks.connection_start.is_empty()
                 || !callbacks.connection_packet.is_empty()
                 || !callbacks.connection_end.is_empty(),
-            streams,
+            streams: streams || unrecognized,
             stop: self.stop_after,
             all: self.defragment
                 || !callbacks.undissected.is_empty()
@@ -280,7 +281,7 @@ impl<S> Builder<S> {
             (Arc::clone(dissector), wanted.collect())
         });
         Ok(Setup {
-            stream_protocols: Protocols::new(stream_protocols.collect(), needs.streams),
+            stream_protocols: Protocols::new(stream_protocols.collect(), streams, unrecognized),
             registry: self.registry,
             plan,
             callbacks,
@@ -434,6 +435,7 @@ impl<S> Live<S> {
                     what: what.clone(),
                     connection: Link::None,
                     skip: None,
+                    choice: None,
                 };
                 callback.call(&mut self.state, &mut notice);
             }
@@ -926,6 +928,7 @@ impl<S> Walk<'_, S> {
                 what: *what,
                 connection: Link::within(&live.tracker, &self.within),
                 skip: Some(&self.skip),
+                choice: None,
             };
             for callback in callbacks {
                 callback.call(&mut live.state, &mut notice);
@@ -1004,6 +1007,7 @@ impl<S> Walk<'_, S> {
                 },
                 connection: Link::within(&live.tracker, &self.within),
                 skip: Some(&self.skip),
+                choice: None,
             };
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
                 callback.call(&mut live.state, &mut notice);
@@ -1149,6 +1153,7 @@ fn layer<'a>(
         },
         connection: Link::None,
         skip: None,
+        choice: None,
     }
 }
 
@@ -1206,7 +1211,7 @@ fn follow<S>(
     let id = (entry.protocol, key);
     let mut within = None;
     let skipped = tracker.track(seen, segment, &mut |out| {
-        if let Out::Connection(_, info) = &out {
+        if let Out::Connection(_, info, _) = &out {
             within = Some((id, info.id));
         }
         // Others may be evicted before this one is known.
@@ -1247,6 +1252,7 @@ impl<'a> Source<'a> {
             what,
             connection: Link::Known(connection),
             skip: Some(self.skip),
+            choice: None,
         }
     }
 }
@@ -1267,19 +1273,21 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
     if at.skip.get() {
         match &out {
             Out::Ended(..) => {}
-            Out::Connection(_, info) if info.started => {}
+            Out::Connection(_, info, _) if info.started => {}
             _ => return,
         }
     }
     match out {
-        Out::Connection(of, info) => {
+        Out::Connection(of, info, choice) => {
             if info.started {
                 for callback in &callbacks.connection_start {
                     let what = ConnectionStart {
                         connection: info,
                         keys: at.keys,
                     };
-                    callback.call(state, &mut at.notice(of, what));
+                    let mut notice = at.notice(of, what);
+                    notice.choice = Some(choice);
+                    callback.call(state, &mut notice);
                 }
             }
             for callback in &callbacks.connection_packet {
@@ -1385,14 +1393,35 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 callback.call(state, &mut at.notice(of, what));
             }
         }
-        Out::Message(of, message) => {
-            let Message {
+        Out::Message(
+            of,
+            Message::Unrecognized {
+                direction,
+                offset,
+                bytes,
+            },
+        ) => {
+            for callback in &callbacks.stream_unrecognized {
+                let what = StreamData {
+                    connection: of.id(),
+                    direction,
+                    offset,
+                    bytes: Cow::Borrowed(bytes),
+                };
+                callback.call(state, &mut at.notice(of, what));
+            }
+        }
+        Out::Message(
+            of,
+            Message::Event {
                 protocol,
                 event,
                 direction,
                 place,
                 bytes,
-            } = message;
+                choice,
+            },
+        ) => {
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| *of == event) {
                 let what = ProtocolEvent {
                     id: event,
@@ -1423,6 +1452,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                         what,
                         connection: Link::Known(of),
                         skip: Some(at.skip),
+                        choice: Some(choice),
                     },
                 );
             }
@@ -1455,6 +1485,7 @@ fn discarded<S>(
             what,
             connection: Link::None,
             skip: None,
+            choice: None,
         };
         callback.call(state, &mut notice);
     }

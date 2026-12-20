@@ -1,5 +1,6 @@
 //! Tells which connection each packet belongs to, within fixed limits.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
@@ -10,7 +11,7 @@ use crate::memory::{ALLOCATION, Memory, Pool};
 use crate::messages::{FOLLOWING, Follower, Message, Protocols, Room};
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
-    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, ProtocolId, Signal,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, ProtocolId, ReadAs, Signal,
     Timestamp,
 };
 
@@ -103,8 +104,9 @@ impl ConnectionStats {
 
 /// What the tracker reports, in the order it happens.
 pub(crate) enum Out<'a> {
-    /// Which connection the packet belongs to.
-    Connection(Connection<'a>, ConnectionInfo),
+    /// Which connection the packet belongs to. When it starts, callbacks can leave
+    /// how to read it.
+    Connection(Connection<'a>, ConnectionInfo, &'a Cell<Option<ReadAs>>),
     /// What its stream's reassembly found.
     Stream(Connection<'a>, StreamOut<'a>),
     /// What a protocol in its streams reports.
@@ -405,7 +407,11 @@ impl Tracker {
         };
         let skipped = flow.skipped;
         if !skipped {
-            out(Out::Connection(connection, info));
+            let choice = Cell::new(None);
+            out(Out::Connection(connection, info, &choice));
+            if let Some(choice) = choice.get() {
+                flow.follower = Follower::asked(&self.protocols, choice);
+            }
         }
         let unwanted =
             flow.ended || skipped || !flow.follower.wants(&self.protocols, info.direction);
@@ -594,7 +600,7 @@ impl Tracker {
                 ended: false,
                 idle,
                 streams: None,
-                follower: Follower::Undecided(seen.hint),
+                follower: Follower::by_port(seen.hint),
             },
         );
         self.queue(id);

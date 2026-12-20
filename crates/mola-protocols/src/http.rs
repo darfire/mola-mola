@@ -11,8 +11,9 @@
 //! After a malformed message, such as one that does not have the length it says,
 //! reading goes on at the next one that starts with a segment.
 //!
-//! Nothing more is read from a connection once it turns to another protocol, such as
-//! WebSocket, or into a tunnel, after `CONNECT`.
+//! Once a proxy turns a connection into a [`TUNNEL`], the application decides how to
+//! read what is in it. Nothing more is read once a connection turns to another
+//! protocol, such as WebSocket.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -44,8 +45,30 @@ pub const END: EventId = EventId::new(HTTP, "end");
 /// smuggling. Comes after its [`REQUEST`] or [`RESPONSE`], with the same bytes and
 /// fields.
 pub const UNCLEAR_LENGTH: EventId = EventId::new(HTTP, "unclear_length");
+/// A proxy agreed to a `CONNECT` request, so from now on the connection carries
+/// whatever both sides like, most often TLS. The event's bytes and fields are those of
+/// the request, whose [`TARGET`] says where the tunnel leads. They are empty if there
+/// was no room to keep them.
+///
+/// What is in the tunnel is left alone unless a callback asks for it. Other callbacks,
+/// such as for TLS, do not see anything of tunnels otherwise.
+///
+/// ```
+/// use mola_core::{Guess, Mola};
+/// use mola_protocols::{http, registry, tls};
+///
+/// Mola::new(registry())
+///     .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
+///     .on(tls::CLIENT_HELLO, |names: &mut Vec<String>, hello| {
+///         names.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
+///     });
+/// ```
+///
+/// Nothing says what a tunnel carries, and its port is only a hint. See
+/// [`Notice::read_as`](mola_core::Notice::read_as).
+pub const TUNNEL: EventId = EventId::new(HTTP, "tunnel");
 
-const EVENTS: &[EventId] = &[REQUEST, RESPONSE, BODY, END, UNCLEAR_LENGTH];
+const EVENTS: &[EventId] = &[REQUEST, RESPONSE, BODY, END, UNCLEAR_LENGTH, TUNNEL];
 
 fields! {
     /// Every field of HTTP.
@@ -450,6 +473,13 @@ fn index(direction: Direction) -> usize {
     }
 }
 
+fn other(direction: Direction) -> Direction {
+    match direction {
+        Direction::FromInitiator => Direction::FromResponder,
+        Direction::FromResponder => Direction::FromInitiator,
+    }
+}
+
 /// Where the empty line after some headers ends, looking from `from` on, a place that
 /// may be in the middle of a line.
 fn end_of_headers(data: &[u8], from: usize) -> Option<usize> {
@@ -519,6 +549,10 @@ impl Conversation {
                 side.searched = data.len().saturating_sub(3);
                 return Ok(0);
             }
+            // Some clients do not wait for the proxy's answer.
+            Start::Other if side.in_step && self.waiting.back() == Some(&Asked::Connect) => {
+                return Ok(0);
+            }
             Start::Other if side.in_step => {
                 return Err(DissectError::Invalid("not a message"));
             }
@@ -556,6 +590,15 @@ impl Conversation {
                     self.waiting.clear();
                     self.missed = true;
                 }
+                if asked == Asked::Connect && context.wants(TUNNEL) {
+                    // With two at once, which is not allowed, it would not be clear
+                    // which one is meant.
+                    let only = !self.waiting.contains(&Asked::Connect);
+                    context.clear_kept();
+                    if only && !context.keep(0..end) {
+                        context.clear_kept();
+                    }
+                }
                 self.waiting.push_back(asked);
                 request_body(framing)
             }
@@ -567,9 +610,14 @@ impl Conversation {
                     false => self.waiting.pop_front(),
                 };
                 let asked = asked.filter(|_| !self.missed);
-                if status == 101 || asked == Some(Asked::Connect) && status / 100 == 2 {
+                let tunnel = asked == Some(Asked::Connect) && status / 100 == 2;
+                if status == 101 || tunnel {
                     context.event(END, end..end);
-                    context.stop();
+                    if tunnel {
+                        context.hand_over(TUNNEL, other(context.direction()));
+                    } else {
+                        context.stop();
+                    }
                     return Ok(end);
                 }
                 self.sides[at].doubtful = asked.is_none();

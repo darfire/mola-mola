@@ -34,8 +34,9 @@ pub use connection::{Connection, Endpoint};
 pub use connections::{ConnectionLimits, ConnectionStats};
 pub use dissect::{
     Carries, Connections, Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext,
-    Layout, Next, NextProtocol, PacketDissector, Probe, ProbeContext, Probes, Require, Resync,
-    Selector, Signal, StreamContext, StreamDissector, StreamProtocol,
+    Layout, Next, NextProtocol, PacketDissector, Probe, ProbeContext, Probes,
+    ReadAs::{self, Guess},
+    Require, Resync, Selector, Signal, StreamContext, StreamDissector, StreamProtocol,
 };
 pub use event::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, DiscardReason, EndReason, Field, Layer,
@@ -45,7 +46,8 @@ pub use event::{
 pub use events::{
     CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, DISCARDED, EventType,
     Notice, OnLayer, PACKET, PANICKED, ProtocolEvent, STREAM_CONFLICT, STREAM_DATA, STREAM_END,
-    STREAM_GAP, STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, UNDISSECTED, Undissected, global,
+    STREAM_GAP, STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, STREAM_UNRECOGNIZED, UNDISSECTED,
+    Undissected, global,
 };
 pub use filter::Filter;
 pub use id::{EventId, FieldId, Names, ProtocolId};

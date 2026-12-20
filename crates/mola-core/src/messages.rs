@@ -1,13 +1,17 @@
 //! Drives stream dissectors: gives each connection the one for its protocol, and
 //! keeps the bytes of unfinished messages until the rest arrives.
 
+use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
 use crate::memory::{ALLOCATION, Pool};
 use crate::streams::StreamOut;
-use crate::{Direction, EventId, Probe, Resync, StreamContext, StreamDissector, StreamProtocol};
+use crate::{
+    Direction, EventId, MAX_LAYERS, Probe, ReadAs, Resync, StreamContext, StreamDissector,
+    StreamProtocol,
+};
 
 /// A stream protocol, and the events that are wanted from it.
 pub(crate) type Wanted = (Arc<dyn StreamProtocol>, Vec<EventId>);
@@ -16,16 +20,16 @@ pub(crate) type Wanted = (Arc<dyn StreamProtocol>, Vec<EventId>);
 #[derive(Clone)]
 pub(crate) struct Protocols {
     list: Arc<[Wanted]>,
-    /// Whether any event is wanted.
+    /// Whether any event is wanted, or to know of streams that cannot be read.
     any: bool,
     /// Whether the application wants the streams themselves.
     raw: bool,
 }
 
 impl Protocols {
-    pub fn new(list: Vec<Wanted>, raw: bool) -> Self {
+    pub fn new(list: Vec<Wanted>, raw: bool, unrecognized: bool) -> Self {
         Self {
-            any: list.iter().any(|(_, events)| !events.is_empty()),
+            any: unrecognized || list.iter().any(|(_, events)| !events.is_empty()),
             list: list.into(),
             raw,
         }
@@ -44,14 +48,25 @@ impl fmt::Debug for Protocols {
     }
 }
 
-/// An event that a stream dissector reported.
-pub(crate) struct Message<'a> {
-    pub protocol: &'a dyn StreamProtocol,
-    pub event: EventId,
-    pub direction: Direction,
-    /// Where it is in that side's stream.
-    pub place: Range<u64>,
-    pub bytes: &'a [u8],
+/// What following a stream finds.
+pub(crate) enum Message<'a> {
+    /// An event that a stream dissector reported.
+    Event {
+        protocol: &'a dyn StreamProtocol,
+        event: EventId,
+        direction: Direction,
+        /// Where it is in that side's stream.
+        place: Range<u64>,
+        bytes: &'a [u8],
+        /// Where callbacks can leave how to read what comes next.
+        choice: &'a Cell<Option<ReadAs>>,
+    },
+    /// The first bytes of a stream that cannot be read as was asked.
+    Unrecognized {
+        direction: Direction,
+        offset: u64,
+        bytes: &'a [u8],
+    },
 }
 
 /// Memory for unfinished messages, shared by every connection of a worker.
@@ -110,12 +125,54 @@ impl Room {
 /// What is known of the protocol in a connection's streams.
 #[derive(Debug)]
 pub(crate) enum Follower {
-    /// Nothing, as there was no data yet. Its port may suggest one, by its place in
-    /// the list.
-    Undecided(Option<usize>),
+    /// Nothing, as there was no data yet.
+    Undecided(Start),
     Following(Box<Conversation>),
     /// Nothing more is wanted.
     Done,
+}
+
+/// How to choose the protocol, once there is data. Small, since every connection has
+/// one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Start {
+    how: How,
+    /// How many protocols came before in this connection.
+    depth: u8,
+    /// Sides that nothing more comes from.
+    done: [bool; 2],
+}
+
+#[derive(Debug, Clone, Copy)]
+enum How {
+    /// By what it looks like, among the protocols that are wanted.
+    Probe,
+    /// This one, by its place in the list.
+    Known(u32),
+    /// By what it looks like, as the application asked.
+    Guess,
+    /// The application asked for one that is not in the list.
+    Missing,
+}
+
+impl How {
+    fn asked(protocols: &Protocols, choice: ReadAs) -> Self {
+        let ReadAs::Protocol(id) = choice else {
+            return Self::Guess;
+        };
+        match protocols.list.iter().position(|(p, _)| p.protocol() == id) {
+            Some(index) => Self::Known(index as u32),
+            None => Self::Missing,
+        }
+    }
+}
+
+/// What a conversation wants after some data.
+enum Then {
+    GoOn,
+    Stop,
+    /// What comes next is to be read like this.
+    Turn(ReadAs),
 }
 
 /// What following a connection takes besides its unfinished messages, if the
@@ -127,6 +184,8 @@ pub(crate) struct Conversation {
     index: usize,
     dissector: Box<dyn StreamDissector>,
     sides: [Side; 2],
+    /// How many protocols came before in this connection.
+    depth: u8,
 }
 
 impl fmt::Debug for Conversation {
@@ -142,6 +201,8 @@ impl fmt::Debug for Conversation {
 struct Side {
     /// The start of a message that is not complete.
     left: Vec<u8>,
+    /// Where the bytes that came so far end.
+    end: u64,
     kept: Kept,
     /// How many more bytes nobody needs.
     skip: u64,
@@ -163,7 +224,28 @@ fn index(direction: Direction) -> usize {
     }
 }
 
+const DIRECTIONS: [Direction; 2] = [Direction::FromInitiator, Direction::FromResponder];
+
 impl Follower {
+    /// For a new connection. Its port may suggest a protocol, by its place in the
+    /// list.
+    pub fn by_port(hint: Option<usize>) -> Self {
+        Self::Undecided(Start {
+            how: hint.map_or(How::Probe, |index| How::Known(index as u32)),
+            depth: 0,
+            done: [false; 2],
+        })
+    }
+
+    /// For a new connection that the application wants read like this.
+    pub fn asked(protocols: &Protocols, choice: ReadAs) -> Self {
+        Self::Undecided(Start {
+            how: How::asked(protocols, choice),
+            depth: 0,
+            done: [false; 2],
+        })
+    }
+
     /// Whether anybody wants the bytes that this side sends.
     pub fn wants(&self, protocols: &Protocols, direction: Direction) -> bool {
         protocols.raw
@@ -188,20 +270,97 @@ impl Follower {
         ) {
             return;
         }
-        if let (Self::Undecided(hint), StreamOut::Data { bytes, .. }) = (&*self, &found) {
-            *self = match choose(protocols, *hint, bytes) {
+        let mut turn = self.read(protocols, found, room, out);
+        // What the old protocol did not read is for the new one, which may itself make
+        // way for another one.
+        let mut unread: [Option<(u64, Vec<u8>)>; 2] = [None, None];
+        while let (Some(choice), Self::Following(conversation)) = (turn.take(), &mut *self) {
+            let depth = conversation.depth + 1;
+            let mut done = [false; 2];
+            for (i, side) in conversation.sides.iter_mut().enumerate() {
+                done[i] = side.done || side.skip > 0;
+                if !side.left.is_empty() {
+                    let left = std::mem::take(&mut side.left);
+                    unread[i] = Some((side.end - left.len() as u64, left));
+                }
+            }
+            self.finish(room);
+            if usize::from(depth) < MAX_LAYERS {
+                *self = Self::Undecided(Start {
+                    how: How::asked(protocols, choice),
+                    depth,
+                    done,
+                });
+            }
+            for (direction, unread) in DIRECTIONS.into_iter().zip(&mut unread) {
+                let Some((offset, bytes)) = unread.take() else {
+                    continue;
+                };
+                let data = StreamOut::Data {
+                    direction,
+                    offset,
+                    bytes: &bytes,
+                };
+                turn = self.read(protocols, data, room, out);
+                room.give_back(bytes);
+                if turn.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Reads the next part of the stream. Returns how to read the rest if that is
+    /// another protocol.
+    fn read(
+        &mut self,
+        protocols: &Protocols,
+        found: StreamOut<'_>,
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) -> Option<ReadAs> {
+        if let (
+            Self::Undecided(start),
+            StreamOut::Data {
+                direction,
+                offset,
+                bytes,
+            },
+        ) = (&*self, &found)
+        {
+            let chosen = choose(protocols, start.how, bytes);
+            if matches!((chosen, start.how), (None, How::Guess | How::Missing)) {
+                out(Message::Unrecognized {
+                    direction: *direction,
+                    offset: *offset,
+                    bytes,
+                });
+            }
+            // Perhaps nobody wants its events.
+            let chosen = chosen.filter(|index| !protocols.list[*index].1.is_empty());
+            *self = match chosen {
                 Some(index) => Self::Following(Box::new(Conversation {
                     index,
                     dissector: protocols.list[index].0.open(),
-                    sides: Default::default(),
+                    sides: start.done.map(|done| Side {
+                        done,
+                        ..Side::default()
+                    }),
+                    depth: start.depth,
                 })),
                 None => Self::Done,
             };
         }
-        if let Self::Following(conversation) = self {
-            if !conversation.take(protocols, found, room, out) {
+        let Self::Following(conversation) = self else {
+            return None;
+        };
+        match conversation.take(protocols, found, room, out) {
+            Then::GoOn => None,
+            Then::Stop => {
                 self.finish(room);
+                None
             }
+            Then::Turn(choice) => Some(choice),
         }
     }
 
@@ -216,15 +375,19 @@ impl Follower {
     }
 }
 
-/// Chooses a stream's protocol: the one that its port suggests, or else the one
-/// that its first bytes look most like. `None` if nobody wants its events.
-fn choose(protocols: &Protocols, hint: Option<usize>, bytes: &[u8]) -> Option<usize> {
-    let wanted = |index: &usize| !protocols.list[*index].1.is_empty();
-    if hint.is_some() {
-        return hint.filter(wanted);
-    }
+/// Chooses a stream's protocol, perhaps by its first bytes. `None` if none fits.
+fn choose(protocols: &Protocols, how: How, bytes: &[u8]) -> Option<usize> {
+    let all = match how {
+        How::Known(index) => return Some(index as usize),
+        How::Missing => return None,
+        How::Guess => true,
+        How::Probe => false,
+    };
     let mut best = (Probe::No, None);
-    for index in (0..protocols.list.len()).filter(wanted) {
+    for index in 0..protocols.list.len() {
+        if !all && protocols.list[index].1.is_empty() {
+            continue;
+        }
         let probe = protocols.list[index].0.probe(bytes);
         if probe > best.0 {
             best = (probe, Some(index));
@@ -234,37 +397,44 @@ fn choose(protocols: &Protocols, hint: Option<usize>, bytes: &[u8]) -> Option<us
 }
 
 impl Conversation {
-    /// Returns whether it wants to go on.
     fn take(
         &mut self,
         protocols: &Protocols,
         found: StreamOut<'_>,
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
-    ) -> bool {
+    ) -> Then {
         let (protocol, wanted) = &protocols.list[self.index];
         let (StreamOut::Data { direction, .. }
         | StreamOut::Gap { direction, .. }
         | StreamOut::End { direction, .. }) = found
         else {
-            return true;
+            return Then::GoOn;
         };
-        let side = &mut self.sides[index(direction)];
+        let [first, second] = &mut self.sides;
+        let (side, other) = match direction {
+            Direction::FromInitiator => (first, second),
+            Direction::FromResponder => (second, first),
+        };
         if side.done {
-            return true;
+            return Then::GoOn;
         }
-        let mut stopped = false;
-        let mut emit = |event, bytes: &[u8], place| {
-            out(Message {
+        let go_on = |yes| if yes { Then::GoOn } else { Then::Stop };
+        let (mut stopped, mut turned) = (false, None);
+        let choice = Cell::new(None);
+        let mut emit = |event, direction, bytes: &[u8], place| {
+            out(Message::Event {
                 protocol: &**protocol,
                 event,
                 direction,
                 place,
                 bytes,
+                choice: &choice,
             });
         };
         let (offset, bytes) = match found {
             StreamOut::Data { offset, bytes, .. } => {
+                side.end = offset + bytes.len() as u64;
                 let skipped = side.skip.min(bytes.len() as u64);
                 side.skip -= skipped;
                 (offset + skipped, &bytes[skipped as usize..])
@@ -273,15 +443,15 @@ impl Conversation {
                 let skipped = side.skip.min(len);
                 side.skip -= skipped;
                 if skipped == len {
-                    return true;
+                    return Then::GoOn;
                 }
                 let lost = side.left.len() as u64 + len - skipped;
                 side.clear(room);
                 side.done = self.dissector.gap(direction, lost) == Resync::GiveUp;
-                return self.sides.iter().any(|side| !side.done);
+                return go_on(self.sides.iter().any(|side| !side.done));
             }
             StreamOut::End { offset, .. } => (offset, &[][..]),
-            _ => return true,
+            _ => return Then::GoOn,
         };
         let mut context = StreamContext {
             declared: protocol.events(),
@@ -290,16 +460,19 @@ impl Conversation {
             offset,
             data: &[],
             kept: &mut side.kept,
+            other_kept: &mut other.kept,
             room,
             emit: &mut emit,
             index: self.index,
             stopped: &mut stopped,
+            choice: &choice,
+            turned: &mut turned,
         };
         if matches!(found, StreamOut::End { .. }) {
             self.dissector.end(&mut context);
             side.clear(room);
             side.done = true;
-            return !stopped && self.sides.iter().any(|side| !side.done);
+            return go_on(!stopped && self.sides.iter().any(|side| !side.done));
         }
         let (left, skip) = (&mut side.left, &mut side.skip);
         let alive = if bytes.is_empty() {
@@ -332,7 +505,10 @@ impl Conversation {
                     }
                 }
         };
-        alive && !stopped
+        match turned {
+            Some(choice) if alive => Then::Turn(choice),
+            _ => go_on(alive && !stopped),
+        }
     }
 }
 
@@ -353,10 +529,13 @@ fn read(
             offset: offset + at as u64,
             data: &bytes[at..],
             kept: context.kept,
+            other_kept: context.other_kept,
             room: context.room,
             emit: context.emit,
             index: context.index,
             stopped: context.stopped,
+            choice: context.choice,
+            turned: context.turned,
         };
         let used = dissector.data(&bytes[at..], &mut context).ok()?;
         at = at.saturating_add(used);

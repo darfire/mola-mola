@@ -19,6 +19,9 @@ pub const TLS: ProtocolId = ProtocolId::new("tls");
 pub const RECORD: EventId = EventId::new(TLS, "record");
 /// The client opens the handshake. Happens again if the server asks for another
 /// one. The event's bytes are the handshake message, as for the next two.
+///
+/// TLS in a proxy's tunnel is only looked at if a callback for
+/// [`http::TUNNEL`](crate::http::TUNNEL) asks for it.
 pub const CLIENT_HELLO: EventId = EventId::new(TLS, "client_hello");
 /// The server answers, perhaps to ask for another client hello. See
 /// [`RETRY_RANDOM`].
