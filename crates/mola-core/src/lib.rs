@@ -20,6 +20,7 @@ mod keys;
 mod messages;
 mod mola;
 mod packet;
+mod panics;
 mod parallel;
 mod plan;
 mod reassembly;
@@ -41,14 +42,15 @@ pub use event::{
 };
 pub use events::{
     CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, DISCARDED, EventType,
-    Notice, OnLayer, PACKET, ProtocolEvent, STREAM_CONFLICT, STREAM_DATA, STREAM_END, STREAM_GAP,
-    STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, UNDISSECTED, Undissected, global,
+    Notice, OnLayer, PACKET, PANICKED, ProtocolEvent, STREAM_CONFLICT, STREAM_DATA, STREAM_END,
+    STREAM_GAP, STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, UNDISSECTED, Undissected, global,
 };
 pub use filter::Filter;
 pub use id::{EventId, FieldId, Names, ProtocolId};
 pub use keys::Keys;
 pub use mola::{Builder, Layers, MAX_LAYERS, Mola, PacketEvent};
 pub use packet::{LinkType, Packet, Timestamp};
+pub use panics::Panicked;
 pub use parallel::{FlowKey, KeyBuilder, PacketBlock, Parallel, StackKey, Walk, WorkerPanicked};
 pub use plan::BuildError;
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};

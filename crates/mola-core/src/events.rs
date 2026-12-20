@@ -8,10 +8,11 @@ use std::cell::Cell;
 use std::ops::{Deref, Range};
 
 use crate::connection::{Connection, Link};
+use crate::panics;
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, Field, FieldId, Layer, Origin,
-    PacketEvent, ProtocolId, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
-    StreamRetransmission, Timestamp, UndissectedReason, Value,
+    PacketEvent, Panicked, ProtocolId, StreamConflict, StreamData, StreamEnd, StreamGap,
+    StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
 };
 
 /// Something that happened, and where.
@@ -142,10 +143,41 @@ impl<'a> Deref for ProtocolEvent<'a> {
     }
 }
 
-/// A callback, boxed. Workers share callbacks, so they cannot change what they
-/// capture; they change the application's state, `S`.
-pub(crate) type Callback<S, E> =
-    Box<dyn for<'a, 'b> Fn(&'b mut S, &'b mut <E as EventType>::Data<'a>) + Send + Sync>;
+/// Workers share callbacks, so they cannot change what they capture; they change
+/// the application's state, `S`.
+type Function<S, E> =
+    dyn for<'a, 'b> Fn(&'b mut S, &'b mut <E as EventType>::Data<'a>) + Send + Sync;
+
+/// A registered callback.
+pub struct Callback<S, E: EventType> {
+    function: Box<Function<S, E>>,
+    /// Whether its panics are caught.
+    catches: bool,
+}
+
+impl<S, E: EventType> Callback<S, E> {
+    pub(crate) fn new(function: Box<Function<S, E>>) -> Self {
+        Self {
+            function,
+            catches: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn call(&self, state: &mut S, data: &mut E::Data<'_>) {
+        if self.catches {
+            self.call_caught(state, data);
+        } else {
+            (self.function)(state, data);
+        }
+    }
+
+    // Out of line, so that runs without it do not pay for it.
+    #[inline(never)]
+    fn call_caught(&self, state: &mut S, data: &mut E::Data<'_>) {
+        panics::guard(None, || (self.function)(state, data));
+    }
+}
 
 /// Every registered callback.
 pub struct Callbacks<S> {
@@ -163,6 +195,7 @@ pub struct Callbacks<S> {
     pub(crate) stream_retransmission: Vec<Callback<S, global::OnStreamRetransmission>>,
     pub(crate) stream_out_of_order: Vec<Callback<S, global::OnStreamOutOfOrder>>,
     pub(crate) stream_conflict: Vec<Callback<S, global::OnStreamConflict>>,
+    pub(crate) panicked: Vec<Callback<S, global::OnPanicked>>,
 }
 
 impl<S> Default for Callbacks<S> {
@@ -182,7 +215,32 @@ impl<S> Default for Callbacks<S> {
             stream_retransmission: Vec::new(),
             stream_out_of_order: Vec::new(),
             stream_conflict: Vec::new(),
+            panicked: Vec::new(),
         }
+    }
+}
+
+impl<S> Callbacks<S> {
+    /// From now on, catches the panics of every callback.
+    pub(crate) fn catch_panics(&mut self) {
+        fn all<S, E: EventType>(list: &mut [Callback<S, E>]) {
+            list.iter_mut().for_each(|callback| callback.catches = true);
+        }
+        self.layer.iter_mut().for_each(|(_, c)| c.catches = true);
+        self.protocol.iter_mut().for_each(|(_, c)| c.catches = true);
+        all(&mut self.packet);
+        all(&mut self.undissected);
+        all(&mut self.discarded);
+        all(&mut self.connection_start);
+        all(&mut self.connection_packet);
+        all(&mut self.connection_end);
+        all(&mut self.stream_data);
+        all(&mut self.stream_gap);
+        all(&mut self.stream_end);
+        all(&mut self.stream_retransmission);
+        all(&mut self.stream_out_of_order);
+        all(&mut self.stream_conflict);
+        all(&mut self.panicked);
     }
 }
 
@@ -292,10 +350,28 @@ pub mod global {
         /// else than the receiver. Noticed only while the first version waits for
         /// data before it, since nothing is kept once it was passed on.
         STREAM_CONFLICT = OnStreamConflict => Notice<'a, StreamConflict<'a>>, stream_conflict;
+        /// Happens when a callback or a dissector panicked. Registering it keeps the
+        /// panic from ending the run; without it, panics go on as usual.
+        ///
+        /// A callback that panics is left at that point, and may leave the
+        /// application's state half changed. The others still run. A dissector that
+        /// panics counts as one that found an [error](crate::DissectError::Panicked):
+        /// the layer is reported, and the rest of the packet is not looked at. If it
+        /// was following a stream, it no longer follows that connection.
+        ///
+        /// Comes after the other events of the packet. At most 16 are reported for
+        /// each packet. A panic in a callback for this event is not reported.
+        ///
+        /// Not caught: panics in Mola itself, in functions that decode a custom field
+        /// when a filter uses it, and in programs built with `panic = "abort"`. Each
+        /// panic still goes through the panic hook, which prints it, unless the
+        /// application [sets another](std::panic::set_hook).
+        PANICKED = OnPanicked => Notice<'a, Panicked>, panicked;
     }
 }
 
 pub use global::{
-    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, PACKET, STREAM_CONFLICT,
-    STREAM_DATA, STREAM_END, STREAM_GAP, STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, UNDISSECTED,
+    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, PACKET, PANICKED,
+    STREAM_CONFLICT, STREAM_DATA, STREAM_END, STREAM_GAP, STREAM_OUT_OF_ORDER,
+    STREAM_RETRANSMISSION, UNDISSECTED,
 };

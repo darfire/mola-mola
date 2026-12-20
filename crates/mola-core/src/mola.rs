@@ -9,8 +9,9 @@ use std::sync::Arc;
 use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::event::FieldSource;
-use crate::events::{Callbacks, ConnectionStart, ProtocolEvent};
+use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent};
 use crate::messages::{Message, Protocols};
+use crate::panics;
 use crate::plan::{Ahead, Needs, Plan};
 use crate::reassembly::{Arrival, Reassembler};
 use crate::registry::Entry;
@@ -63,6 +64,8 @@ pub(crate) struct Setup<S> {
     /// The events wanted from each registered protocol.
     wanted: Box<[Vec<EventId>]>,
     stream_protocols: Protocols,
+    /// Whether panics in callbacks and dissectors are caught.
+    pub catches: bool,
     pub fragment_limits: ReassemblyLimits,
     connection_limits: ConnectionLimits,
 }
@@ -130,7 +133,7 @@ impl<S> Builder<S> {
         event: E,
         callback: impl for<'a, 'b> Fn(&'b mut S, &'b mut E::Data<'a>) + Send + Sync + 'static,
     ) -> Self {
-        event.register(Box::new(callback), &mut self.callbacks);
+        event.register(Callback::new(Box::new(callback)), &mut self.callbacks);
         self
     }
 
@@ -190,8 +193,13 @@ impl<S> Builder<S> {
         Parallel::new(self.setup()?, workers, keys.into_iter().collect())
     }
 
-    fn setup(self) -> Result<Setup<S>, BuildError> {
-        let callbacks = self.callbacks;
+    fn setup(mut self) -> Result<Setup<S>, BuildError> {
+        let mut callbacks = self.callbacks;
+        let catches = !callbacks.panicked.is_empty();
+        if catches {
+            callbacks.catch_panics();
+            self.registry = self.registry.caught();
+        }
         let streams = !callbacks.stream_data.is_empty()
             || !callbacks.stream_gap.is_empty()
             || !callbacks.stream_retransmission.is_empty()
@@ -247,6 +255,7 @@ impl<S> Builder<S> {
             callbacks,
             layer_callbacks,
             wanted,
+            catches,
             fragment_limits: self.fragment_limits,
             connection_limits: self.connection_limits,
         })
@@ -329,6 +338,34 @@ impl<S> Live<S> {
     }
 
     pub fn process(&mut self, setup: &Setup<S>, packet: &Packet<'_>) {
+        self.analyze(setup, packet);
+        if setup.catches && panics::any() {
+            self.report_panics(setup, packet.timestamp);
+        }
+    }
+
+    /// Reports what was caught since the last call.
+    #[cold]
+    #[inline(never)]
+    fn report_panics(&mut self, setup: &Setup<S>, timestamp: Option<Timestamp>) {
+        for what in panics::take() {
+            for callback in &setup.callbacks.panicked {
+                let mut notice = Notice {
+                    packet: self.last_packet,
+                    timestamp,
+                    origin: Origin::Packet,
+                    what: what.clone(),
+                    connection: Link::None,
+                    skip: None,
+                };
+                callback.call(&mut self.state, &mut notice);
+            }
+            // Not those in these callbacks, or it might never end.
+            panics::take();
+        }
+    }
+
+    fn analyze(&mut self, setup: &Setup<S>, packet: &Packet<'_>) {
         self.last_packet = packet.number;
         if let Some(now) = packet.timestamp {
             self.expire(setup, packet.number, now);
@@ -369,6 +406,9 @@ impl<S> Live<S> {
 
     pub fn tick(&mut self, setup: &Setup<S>, now: Timestamp) {
         self.expire(setup, self.last_packet, now);
+        if setup.catches {
+            self.report_panics(setup, Some(now));
+        }
     }
 
     fn expire(&mut self, setup: &Setup<S>, packet: u64, now: Timestamp) {
@@ -405,6 +445,9 @@ impl<S> Live<S> {
         let state = &mut live.state;
         live.tracker
             .finish(&mut |out| end_connection(&setup.callbacks, state, &at, out));
+        if setup.catches {
+            live.report_panics(setup, None);
+        }
         live.state
     }
 }
@@ -783,7 +826,7 @@ impl<S> Walk<'_, S> {
                 skip: Some(&self.skip),
             };
             for callback in callbacks {
-                callback(&mut live.state, &mut notice);
+                callback.call(&mut live.state, &mut notice);
             }
         }
     }
@@ -813,7 +856,7 @@ impl<S> Walk<'_, S> {
             }
             notice.skip = Some(&self.skip);
             for index in wanted {
-                callbacks.layer[*index].1(&mut live.state, &mut notice);
+                callbacks.layer[*index].1.call(&mut live.state, &mut notice);
             }
         }
         if let Some(track) = track {
@@ -861,7 +904,7 @@ impl<S> Walk<'_, S> {
                 skip: Some(&self.skip),
             };
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
-                callback(&mut live.state, &mut notice);
+                callback.call(&mut live.state, &mut notice);
             }
             if self.skip.get() {
                 return;
@@ -887,7 +930,7 @@ impl<S> Walk<'_, S> {
             skip: &self.skip,
         };
         for callback in callbacks {
-            callback(&mut live.state, &mut event);
+            callback.call(&mut live.state, &mut event);
         }
         if self.skip.take() {
             self.skip();
@@ -1134,16 +1177,16 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                         connection: info,
                         keys: at.keys,
                     };
-                    callback(state, &mut at.notice(of, what));
+                    callback.call(state, &mut at.notice(of, what));
                 }
             }
             for callback in &callbacks.connection_packet {
-                callback(state, &mut at.notice(of, info));
+                callback.call(state, &mut at.notice(of, info));
             }
         }
         Out::Ended(of, end) => {
             for callback in &callbacks.connection_end {
-                callback(state, &mut at.notice(of, end));
+                callback.call(state, &mut at.notice(of, end));
             }
         }
         Out::Stream(
@@ -1161,7 +1204,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     offset,
                     bytes: Cow::Borrowed(bytes),
                 };
-                callback(state, &mut at.notice(of, what));
+                callback.call(state, &mut at.notice(of, what));
             }
         }
         Out::Stream(
@@ -1179,7 +1222,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     offset,
                     len,
                 };
-                callback(state, &mut at.notice(of, what));
+                callback.call(state, &mut at.notice(of, what));
             }
         }
         Out::Stream(
@@ -1197,7 +1240,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     offset,
                     len,
                 };
-                callback(state, &mut at.notice(of, what));
+                callback.call(state, &mut at.notice(of, what));
             }
         }
         Out::Stream(
@@ -1217,7 +1260,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     len,
                     ahead,
                 };
-                callback(state, &mut at.notice(of, what));
+                callback.call(state, &mut at.notice(of, what));
             }
         }
         Out::Stream(
@@ -1237,7 +1280,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     kept: Cow::Borrowed(kept),
                     dropped: Cow::Borrowed(dropped),
                 };
-                callback(state, &mut at.notice(of, what));
+                callback.call(state, &mut at.notice(of, what));
             }
         }
         Out::Message(of, message) => {
@@ -1269,7 +1312,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     direction,
                     place: place.clone(),
                 };
-                callback(
+                callback.call(
                     state,
                     &mut Notice {
                         packet: at.packet,
@@ -1289,7 +1332,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                     direction,
                     offset,
                 };
-                callback(state, &mut at.notice(of, what));
+                callback.call(state, &mut at.notice(of, what));
             }
         }
     }
@@ -1311,7 +1354,7 @@ fn discarded<S>(
             connection: Link::None,
             skip: None,
         };
-        callback(state, &mut notice);
+        callback.call(state, &mut notice);
     }
 }
 

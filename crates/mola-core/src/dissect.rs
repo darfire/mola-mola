@@ -25,6 +25,9 @@ pub enum DissectError {
     Truncated,
     /// The data breaks the protocol's rules, as described.
     Invalid(&'static str),
+    /// The dissector has a bug, and panicked. Only if
+    /// [`PANICKED`](crate::PANICKED) is registered.
+    Panicked,
 }
 
 impl fmt::Display for DissectError {
@@ -32,6 +35,7 @@ impl fmt::Display for DissectError {
         match self {
             Self::Truncated => f.write_str("data ended early"),
             Self::Invalid(what) => f.write_str(what),
+            Self::Panicked => f.write_str("the dissector panicked"),
         }
     }
 }

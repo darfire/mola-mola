@@ -2,6 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::hash::FastMap;
+use crate::panics::{CaughtPacket, CaughtStream};
 use crate::{
     Carries, EventId, FieldId, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Selector,
     StreamProtocol,
@@ -147,6 +148,17 @@ impl Registry {
             None => self.streams.push(dissector),
         }
         self.note_dual(protocol);
+        self
+    }
+
+    /// The same dissectors, with their panics caught.
+    pub(crate) fn caught(mut self) -> Self {
+        for entry in &mut self.packet {
+            entry.dissector = Arc::new(CaughtPacket(Arc::clone(&entry.dissector)));
+        }
+        for dissector in &mut self.streams {
+            *dissector = Arc::new(CaughtStream(Arc::clone(dissector)));
+        }
         self
     }
 

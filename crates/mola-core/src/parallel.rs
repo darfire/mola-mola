@@ -12,6 +12,7 @@ use std::time::Duration;
 use crate::capture::{Pulled, pull};
 use crate::event::FieldSource;
 use crate::mola::{Live, Setup, recycle};
+use crate::panics;
 use crate::plan::{Ahead, Fixed, Needs, Plan};
 use crate::{
     BuildError, Capture, CaptureRun, Field, FieldId, Filter, Fragment, FragmentKey, Keys, Layer,
@@ -759,9 +760,19 @@ impl<S> Parallel<S> {
             return Err(BuildError::NotAKey(id));
         }
         let compile = |stack| Program::compile(&setup.registry, stack);
-        let programs = keys.iter().map(|key| key.stack.as_ref().map(compile));
+        let programs: Vec<_> = keys
+            .iter()
+            .map(|key| key.stack.as_ref().map(compile))
+            .collect();
+        let mut keys = keys;
+        if setup.catches {
+            for custom in keys.iter_mut().filter_map(|key| key.custom.as_mut()) {
+                let function = Arc::clone(custom);
+                *custom = Arc::new(move |layer, key| panics::flow_key(|| function(layer, key)));
+            }
+        }
         Ok(Self {
-            programs: programs.collect(),
+            programs,
             setup,
             workers: workers.max(1),
             keys,
@@ -984,11 +995,7 @@ impl<S> Parallel<S> {
                 match handle.join() {
                     Ok(state) => states.push(state),
                     Err(panic) => {
-                        let message = panic
-                            .downcast_ref::<&str>()
-                            .map(|s| (*s).to_owned())
-                            .or_else(|| panic.downcast_ref::<String>().cloned())
-                            .unwrap_or_default();
+                        let message = panics::message(&*panic);
                         return Err(WorkerPanicked { worker, message });
                     }
                 }
@@ -1232,6 +1239,13 @@ struct Distributor<'r, H> {
     next: usize,
     now: Option<Timestamp>,
     timeout: Duration,
+}
+
+impl<H> Drop for Distributor<'_, H> {
+    fn drop(&mut self) {
+        // Workers look at the same packets, and report what happens there.
+        panics::take();
+    }
 }
 
 impl<'r, H> Distributor<'r, H> {
