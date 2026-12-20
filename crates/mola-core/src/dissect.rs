@@ -1,11 +1,12 @@
 use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::messages::{InnerStreams, Kept, Message, Noted, Protocols, Room, Told};
 use crate::path::Node;
-use crate::{EventId, Field, FieldId, Keys, LinkType, Path, ProtocolId, Timestamp, Value};
+use crate::{EventId, Field, FieldId, Keys, Layer, LinkType, Path, ProtocolId, Timestamp, Value};
 
 /// A key that leads to the protocol of a payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -557,6 +558,15 @@ pub trait StreamProtocol: Send + Sync {
     /// Creates the state for one connection.
     fn open(&self) -> Box<dyn StreamDissector>;
 
+    /// The same for a stream that another protocol opened inside its own, such as one of
+    /// HTTP/2, if this one wants to know about it. `opening` is the event that
+    /// the application chose this protocol in. `None`, as by default, uses [`open`](Self::open).
+    ///
+    /// A stream can stay open for long, so keep no more than needed.
+    fn open_inside(&self, _opening: &Layer<'_>) -> Option<Box<dyn StreamDissector>> {
+        None
+    }
+
     /// Finds the fields of an event in its bytes, if somebody wants to see them.
     /// Fields that do not fit are left out.
     fn parse_fields(&self, _event: EventId, _data: &[u8], _list: &mut FieldList<'_>) {}
@@ -619,6 +629,8 @@ pub struct StreamContext<'a> {
     pub(crate) choice: &'a Cell<Option<ReadAs>>,
     /// How to read what comes next, once this protocol is done.
     pub(crate) turned: &'a mut Option<ReadAs>,
+    /// A field that its events have besides.
+    pub(crate) known: Option<(FieldId, Arc<str>)>,
 }
 
 impl<'a> StreamContext<'a> {
@@ -679,6 +691,7 @@ impl<'a> StreamContext<'a> {
                 event,
                 place,
                 bytes,
+                known: self.known.as_ref().map(|(id, text)| (*id, &**text)),
                 choice: self.choice,
             },
         });
@@ -721,6 +734,7 @@ impl<'a> StreamContext<'a> {
                 event,
                 place,
                 bytes: &kept.bytes,
+                known: self.known.as_ref().map(|(id, text)| (*id, &**text)),
                 choice: self.choice,
             },
         });
@@ -788,6 +802,12 @@ impl<'a> StreamContext<'a> {
             *self.reserved += bytes;
         }
         fits
+    }
+
+    /// Gives the events of this message a field that is not in their bytes, such as
+    /// something from before. There can be one.
+    pub fn know(&mut self, field: FieldId, value: Arc<str>) {
+        self.known = Some((field, value));
     }
 
     /// What was kept from this side.
@@ -873,7 +893,7 @@ impl<'a> StreamContext<'a> {
         debug_assert!(self.protocols.get(self.index).has_inner());
         if self.inner.get(self.selected).is_none() {
             let choice = self.ask(event, true);
-            self.start_inner(choice);
+            self.start_inner(event, choice);
         }
     }
 

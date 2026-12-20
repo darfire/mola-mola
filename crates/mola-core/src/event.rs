@@ -307,6 +307,8 @@ pub(crate) enum FieldSource<'a> {
         protocol: &'a dyn StreamProtocol,
         event: EventId,
         data: &'a [u8],
+        /// What the dissector knows besides.
+        known: Option<(FieldId, &'a str)>,
     },
     Owned(Vec<Field<'static>>),
 }
@@ -326,7 +328,12 @@ impl Layer<'_> {
                 }
                 self.visit_listed(data, &mut visit);
             }
-            FieldSource::Message { data, .. } => self.visit_listed(data, &mut visit),
+            FieldSource::Message { data, known, .. } => {
+                if let Some((id, text)) = known {
+                    visit(Field::new(*id, *text));
+                }
+                self.visit_listed(data, &mut visit);
+            }
             FieldSource::Owned(fields) => fields.iter().for_each(|f| visit(f.borrowed())),
         }
     }
@@ -354,6 +361,10 @@ impl Layer<'_> {
             return None;
         }
         let data = match &self.source {
+            FieldSource::Message {
+                known: Some((known, text)),
+                ..
+            } if *known == id => return Some(Field::new(id, *text)),
             FieldSource::Dissector { data, .. } | FieldSource::Message { data, .. } => *data,
             FieldSource::Owned(fields) => {
                 return fields.iter().find(|f| f.id == id).map(Field::borrowed);
@@ -395,6 +406,7 @@ impl Layer<'_> {
                 protocol,
                 event,
                 data,
+                ..
             } => protocol.parse_fields(*event, data, &mut list),
             FieldSource::Owned(_) => {}
         }

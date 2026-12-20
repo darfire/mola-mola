@@ -1,37 +1,40 @@
 //! gRPC: the messages of remote calls, each call in a stream of [HTTP/2](crate::http2).
 //!
-//! The application decides to read them, by the stream's headers. Those also have the
-//! rest: the request's target says which method is called, and what comes after the last
-//! message says in `grpc-status` how it went.
+//! The application decides to read them, by the stream's headers. What comes after the
+//! last message says in `grpc-status` how the call went.
 //!
 //! ```
 //! use mola_core::Mola;
 //! use mola_protocols::{grpc, http, http2, registry};
 //!
 //! Mola::new(registry())
-//!     .on(http2::STREAM_START, |calls: &mut Vec<String>, stream| {
+//!     .on(http2::STREAM_START, |_, stream| {
 //!         let kind = http::header(stream, "content-type").map(|kind| kind.to_string());
 //!         if kind.is_some_and(|kind| kind.starts_with("application/grpc")) {
 //!             stream.read_as(grpc::GRPC);
-//!             calls.extend(http::header(stream, ":path").map(|path| path.to_string()));
 //!         }
 //!     })
-//!     .on(grpc::MESSAGE, |calls, message| {
-//!         calls.push(format!("{} bytes", message.bytes.len()));
+//!     .on(grpc::MESSAGE, |calls: &mut Vec<String>, message| {
+//!         if let Some(method) = message.value(grpc::METHOD) {
+//!             calls.push(format!("{method}: {} bytes", message.bytes.len()));
+//!         }
 //!     })
 //!     .on(http::END, |calls, end| {
 //!         calls.extend(http::header(end, "grpc-status").map(|status| status.to_string()));
 //!     });
 //! ```
 //!
-//! Messages are most often in Protocol Buffers, whose numbered fields
-//! [`protobuf`](crate::protobuf) reads.
+//! Messages are most often in Protocol Buffers. [`protobuf`](crate::protobuf) reads them,
+//! with their definitions or without.
+
+use std::sync::Arc;
 
 use mola_core::{
-    Direction, DissectError, EventId, FieldId, ProtocolId, StreamContext, StreamDissector,
-    StreamProtocol,
+    Direction, DissectError, EventId, FieldId, Layer, ProtocolId, StreamContext, StreamDissector,
+    StreamProtocol, decode, fields,
 };
 
+use crate::http;
 use crate::messages::Message;
 
 /// gRPC.
@@ -46,6 +49,18 @@ pub const COMPRESSED: EventId = EventId::new(GRPC, "compressed");
 /// event's bytes are its beginning. The rest is left out.
 pub const TOO_LONG: EventId = EventId::new(GRPC, "too_long");
 
+fields! {
+    /// Every field of gRPC.
+    pub const FIELDS;
+
+    /// The method that is called, such as `/shop.Cart/AddItem`. Every message has it, in
+    /// either direction, unless it was not seen or is too long.
+    pub const METHOD = FieldId::new(GRPC, "method", decode::text);
+}
+
+/// The longest method to remember with each stream.
+const MAX_METHOD: usize = 400;
+
 /// Dissects gRPC.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Grpc;
@@ -56,7 +71,7 @@ impl StreamProtocol for Grpc {
     }
 
     fn fields(&self) -> &'static [FieldId] {
-        &[]
+        FIELDS
     }
 
     fn events(&self) -> &'static [EventId] {
@@ -68,6 +83,15 @@ impl StreamProtocol for Grpc {
     fn open(&self) -> Box<dyn StreamDissector> {
         Box::new(Conversation::default())
     }
+
+    fn open_inside(&self, opening: &Layer<'_>) -> Option<Box<dyn StreamDissector>> {
+        let method = http::header(opening, ":path")?.to_string();
+        let method = (method.len() <= MAX_METHOD).then(|| method.into());
+        Some(Box::new(Conversation {
+            method,
+            ..Conversation::default()
+        }))
+    }
 }
 
 /// What comes before each message: whether it is compressed, and its length.
@@ -75,6 +99,7 @@ const PREFIX: usize = 5;
 
 #[derive(Debug, Default)]
 struct Conversation {
+    method: Option<Arc<str>>,
     /// The message that is not complete yet, how much is to come, and what it will be
     /// reported as.
     sides: [Option<(Message, usize, EventId)>; 2],
@@ -86,6 +111,9 @@ impl StreamDissector for Conversation {
         data: &[u8],
         context: &mut StreamContext<'_>,
     ) -> Result<usize, DissectError> {
+        if let Some(method) = &self.method {
+            context.know(METHOD, Arc::clone(method));
+        }
         let side = match context.direction() {
             Direction::FromInitiator => &mut self.sides[0],
             Direction::FromResponder => &mut self.sides[1],

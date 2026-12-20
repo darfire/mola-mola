@@ -1529,6 +1529,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                         event,
                         place,
                         bytes,
+                        known,
                         choice,
                     },
             },
@@ -1547,6 +1548,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                             protocol,
                             event,
                             data: bytes,
+                            known,
                         },
                     },
                 };

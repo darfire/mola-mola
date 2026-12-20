@@ -6,12 +6,13 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::event::FieldSource;
 use crate::memory::{ALLOCATION, Pool};
 use crate::path::{Before, Node};
 use crate::streams::StreamOut;
 use crate::{
-    Direction, EventId, MAX_LAYERS, Path, Probe, ProtocolId, ReadAs, Resync, StreamContext,
-    StreamDissector, StreamProtocol,
+    Direction, EventId, FieldId, Layer, MAX_LAYERS, Path, Probe, ProtocolId, ReadAs, Resync,
+    StreamContext, StreamDissector, StreamProtocol,
 };
 
 /// A stream protocol, and the events that are wanted from it.
@@ -93,6 +94,8 @@ pub(crate) enum Told<'a> {
         /// Where it is in that side's stream.
         place: Range<u64>,
         bytes: &'a [u8],
+        /// A field that is not in the bytes.
+        known: Option<(FieldId, &'a str)>,
         /// Where callbacks can leave how to read what comes next.
         choice: &'a Cell<Option<ReadAs>>,
     },
@@ -187,6 +190,16 @@ pub(crate) struct Start {
     /// The first bytes of each side and where they start, if they were too few to choose
     /// by.
     waiting: Option<Box<Waiting>>,
+    /// The protocol's state, if it wanted to know how the stream was opened.
+    ready: Option<Opened>,
+}
+
+pub(crate) struct Opened(Box<dyn StreamDissector>);
+
+impl fmt::Debug for Opened {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Opened")
+    }
 }
 
 type Waiting = [(u64, Vec<u8>); 2];
@@ -461,7 +474,7 @@ impl Inner {
 }
 
 impl StreamContext<'_> {
-    pub(crate) fn start_inner(&mut self, choice: Option<ReadAs>) {
+    pub(crate) fn start_inner(&mut self, event: EventId, choice: Option<ReadAs>) {
         let Err(at) = self.inner.find(self.selected) else {
             return;
         };
@@ -475,22 +488,52 @@ impl StreamContext<'_> {
             return;
         }
         self.room.pool.add(counted);
-        let start = |choice| Start {
-            how: How::asked(self.protocols, choice),
+        let start = |ready, how| Start {
+            how,
             depth: self.depth + 1,
             before: None,
             done: [false; 2],
             waiting: None,
+            ready,
         };
         let inner = Box::new(Inner {
             protocol: self.protocols.get(self.index).protocol(),
             wanted,
-            follower: choice.map_or(Follower::Done, |choice| Follower::Undecided(start(choice))),
+            follower: choice.map_or(Follower::Done, |choice| {
+                let how = How::asked(self.protocols, choice);
+                Follower::Undecided(start(self.opened(event, how), how))
+            }),
             at: [0; 2],
             over: [false; 2],
             counted,
         });
         self.inner.0.insert(at, (self.selected, inner));
+    }
+
+    /// The state of a protocol for a stream that this event opened, if it wants to know
+    /// about that.
+    fn opened(&self, event: EventId, how: How) -> Option<Opened> {
+        let How::Known(index) = how else {
+            return None;
+        };
+        let wanted = &self.protocols.list[index as usize];
+        if !wanted.follow {
+            return None;
+        }
+        let bytes = &self.noted.kept.bytes;
+        let opening = Layer {
+            protocol: event.protocol(),
+            offset: 0,
+            len: bytes.len(),
+            error: None,
+            source: FieldSource::Message {
+                protocol: self.protocols.get(self.index),
+                event,
+                data: bytes,
+                known: None,
+            },
+        };
+        wanted.protocol.open_inside(&opening).map(Opened)
     }
 
     /// Passes on what the dissector made for the selected stream, if that is `good`.
@@ -577,6 +620,7 @@ impl Follower {
             before: None,
             done: [false; 2],
             waiting: None,
+            ready: None,
         })
     }
 
@@ -588,6 +632,7 @@ impl Follower {
             before: None,
             done: [false; 2],
             waiting: None,
+            ready: None,
         })
     }
 
@@ -678,6 +723,7 @@ impl Follower {
                         before,
                         done,
                         waiting: None,
+                        ready: None,
                     });
                 }
             }
@@ -817,7 +863,10 @@ impl Follower {
                 Some(index) => {
                     let conversation = Box::new(Conversation {
                         index,
-                        dissector: protocols.get(index).open(),
+                        dissector: match start.ready.take() {
+                            Some(Opened(dissector)) => dissector,
+                            None => protocols.get(index).open(),
+                        },
                         sides: start.done.map(|done| Side {
                             done,
                             ..Side::default()
@@ -956,6 +1005,7 @@ impl Conversation {
             stopped: &mut stopped,
             choice: &choice,
             turned: &mut turned,
+            known: None,
         };
         if matches!(found, StreamOut::End { .. }) {
             self.dissector.end(&mut context);
@@ -1037,6 +1087,7 @@ fn read(
             stopped: context.stopped,
             choice: context.choice,
             turned: context.turned,
+            known: None,
         };
         let used = dissector.data(&bytes[at..], &mut context);
         context.pass_on_made(used.is_ok());

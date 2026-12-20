@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    Carries, Connections, Direction, DissectError, EventId, FieldId, FieldList, LayerContext,
-    Layout, Next, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Resync, StreamContext,
-    StreamDissector, StreamProtocol,
+    Carries, Connections, Direction, DissectError, EventId, FieldId, FieldList, Layer,
+    LayerContext, Layout, Next, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Resync,
+    StreamContext, StreamDissector, StreamProtocol,
 };
 
 /// A panic that did not end the run. See [`PANICKED`](crate::PANICKED).
@@ -183,6 +183,16 @@ impl StreamProtocol for CaughtStream {
             protocol,
             reader: guard(Some(protocol), || self.0.open()),
         })
+    }
+
+    fn open_inside(&self, opening: &Layer<'_>) -> Option<Box<dyn StreamDissector>> {
+        let protocol = self.protocol();
+        // Caught, it counts as a reader that panicked.
+        let reader = match guard(Some(protocol), || self.0.open_inside(opening)) {
+            Some(reader) => Some(reader?),
+            None => None,
+        };
+        Some(Box::new(CaughtReader { protocol, reader }))
     }
 
     /// As for packets.

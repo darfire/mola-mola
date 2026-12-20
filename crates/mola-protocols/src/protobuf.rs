@@ -1,5 +1,11 @@
-//! Protocol Buffers, as far as they can be read without the definition of a message:
-//! numbered fields, without their names or exact types.
+//! Protocol Buffers, with the definitions of their messages or without.
+//!
+//! Without them, [`Fields`] finds a message's numbered fields, but neither names nor exact
+//! types. With them, a [`Schema`] knows those too.
+
+mod schema;
+
+pub use schema::{Definition, Item, Items, Message, Method, Schema, Typed};
 
 /// The fields of a message, in order. Ends early if the rest is malformed, see
 /// [`rest`](Self::rest).

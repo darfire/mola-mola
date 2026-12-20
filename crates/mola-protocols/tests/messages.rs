@@ -316,6 +316,10 @@ fn websocket_in_http2() {
 fn calls() -> Builder<Log> {
     Mola::new(registry())
         .on(http2::STREAM_START, |_, stream| stream.read_as(grpc::GRPC))
+        .on(grpc::MESSAGE, |_, message| {
+            assert_eq!(message.value(grpc::METHOD), Some("/a.B/C".into()));
+            assert_eq!(message.fields().len(), 1);
+        })
         .on(grpc::MESSAGE, log)
         .on(grpc::COMPRESSED, log)
         .on(grpc::TOO_LONG, log)
