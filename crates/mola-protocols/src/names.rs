@@ -946,3 +946,17 @@ pub(crate) const SSH_DISCONNECT_REASONS: Names = Names::new(&[
     (14, "no more authentication methods"),
     (15, "illegal user name"),
 ]);
+
+/// How much to prefer a router.
+pub(crate) const ROUTER_PREFERENCES: Names =
+    Names::new(&[(0, "medium"), (1, "high"), (2, "reserved"), (3, "low")]);
+
+/// What a host says about a multicast group.
+pub(crate) const MLD_RECORDS: Names = Names::new(&[
+    (1, "listens to these senders"),
+    (2, "listens to all but these senders"),
+    (3, "now listens to these senders"),
+    (4, "now listens to all but these senders"),
+    (5, "also listens to these senders"),
+    (6, "no longer listens to these senders"),
+]);

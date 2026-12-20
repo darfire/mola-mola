@@ -4,10 +4,24 @@
 //! up as further layers. A [`Filter`](mola_core::Filter) sees those too, so
 //! that one on an address or port also covers the errors about it. Quotes are
 //! often cut short, so errors in those layers are normal.
+//!
+//! There is an event for each common kind of message. Those in quotes do not count:
+//!
+//! ```
+//! use mola_core::Mola;
+//! use mola_protocols::{icmp, registry};
+//!
+//! Mola::new(registry()).on(icmp::UNREACHABLE, |log: &mut Vec<String>, error| {
+//!     // Such as "port unreachable"
+//!     log.extend(error.value(icmp::REASON).map(|reason| reason.to_string()));
+//! });
+//! ```
+
+use std::ops::Range;
 
 use mola_core::{
-    Carries, DissectError, FieldId, FieldList, LayerContext, Next, OnLayer, PacketDissector,
-    ProtocolId, decode, fields,
+    Carries, DissectError, EventId, FieldId, FieldList, LayerContext, Next, OnLayer,
+    PacketDissector, ProtocolId, Value, decode, fields,
 };
 
 use crate::{ip, names};
@@ -17,6 +31,30 @@ pub const ICMP: ProtocolId = ProtocolId::new("icmp");
 
 /// Happens for each layer of this protocol.
 pub const LAYER: OnLayer = OnLayer::new(ICMP);
+
+/// Somebody asks whether a host is there. The event's bytes are the message, as for the
+/// others.
+pub const ECHO_REQUEST: EventId = EventId::new(ICMP, "echo_request");
+/// The answer, with the same [`ID`] and [`SEQ`].
+pub const ECHO_REPLY: EventId = EventId::new(ICMP, "echo_reply");
+/// A packet could not be delivered, for the reason in [`REASON`].
+pub const UNREACHABLE: EventId = EventId::new(ICMP, "unreachable");
+/// A router knows a better one: see [`GATEWAY`].
+pub const REDIRECT: EventId = EventId::new(ICMP, "redirect");
+/// A packet passed too many routers, as `traceroute` makes happen, or some of its
+/// fragments did not arrive.
+pub const TIME_EXCEEDED: EventId = EventId::new(ICMP, "time_exceeded");
+/// A packet was malformed: see [`POINTER`].
+pub const PARAMETER_PROBLEM: EventId = EventId::new(ICMP, "parameter_problem");
+
+const EVENTS: &[EventId] = &[
+    ECHO_REQUEST,
+    ECHO_REPLY,
+    UNREACHABLE,
+    REDIRECT,
+    TIME_EXCEEDED,
+    PARAMETER_PROBLEM,
+];
 
 fields! {
     /// Every field of ICMP.
@@ -28,6 +66,8 @@ fields! {
     pub const CODE = FieldId::new(ICMP, "code", decode::unsigned).at(1..2);
     /// Checksum. Not verified.
     pub const CHECKSUM = FieldId::new(ICMP, "checksum", decode::unsigned).at(2..4).detail();
+    /// What the code of an error or redirect means, such as `port unreachable`.
+    pub const REASON = FieldId::new(ICMP, "reason", reason);
     /// Identifier that a reply shares with its request.
     pub const ID = FieldId::new(ICMP, "id", decode::unsigned);
     /// Sequence number that a reply shares with its request.
@@ -39,17 +79,83 @@ fields! {
     pub const MTU = FieldId::new(ICMP, "mtu", decode::unsigned);
     /// Offset of the byte at fault, in a parameter problem.
     pub const POINTER = FieldId::new(ICMP, "pointer", decode::unsigned);
-    /// What follows the header, undecoded. Not there in error messages.
+    /// When a timestamp request was sent, in milliseconds since midnight UTC.
+    pub const ORIGINATE_TIME = FieldId::new(ICMP, "originate_time", decode::unsigned).detail();
+    /// When it arrived, in a reply.
+    pub const RECEIVE_TIME = FieldId::new(ICMP, "receive_time", decode::unsigned).detail();
+    /// When the reply was sent.
+    pub const TRANSMIT_TIME = FieldId::new(ICMP, "transmit_time", decode::unsigned).detail();
+    /// Which addresses are in the same network, in an address mask reply.
+    pub const ADDRESS_MASK = FieldId::new(ICMP, "address_mask", decode::ip);
+    /// Each router, in a router advertisement.
+    pub const ROUTER = FieldId::new(ICMP, "router", decode::ip);
+    /// For how many seconds those can be used.
+    pub const ROUTER_LIFETIME = FieldId::new(ICMP, "router_lifetime", decode::unsigned);
+    /// What follows the header, if it has no other fields. Not there in error messages.
     pub const DATA = FieldId::new(ICMP, "data", decode::bytes).detail();
 }
 
 const HEADER: usize = 8;
 
-const UNREACHABLE: u8 = 3;
-const SOURCE_QUENCH: u8 = 4;
-const REDIRECT: u8 = 5;
-const TIME_EXCEEDED: u8 = 11;
-const PARAMETER_PROBLEM: u8 = 12;
+/// Kinds of messages.
+mod kind {
+    pub const ECHO_REPLY: u8 = 0;
+    pub const UNREACHABLE: u8 = 3;
+    pub const SOURCE_QUENCH: u8 = 4;
+    pub const REDIRECT: u8 = 5;
+    pub const ECHO_REQUEST: u8 = 8;
+    pub const ROUTER_ADVERTISEMENT: u8 = 9;
+    pub const TIME_EXCEEDED: u8 = 11;
+    pub const PARAMETER_PROBLEM: u8 = 12;
+    pub const TIMESTAMP_REQUEST: u8 = 13;
+    pub const TIMESTAMP_REPLY: u8 = 14;
+    pub const MASK_REQUEST: u8 = 17;
+    pub const MASK_REPLY: u8 = 18;
+}
+
+/// What a message's code means, by its type.
+fn reason_of(kind: u8, code: u8) -> Option<&'static str> {
+    let reasons: &[&str] = match kind {
+        kind::UNREACHABLE => &[
+            "network unreachable",
+            "host unreachable",
+            "protocol unreachable",
+            "port unreachable",
+            "fragmentation needed",
+            "source route failed",
+            "network unknown",
+            "host unknown",
+            "source host isolated",
+            "network prohibited",
+            "host prohibited",
+            "network unreachable for this service",
+            "host unreachable for this service",
+            "communication prohibited",
+            "host precedence violation",
+            "precedence too low",
+        ],
+        kind::REDIRECT => &[
+            "for the network",
+            "for the host",
+            "for the service and network",
+            "for the service and host",
+        ],
+        kind::TIME_EXCEEDED => &["hop limit exceeded", "fragments missing"],
+        kind::PARAMETER_PROBLEM => &["at the pointer", "option missing", "bad length"],
+        _ => return None,
+    };
+    reasons.get(usize::from(code)).copied()
+}
+
+fn reason(message: &[u8], range: Range<usize>) -> Value<'_> {
+    match message {
+        [kind, code, ..] => match reason_of(*kind, *code) {
+            Some(reason) => reason.into(),
+            None => decode::unsigned(message, range),
+        },
+        _ => decode::bytes(message, range),
+    }
+}
 
 /// The ICMP dissector.
 #[derive(Debug, Clone, Copy)]
@@ -68,6 +174,10 @@ impl PacketDissector for Icmp {
         FIELDS
     }
 
+    fn events(&self) -> &'static [EventId] {
+        EVENTS
+    }
+
     fn parse_frame(
         &self,
         data: &[u8],
@@ -76,9 +186,21 @@ impl PacketDissector for Icmp {
         if data.len() < HEADER {
             return Err(DissectError::Truncated);
         }
+        let event = match data[0] {
+            kind::ECHO_REQUEST => Some(ECHO_REQUEST),
+            kind::ECHO_REPLY => Some(ECHO_REPLY),
+            kind::UNREACHABLE => Some(UNREACHABLE),
+            kind::REDIRECT => Some(REDIRECT),
+            kind::TIME_EXCEEDED => Some(TIME_EXCEEDED),
+            kind::PARAMETER_PROBLEM => Some(PARAMETER_PROBLEM),
+            _ => None,
+        };
+        if let Some(event) = event {
+            context.event(event, 0..data.len());
+        }
         let quoted_words = match data[0] {
-            UNREACHABLE | TIME_EXCEEDED | PARAMETER_PROBLEM => data[5],
-            SOURCE_QUENCH | REDIRECT => 0,
+            kind::UNREACHABLE | kind::TIME_EXCEEDED | kind::PARAMETER_PROBLEM => data[5],
+            kind::SOURCE_QUENCH | kind::REDIRECT => 0,
             _ => return Ok(Next::Done),
         };
         context.select(ip::protocol(4));
@@ -86,8 +208,13 @@ impl PacketDissector for Icmp {
     }
 
     fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {
-        let code = data.get(1).copied();
-        match data[0] {
+        let &[kind, code, ..] = data else {
+            return;
+        };
+        if reason_of(kind, code).is_some() {
+            list.add(REASON, 1..2);
+        }
+        match kind {
             // Echo, timestamp, information and address mask, with their replies.
             0 | 8 | 13..=18 => {
                 list.add(ID, 4..6);
@@ -98,13 +225,34 @@ impl PacketDissector for Icmp {
                 list.add(ID, 4..6);
                 list.add(SEQ, 6..7);
             }
-            UNREACHABLE if code == Some(4) => list.add(MTU, 6..8),
-            REDIRECT => list.add(GATEWAY, 4..8),
-            PARAMETER_PROBLEM => list.add(POINTER, 4..5),
+            kind::UNREACHABLE if code == 4 => list.add(MTU, 6..8),
+            kind::REDIRECT => list.add(GATEWAY, 4..8),
+            kind::PARAMETER_PROBLEM => list.add(POINTER, 4..5),
             _ => {}
         }
-        match data[0] {
-            UNREACHABLE | SOURCE_QUENCH | REDIRECT | TIME_EXCEEDED | PARAMETER_PROBLEM => {}
+        match kind {
+            kind::UNREACHABLE
+            | kind::SOURCE_QUENCH
+            | kind::REDIRECT
+            | kind::TIME_EXCEEDED
+            | kind::PARAMETER_PROBLEM => {}
+            kind::TIMESTAMP_REQUEST | kind::TIMESTAMP_REPLY => {
+                list.add(ORIGINATE_TIME, 8..12);
+                list.add(RECEIVE_TIME, 12..16);
+                list.add(TRANSMIT_TIME, 16..20);
+            }
+            kind::MASK_REQUEST | kind::MASK_REPLY => list.add(ADDRESS_MASK, 8..12),
+            kind::ROUTER_ADVERTISEMENT => {
+                list.add(ROUTER_LIFETIME, 6..8);
+                // Each with how much to prefer it. Says how long one is, in words.
+                let size = data.get(5).map_or(0, |words| usize::from(*words) * 4);
+                if size >= 4 {
+                    let count = data.get(4).map_or(0, |count| usize::from(*count));
+                    for at in (HEADER..data.len()).step_by(size).take(count) {
+                        list.add(ROUTER, at..at + 4);
+                    }
+                }
+            }
             _ if data.len() > HEADER => list.add(DATA, HEADER..data.len()),
             _ => {}
         }
