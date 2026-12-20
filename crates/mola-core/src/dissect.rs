@@ -520,7 +520,8 @@ pub enum Resync {
 /// A protocol carried over a stream of bytes, such as TCP's.
 ///
 /// Connections get one by their port, if it is [bound](crate::Registry::bind) to
-/// one, or else by [probing](Self::probe). This happens only if the application
+/// one, or else by [probing](Self::probe). If the first bytes are clearly another
+/// protocol than the port's, that one gets it. This happens only if the application
 /// registered one of its events. The application can also [choose](crate::Notice::read_as).
 pub trait StreamProtocol: Send + Sync {
     /// The protocol this dissects.

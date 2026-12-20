@@ -78,6 +78,10 @@ fn opening() -> [Part; 2] {
 type Log = Vec<String>;
 
 fn process<S>(mola: &mut Mola<S>, parts: &[Part], size: usize) {
+    process_on(9000, mola, parts, size);
+}
+
+fn process_on<S>(port: u16, mola: &mut Mola<S>, parts: &[Part], size: usize) {
     let mut next = [1u32; 2];
     for (reply, data, seen) in parts {
         for piece in data.chunks(size) {
@@ -86,8 +90,8 @@ fn process<S>(mola: &mut Mola<S>, parts: &[Part], size: usize) {
             packet.extend((40 + piece.len() as u16).to_be_bytes());
             packet.extend([0, 1, 0x40, 0, 64, 6, 0, 0, 10, 0, 0]);
             let (from, ports) = match reply {
-                true => ([2, 10, 0, 0, 1], [9000u16, 40000]),
-                false => ([1, 10, 0, 0, 2], [40000, 9000]),
+                true => ([2, 10, 0, 0, 1], [port, 40000]),
+                false => ([1, 10, 0, 0, 2], [40000, port]),
             };
             packet.extend(from);
             packet.extend(ports.map(u16::to_be_bytes).concat());
@@ -126,6 +130,18 @@ fn run(builder: impl Fn() -> Builder<Log>, parts: &[Part]) -> Log {
         assert_eq!(stats.errors, []);
         // Bodies come in more pieces then.
         assert_eq!(without_data(&again), without_data(&found), "{size}");
+    }
+    // Nor must a port that usually means something else.
+    for (port, size) in [(80, 1400), (80, 1), (80, 10), (443, 1400), (443, 1)] {
+        let mut mola = builder().build(Log::new()).unwrap();
+        process_on(port, &mut mola, parts, size);
+        assert_eq!(mola.connection_stats().buffered_bytes, 0);
+        let again = mola.finish();
+        assert_eq!(
+            without_data(&again),
+            without_data(&found),
+            "port {port}, {size}"
+        );
     }
     found
 }

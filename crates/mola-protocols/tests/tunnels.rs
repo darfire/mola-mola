@@ -215,8 +215,11 @@ fn tunnels_in_tunnels() {
 fn connections_can_be_read_as_something_else() {
     let parts = [Client(HELLO), Server(ANSWER)];
     let records = ["<0 tls.record", ">0 tls.record"];
-    // The port says HTTP, which does not fit.
-    assert!(run(everything(), 80, &parts, 1400).0.is_empty());
+    // The port says HTTP, but it clearly is something else.
+    assert_eq!(run(everything(), 80, &parts, 1400).0, records);
+    // Not clear enough to doubt the port.
+    let other = [Client(b"what"), Server(b"ever")];
+    assert!(run(everything(), 80, &other, 1400).0.is_empty());
     for choice in [Guess, tls::TLS.into()] {
         let builder = everything().on(CONNECTION_START, move |_, start| start.read_as(choice));
         assert_eq!(run(builder, 80, &parts, 1400).0, records);

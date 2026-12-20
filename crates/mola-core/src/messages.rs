@@ -242,6 +242,8 @@ enum Ready {
 enum How {
     /// By what it looks like, among the protocols that are wanted.
     Probe,
+    /// This one, as its port says, unless it is clearly another that is wanted.
+    Hint(u32),
     /// This one, by its place in the list.
     Known(u32),
     /// By what it looks like, as the application asked.
@@ -615,7 +617,7 @@ impl Follower {
     /// list.
     pub fn by_port(hint: Option<usize>) -> Self {
         Self::Undecided(Start {
-            how: hint.map_or(How::Probe, |index| How::Known(index as u32)),
+            how: hint.map_or(How::Probe, |index| How::Hint(index as u32)),
             depth: 0,
             before: None,
             done: [false; 2],
@@ -797,7 +799,10 @@ impl Follower {
         if short {
             return Ready::Wait;
         }
-        let chosen = chosen.filter(|_| !is_short(chosen));
+        let mut chosen = chosen.filter(|_| !is_short(chosen));
+        if let (None, How::Hint(index)) = (chosen, start.how) {
+            chosen = Some((Probe::No, index as usize));
+        }
         match (chosen, start.how) {
             (Some((_, index)), _) => start.how = How::Known(index as u32),
             (None, How::Probe) => {
@@ -843,7 +848,7 @@ impl Follower {
         ) = (&mut *self, found)
         {
             let chosen = match start.how {
-                How::Known(index) => Some(index as usize),
+                How::Known(index) | How::Hint(index) => Some(index as usize),
                 _ => None,
             };
             if chosen.is_none() {
@@ -934,6 +939,13 @@ fn choose(protocols: &Protocols, how: How, bytes: &[u8]) -> Option<(Probe, usize
         if probe > sure {
             sure = probe;
             best = Some((probe, index));
+        }
+    }
+    if let How::Hint(index) = how {
+        let hinted = (protocols.get(index as usize).probe(bytes), index as usize);
+        // What others only might be is no reason to doubt the port.
+        if hinted.0 == Probe::Likely || sure == Probe::Maybe {
+            return Some((Probe::Likely, hinted.1));
         }
     }
     best
