@@ -300,7 +300,6 @@ struct Program {
     /// The same key by position in the stack, for walked packets.
     protocols: Vec<ProtocolId>,
     /// Where they start, for the fast path.
-    #[allow(dead_code)] // For filters at fixed offsets, next.
     starts: Vec<usize>,
     checks: Vec<(usize, FieldId, u64)>,
     parts: Vec<(usize, Part)>,
@@ -662,6 +661,57 @@ pub struct Parallel<S> {
 /// Which packets to distribute at all.
 struct Only {
     plan: Plan,
+    /// For each stack key, the shortest packet its filter fields fit in, or
+    /// `None` if some need the walk.
+    fits: Vec<Option<usize>>,
+}
+
+impl Only {
+    /// Decides a packet that fits the stack key `program`, at its fixed offsets,
+    /// if the key's layers are enough to tell.
+    fn decide(
+        &self,
+        i: usize,
+        program: &Program,
+        data: &[u8],
+        matching: &mut Matching,
+    ) -> Option<bool> {
+        if data.len() < self.fits[i]? {
+            return None;
+        }
+        let stacks = self.plan.stacks();
+        matching.start(stacks);
+        for (protocol, start) in program.protocols.iter().zip(&program.starts) {
+            let layer = &data[*start..];
+            let read = |id: FieldId| {
+                let position = id.position()?;
+                layer.get(position.clone())?;
+                Some((id.decoder())(layer, position))
+            };
+            matching.advance(stacks, *protocol, &read);
+            if let Some(decided) = matching.decided(stacks) {
+                return Some(decided);
+            }
+        }
+        None
+    }
+}
+
+/// The shortest packet that the fields `stacks` test in the layers of
+/// `program` fit in, or `None` if one of them has no fixed position.
+fn fits(program: &Program, stacks: &[Stack]) -> Option<usize> {
+    let mut len = 0;
+    let fields: Vec<FieldId> = stacks
+        .iter()
+        .flat_map(Stack::fields)
+        .map(|(_, f)| f)
+        .collect();
+    for (protocol, start) in program.protocols.iter().zip(&program.starts) {
+        for field in fields.iter().filter(|f| f.is_of(*protocol)) {
+            len = len.max(start + field.position()?.end);
+        }
+    }
+    Some(len)
 }
 
 /// Packets handed to a worker at once.
@@ -799,8 +849,11 @@ impl<S> Parallel<S> {
     }
 
     /// Hands only packets that match to the workers. The rest costs no more than
-    /// the distributor's look at it: for the usual shapes of packets with a [stack
-    /// key](FlowKey::stack), at fixed offsets. Replaces any earlier filter.
+    /// the distributor's look at it. Replaces any earlier filter.
+    ///
+    /// A packet in a usual shape for a [stack key](FlowKey::stack) is judged at
+    /// fixed offsets if the key's layers are enough to tell and the fields tested
+    /// there have fixed positions. Other packets are walked layer by layer.
     ///
     /// Matches as [`Builder::filter`](crate::Builder::filter) does, except for
     /// fragments: those follow the first piece of their payload. Pieces that
@@ -822,7 +875,12 @@ impl<S> Parallel<S> {
             ..Needs::default()
         };
         let plan = Plan::new(registry, Some(&stacks), &needs)?;
-        self.only = Some(Only { plan });
+        let fits = self
+            .programs
+            .iter()
+            .map(|p| p.as_ref().and_then(|p| fits(p, &stacks)));
+        let fits = fits.collect();
+        self.only = Some(Only { plan, fits });
         Ok(self)
     }
 
@@ -1399,15 +1457,18 @@ impl<'r, H> Distributor<'r, H> {
             self.now = Some(self.now.map_or(time, |now| now.max(time)));
         }
         if self.fast {
-            for program in self.programs {
+            for (i, program) in self.programs.iter().enumerate() {
                 let Some(program) = program else {
                     break;
                 };
                 match program.run(packet) {
                     Fast::Match => {
-                        // A filter takes the walk.
-                        if self.only.is_some() {
-                            break;
+                        if let Some(only) = self.only {
+                            match only.decide(i, program, packet.data, &mut self.matching) {
+                                Some(true) => {}
+                                Some(false) => return To::Nowhere,
+                                None => break,
+                            }
                         }
                         let mut builder = KeyBuilder::new(self.seed);
                         program.read(packet.data, &mut builder);
