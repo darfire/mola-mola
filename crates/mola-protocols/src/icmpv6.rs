@@ -298,7 +298,7 @@ impl PacketDissector for Icmpv6 {
         if data.len() < HEADER {
             return Err(DissectError::Truncated);
         }
-        checksum::check_transport(BAD_CHECKSUM, data, 2, 58, context);
+        checksum::check_transport(BAD_CHECKSUM, data, 2, 58, context)?;
         let event = match data[0] {
             kind::UNREACHABLE => Some(UNREACHABLE),
             kind::PACKET_TOO_BIG => Some(PACKET_TOO_BIG),

@@ -91,6 +91,7 @@ pub(crate) struct Live<S> {
     bytes: u64,
     /// By protocol, as in the registry.
     errors: Box<[u64]>,
+    bad_checksums: u64,
     panics: u64,
 }
 
@@ -101,6 +102,7 @@ pub struct Builder<S> {
     callbacks: Callbacks<S>,
     stop_after: Vec<ProtocolId>,
     defragment: bool,
+    verify: bool,
     fragment_limits: ReassemblyLimits,
     connection_limits: ConnectionLimits,
     memory: Option<usize>,
@@ -116,6 +118,7 @@ impl<S> Mola<S> {
             callbacks: Callbacks::default(),
             stop_after: Vec::new(),
             defragment: false,
+            verify: false,
             fragment_limits: ReassemblyLimits::default(),
             connection_limits: ConnectionLimits::default(),
             memory: None,
@@ -161,6 +164,26 @@ impl<S> Builder<S> {
     /// fragments in every packet. Other events need no such request.
     pub fn defragment(mut self) -> Self {
         self.defragment = true;
+        self
+    }
+
+    /// Leaves out what the receiver ignores since its checksum is wrong: IPv4 headers, TCP
+    /// segments, UDP datagrams, and ICMP messages, with all that is inside. They are no part
+    /// of connections, streams and fragmented payloads.
+    ///
+    /// Without it, somebody can send data that only an analyzer takes for real, with a wrong
+    /// checksum. The data that the receiver gets then comes second, and is ignored here.
+    ///
+    /// The packet itself still causes events. The layer has the error
+    /// [`BadChecksum`](crate::DissectError::BadChecksum), and [`Stats::bad_checksums`]
+    /// counts it. Whatever cannot be checked is let through, such as what the capture
+    /// cut short. In files, this includes segments that look as if the capturing machine sent
+    /// them, which can be forged. To rule that out for a capture made elsewhere, set
+    /// [`Packet::checksums`] to [`Final`](crate::Checksums::Final).
+    ///
+    /// This takes reading all of every TCP, UDP and ICMP packet that is looked into.
+    pub fn verify_checksums(mut self) -> Self {
+        self.verify = true;
         self
     }
 
@@ -247,6 +270,7 @@ impl<S> Builder<S> {
             all: self.defragment
                 || !callbacks.undissected.is_empty()
                 || !callbacks.discarded.is_empty(),
+            verify: self.verify,
         };
         let plan = Plan::new(&self.registry, self.filter.as_ref(), &needs)?;
         let layer_callbacks = self
@@ -462,6 +486,7 @@ impl<S> Live<S> {
             packets: 0,
             bytes: 0,
             errors: vec![0; setup.registry.entries().len()].into(),
+            bad_checksums: 0,
             panics: 0,
         }
     }
@@ -507,7 +532,9 @@ impl<S> Live<S> {
         let matched = !setup.plan.has_filter();
         self.steps.clear();
         self.events.clear();
-        /// CLARIFY we do this initialization for all packets? is everything static?
+        // Made anew for each packet, but cheap: references, numbers and flags on the stack.
+        // Only `setup` stays the same for the whole run. Whatever takes memory is in `Live`
+        // and used again, so most packets allocate nothing.
         let mut walk = Walk {
             setup,
             live: self,
@@ -574,6 +601,7 @@ impl<S> Live<S> {
         stats.packets = self.packets;
         stats.bytes = self.bytes;
         stats.panics = self.panics;
+        stats.bad_checksums = self.bad_checksums;
         stats.connections = self.tracker.stats();
         stats.fragments = self.reassembler.stats();
         stats.errors.clear();
@@ -718,6 +746,7 @@ impl<S> Walk<'_, S> {
         // Inside a copy of another packet, which must not change any state.
         let mut quoted = false;
         loop {
+            // 1. Is there anything left, and may it have another layer?
             if range.is_empty() {
                 break;
             }
@@ -734,6 +763,9 @@ impl<S> Walk<'_, S> {
                 break;
             }
             self.layers += 1;
+
+            // 2. Which protocol is it? The layer before named candidates, or else its first
+            // bytes tell.
             let layer_data = &data[range.clone()];
             let context = ProbeContext {
                 parent: parent.map(|i: usize| registry.entries()[i].protocol),
@@ -745,7 +777,9 @@ impl<S> Walk<'_, S> {
                 self.note(undissected(UndissectedReason::NoDissector), buffer, keys);
                 break;
             };
-            // Is there any point in going on?
+
+            // 3. Is there any point in going on? Not if the filter already says no, nor if
+            // it says yes and no event can come from here on.
             if !self.matched {
                 match plan.passes(keys, parent, Ahead::From(index)) {
                     Some(false) => return,
@@ -757,6 +791,8 @@ impl<S> Walk<'_, S> {
                 break;
             }
 
+            // 4. Have its dissector parse the frame: its keys, events, what it carries, and
+            // candidates for the next protocol. Fields are left for when a callback asks.
             let entry = &registry.entries()[index];
             let live = &mut *self.live;
             let offset = range.start;
@@ -774,11 +810,15 @@ impl<S> Walk<'_, S> {
                 keys,
                 &mut live.selectors,
                 (&mut missing, &mut verifiable),
+                plan.verify && !quoted,
                 (wanted, &mut live.events),
             );
             let events = events..live.events.len();
             if parsed.next.is_err() {
                 live.errors[index] += 1;
+                if parsed.next == Err(DissectError::BadChecksum) {
+                    live.bad_checksums += 1;
+                }
             }
             let place = Place {
                 depth,
@@ -786,6 +826,9 @@ impl<S> Walk<'_, S> {
                 len: layer_data.len(),
                 entry: index,
             };
+
+            // 5. If its connection matters, say what the layer means for that: a piece of a
+            // stream, a datagram, an opening or an end. Not if there was an error.
             let carries_datagrams = entry.connection.is_some_and(|c| !c.streams);
             let hint = match parsed.next {
                 Ok(Next::Payload(_)) if self.setup.stream_protocols.any() => {
@@ -808,6 +851,10 @@ impl<S> Walk<'_, S> {
                 lower: self.lower,
                 hint,
             });
+
+            // 6. Note the layer. If the packet passed the filter, this also calls the
+            // callbacks and follows the connection, with what is in its stream. Otherwise
+            // that waits until the filter is decided.
             let step = Step::Layer {
                 place,
                 error: parsed.next.as_ref().err().copied(),
@@ -820,6 +867,7 @@ impl<S> Walk<'_, S> {
                 self.lower = Some(place);
             }
 
+            // 7. Move on to what it carries.
             let (payload, fragment) = match parsed.next {
                 Ok(Next::Payload(payload)) => (payload, None),
                 Ok(Next::Quote(payload)) => {
@@ -834,6 +882,9 @@ impl<S> Walk<'_, S> {
             }
             parent = Some(index);
             range = offset + payload.start..offset + payload.end;
+
+            // 8. A fragment waits for the others. The last one to arrive runs this function
+            // again, on the whole payload.
             if let Some(fragment) = fragment {
                 let mut fragment = fragment.unwrap_or(UNPLACED);
                 if quoted || missing > 0 {
@@ -854,6 +905,9 @@ impl<S> Walk<'_, S> {
                 break;
             }
         }
+
+        // 9. No more layers, so now the filter has its answer. Last come the callbacks for
+        // the packet as a whole.
         if !self.matched && plan.passes(keys, None, Ahead::Nothing) == Some(true) {
             self.matched(buffer, keys);
         }
@@ -1145,6 +1199,7 @@ fn parse<'d>(
     keys: &mut Keys<'d>,
     selectors: &mut Vec<Selector>,
     (missing, verifiable): (&mut usize, &mut bool),
+    verify: bool,
     (wanted, events): (&[EventId], &mut Vec<(EventId, Range<usize>)>),
 ) -> Parsed {
     // The dissector reports the others.
@@ -1167,6 +1222,7 @@ fn parse<'d>(
         segment: &mut segment,
         missing,
         checksums: packet.checksums,
+        verify,
         verifiable,
         declared_events: entry.events,
         wanted,
@@ -1672,6 +1728,10 @@ impl PacketEvent<'_> {
                     pool: self.keys,
                     selectors: self.selectors,
                     range: 0..self.packet.data.len(),
+                    missing: (self.packet.original_len as usize)
+                        .saturating_sub(self.packet.data.len()),
+                    verifiable: true,
+                    quoted: false,
                     parent: None,
                     left: MAX_LAYERS,
                 }
@@ -1707,6 +1767,10 @@ enum Found<'a> {
         pool: &'a mut Vec<Vec<Field<'static>>>,
         selectors: &'a mut Vec<Selector>,
         range: Range<usize>,
+        /// These three as in `Walk::run`.
+        missing: usize,
+        verifiable: bool,
+        quoted: bool,
         parent: Option<ProtocolId>,
         left: usize,
     },
@@ -1738,6 +1802,9 @@ impl<'a> Layers<'a> {
                 keys,
                 selectors,
                 range,
+                missing,
+                verifiable,
+                quoted,
                 parent,
                 left,
                 ..
@@ -1766,7 +1833,8 @@ impl<'a> Layers<'a> {
                     packet,
                     keys,
                     selectors,
-                    (&mut 0, &mut true),
+                    (missing, verifiable),
+                    self.plan.verify && !*quoted,
                     none,
                 );
                 *parent = Some(entry.protocol);
@@ -1777,6 +1845,9 @@ impl<'a> Layers<'a> {
                     entry: index,
                 };
                 let error = parsed.next.as_ref().err().copied();
+                *quoted |= matches!(parsed.next, Ok(Next::Quote(_)));
+                // The rest of the payload is elsewhere.
+                *verifiable &= !matches!(parsed.next, Ok(Next::Fragment(_)));
                 let later = parsed.fragment.unwrap_or(UNPLACED).offset != 0;
                 *range = match parsed.next {
                     _ if self.plan.stop[index] => 0..0,

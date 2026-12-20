@@ -14,6 +14,9 @@ pub struct Stats {
     /// How many layers and streams each protocol's dissector gave up on, for those
     /// that did. Only as far as anybody needed them looked at.
     pub errors: Vec<(ProtocolId, u64)>,
+    /// Layers left out since their checksum is wrong, which are among the errors too. Zero
+    /// without [`Builder::verify_checksums`](crate::Builder::verify_checksums).
+    pub bad_checksums: u64,
     /// Panics caught, if [`PANICKED`](crate::PANICKED) is registered; at most 16 for
     /// each packet.
     pub panics: u64,
@@ -31,6 +34,7 @@ impl Stats {
         for &(protocol, count) in &other.errors {
             self.add_errors(protocol, count);
         }
+        self.bad_checksums += other.bad_checksums;
         self.panics += other.panics;
         self.connections.add(&other.connections);
         self.fragments.add(&other.fragments);

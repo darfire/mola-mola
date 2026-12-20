@@ -5,7 +5,7 @@
 use std::net::IpAddr;
 use std::ops::Range;
 
-use mola_core::{Checksums, EventId, LayerContext, Value};
+use mola_core::{Checksums, DissectError, EventId, LayerContext, Value};
 
 use crate::{be16, ipv4, ipv6};
 
@@ -18,25 +18,53 @@ enum Verdict {
     Unknown,
 }
 
+/// Whether anybody wants to know.
+fn matters(event: EventId, context: &LayerContext<'_, '_>) -> bool {
+    context.verifies_checksums() || context.wants(event)
+}
+
+/// Reports a wrong checksum, which is an error if the application says so.
+#[cold]
+fn wrong(
+    event: EventId,
+    field: Range<usize>,
+    context: &mut LayerContext<'_, '_>,
+) -> Result<(), DissectError> {
+    context.event(event, field);
+    match context.verifies_checksums() {
+        true => Err(DissectError::BadChecksum),
+        false => Ok(()),
+    }
+}
+
 /// Reports the event if the checksum of an IPv4 header is wrong.
-pub(crate) fn check_header(event: EventId, header: &[u8], context: &mut LayerContext<'_, '_>) {
+pub(crate) fn check_header(
+    event: EventId,
+    header: &[u8],
+    context: &mut LayerContext<'_, '_>,
+) -> Result<(), DissectError> {
     const FIELD: Range<usize> = 10..12;
-    if !context.wants(event) || is_right(words(header)) {
-        return;
+    if !matters(event, context) || is_right(words(header)) {
+        return Ok(());
     }
     // Some systems leave it to the network card, with nothing in its place.
-    let unfinished = be16(header, FIELD.start) == 0 && context.checksums() != Checksums::Final;
-    if !unfinished {
-        context.event(event, FIELD);
+    if be16(header, FIELD.start) == 0 && context.checksums() != Checksums::Final {
+        return Ok(());
     }
+    wrong(event, FIELD, context)
 }
 
 /// Reports the event if the checksum of an ICMP message, which covers nothing else, is
 /// wrong.
-pub(crate) fn check_message(event: EventId, message: &[u8], context: &mut LayerContext<'_, '_>) {
-    if context.wants(event) && context.is_verifiable() && !is_right(words(message)) {
-        context.event(event, 2..4);
+pub(crate) fn check_message(
+    event: EventId,
+    message: &[u8],
+    context: &mut LayerContext<'_, '_>,
+) -> Result<(), DissectError> {
+    if matters(event, context) && context.is_verifiable() && !is_right(words(message)) {
+        return wrong(event, 2..4, context);
     }
+    Ok(())
 }
 
 /// Reports the event if a checksum that also covers the IP addresses is wrong. `at` is
@@ -47,10 +75,11 @@ pub(crate) fn check_transport(
     at: usize,
     protocol: u8,
     context: &mut LayerContext<'_, '_>,
-) {
-    if context.wants(event) && verify_transport(message, at, protocol, context) == Verdict::Bad {
-        context.event(event, at..at + 2);
+) -> Result<(), DissectError> {
+    if matters(event, context) && verify_transport(message, at, protocol, context) == Verdict::Bad {
+        return wrong(event, at..at + 2, context);
     }
+    Ok(())
 }
 
 fn verify_transport(

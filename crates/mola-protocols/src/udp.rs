@@ -117,7 +117,7 @@ impl PacketDissector for Udp {
         };
         // A length past the end means that the rest is missing.
         if be16(data, 6) != 0 && usize::from(be16(data, 4)) <= end {
-            checksum::check_transport(BAD_CHECKSUM, &data[..end], 6, 17, context);
+            checksum::check_transport(BAD_CHECKSUM, &data[..end], 6, 17, context)?;
         }
         let (src, dst) = (be16(data, 0), be16(data, 2));
         context.select(service(src.min(dst)));

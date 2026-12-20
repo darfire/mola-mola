@@ -191,7 +191,7 @@ impl PacketDissector for Icmp {
         if data.len() < HEADER {
             return Err(DissectError::Truncated);
         }
-        checksum::check_message(BAD_CHECKSUM, data, context);
+        checksum::check_message(BAD_CHECKSUM, data, context)?;
         let event = match data[0] {
             kind::ECHO_REQUEST => Some(ECHO_REQUEST),
             kind::ECHO_REPLY => Some(ECHO_REPLY),

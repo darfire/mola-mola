@@ -15,7 +15,8 @@ pub const IPV4: ProtocolId = ProtocolId::new("ipv4");
 pub const LAYER: OnLayer = OnLayer::new(IPV4);
 
 /// The checksum of the header is wrong, so routers and the receiver ignore the packet. Any
-/// layers inside are still analyzed.
+/// layers inside are still analyzed, unless
+/// [`verify_checksums`](mola_core::Builder::verify_checksums) is set.
 ///
 /// Does not happen if there is only zero, unless the source knows better: some systems leave
 /// it to the network card. The event's bytes are the checksum.
@@ -142,7 +143,7 @@ impl PacketDissector for Ipv4 {
             return Err(DissectError::Invalid("header length is too small"));
         }
         if let Some(header) = data.get(..header) {
-            checksum::check_header(BAD_CHECKSUM, header, context);
+            checksum::check_header(BAD_CHECKSUM, header, context)?;
             if is_on_a_detour(&header[MIN_HEADER..]) {
                 context.not_verifiable();
             }

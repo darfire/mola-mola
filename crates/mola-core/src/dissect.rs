@@ -30,6 +30,9 @@ pub enum DissectError {
     Truncated,
     /// The data breaks the protocol's rules, as described.
     Invalid(&'static str),
+    /// The checksum is wrong, so the receiver ignores it. Only with
+    /// [`Builder::verify_checksums`](crate::Builder::verify_checksums).
+    BadChecksum,
     /// The dissector has a bug, and panicked. Only if
     /// [`PANICKED`](crate::PANICKED) is registered.
     Panicked,
@@ -40,6 +43,7 @@ impl fmt::Display for DissectError {
         match self {
             Self::Truncated => f.write_str("data ended early"),
             Self::Invalid(what) => f.write_str(what),
+            Self::BadChecksum => f.write_str("the checksum is wrong"),
             Self::Panicked => f.write_str("the dissector panicked"),
         }
     }
@@ -374,6 +378,7 @@ pub struct LayerContext<'a, 'p> {
     pub(crate) segment: &'a mut Option<crate::streams::Segment>,
     pub(crate) missing: &'a mut usize,
     pub(crate) checksums: Checksums,
+    pub(crate) verify: bool,
     /// Whether nothing said so far prevents checking checksums.
     pub(crate) verifiable: &'a mut bool,
     /// Every event of the protocol, for checking.
@@ -445,6 +450,14 @@ impl<'p> LayerContext<'_, 'p> {
     /// What the source of the packet knows about its checksums.
     pub fn checksums(&self) -> Checksums {
         self.checksums
+    }
+
+    /// Whether the application wants [only what has no wrong
+    /// checksum](crate::Builder::verify_checksums). If so, return
+    /// [`DissectError::BadChecksum`] for a layer whose checksum is certainly wrong. Never so
+    /// in a [quote](Next::Quote).
+    pub fn verifies_checksums(&self) -> bool {
+        self.verify
     }
 
     /// Whether a checksum over the whole layer can be checked: no bytes are missing, and

@@ -1,7 +1,7 @@
 //! Which checksums are called wrong, and which cannot be told.
 
 use mola_core::*;
-use mola_protocols::{flow_keys, icmp, icmpv6, ipv4, registry, tcp, udp};
+use mola_protocols::{dns, flow_keys, icmp, icmpv6, ipv4, registry, tcp, udp};
 
 const V4: [u8; 8] = [10, 0, 0, 1, 10, 0, 0, 2];
 const V6: [u8; 32] = {
@@ -341,4 +341,221 @@ fn workers_agree() {
     let mut found: Vec<u64> = states.into_iter().flatten().collect();
     found.sort_unstable();
     assert_eq!(found, (1..=60).step_by(3).collect::<Vec<_>>());
+}
+
+/// A segment of one connection, with its checksum right or not.
+fn segment(seq: u32, flags: u8, data: &[u8], right: bool) -> Vec<u8> {
+    let mut segment = tcp_to(&V4, data);
+    segment[4..8].copy_from_slice(&seq.to_be_bytes());
+    segment[13] = flags;
+    let before = pseudo(&V4, 6, segment.len());
+    let mut segment = signed(segment, 16, &before);
+    segment[16] ^= u8::from(!right);
+    v4(6, &segment)
+}
+
+fn verifying(yes: bool, builder: Builder<Vec<String>>) -> Builder<Vec<String>> {
+    match yes {
+        true => builder.verify_checksums(),
+        false => builder,
+    }
+}
+
+const SYN: u8 = 0x02;
+const RST: u8 = 0x04;
+const ACK: u8 = 0x10;
+
+#[test]
+fn forged_segments_stay_out_of_the_stream() {
+    let datas = [
+        segment(0, SYN, b"", true),
+        segment(1, ACK, b"GET /harmless", false),
+        segment(1, ACK, b"GET /secret", true),
+        segment(12, RST, b"", false),
+        segment(12, ACK, b" HTTP", true),
+    ];
+    let packets: Vec<_> = (1..)
+        .zip(&datas)
+        .map(|(number, data)| packet(number, data, Checksums::Unknown))
+        .collect();
+    for (verify, expected) in [
+        (false, ["bad 2", "GET /harmless", "bad 4", "Reset"]),
+        (true, ["bad 2", "bad 4", "GET /secret", " HTTP"]),
+    ] {
+        let builder = Mola::new(registry())
+            .on(tcp::STREAM_DATA, |log: &mut Vec<String>, data| {
+                log.push(String::from_utf8_lossy(&data.bytes).into_owned());
+            })
+            .on(tcp::BAD_CHECKSUM, |log, e| {
+                log.push(format!("bad {}", e.packet))
+            })
+            .on(CONNECTION_END, |log, end| {
+                if end.reason == EndReason::Reset {
+                    log.push("Reset".into());
+                }
+            });
+        let mut mola = verifying(verify, builder).build(Vec::new()).unwrap();
+        packets.iter().for_each(|packet| mola.process(packet));
+        let stats = mola.stats();
+        let wrong = if verify { 2 } else { 0 };
+        assert_eq!(stats.bad_checksums, wrong);
+        let errors = stats.errors.iter().map(|(_, count)| count).sum::<u64>();
+        assert_eq!((stats.packets, errors), (5, wrong));
+        let mut log = mola.finish();
+        let mut expected = expected.map(String::from).to_vec();
+        log.sort();
+        log.retain(|line| line != " HTTP" || verify);
+        expected.sort();
+        assert_eq!(log, expected, "{verify}");
+    }
+}
+
+#[test]
+fn nothing_inside_is_looked_at() {
+    let query = [
+        &[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..],
+        &[1, b'a', 0, 0, 1, 0, 1],
+    ]
+    .concat();
+    let good = v4(17, &udp_to(&V4, 53, &query));
+    let vxlan = [&[8, 0, 0, 0, 0, 0, 1, 0][..], &[2; 12], &[8, 0], &good].concat();
+    let tunnel = v4(17, &udp_to(&V4, 4789, &vxlan));
+    let run = |data: &[u8], verify| {
+        let builder = Mola::new(registry())
+            .on(dns::QUERY, |log: &mut Vec<String>, _| {
+                log.push("query".into())
+            })
+            .on(CONNECTION_START, |log, _| log.push("connection".into()));
+        let packets = [packet(1, data, Checksums::Unknown)];
+        self::run(&packets, verifying(verify, builder))
+    };
+    for (good, connections) in [(&good, 1), (&tunnel, 2)] {
+        let all = run(good, true);
+        assert_eq!(
+            all.iter().filter(|e| *e == "connection").count(),
+            connections
+        );
+        assert_eq!(all.len(), connections + 1);
+        // The outer header, or the outer datagram.
+        for at in [8, 27] {
+            let mut wrong = good.clone();
+            wrong[at] ^= 1;
+            assert_eq!(run(&wrong, true), NONE);
+            assert_eq!(run(&wrong, false).len(), connections + 1);
+        }
+    }
+}
+
+#[test]
+fn layers_found_on_demand_agree() {
+    let good = v4(6, &tcp_to(&V4, &[7; 100]));
+    let mut wrong = good.clone();
+    wrong[60] ^= 1;
+    let mut header = good.clone();
+    header[8] ^= 1;
+    let error = [&[3, 1, 0, 0, 0, 0, 0, 0][..], &wrong].concat();
+    let quote = v4(1, &signed(error, 2, &[]));
+    let first = v4_piece(6, 0x2000, &[], &wrong[20..84]);
+    let mut cut = packet(1, &wrong[..100], Checksums::Final);
+    cut.original_len = 120;
+    let whole = |data| packet(1, data, Checksums::Final);
+    for (packet, expected) in [
+        (whole(&good), "ipv4 tcp"),
+        (whole(&wrong), "ipv4 tcp!"),
+        (whole(&header), "ipv4!"),
+        (whole(&quote), "ipv4 icmp ipv4 tcp"),
+        (whole(&first), "ipv4 tcp"),
+        (cut, "ipv4 tcp"),
+    ] {
+        let builder = || {
+            Mola::new(registry())
+                .verify_checksums()
+                .on(PACKET, |log: &mut Vec<String>, packet| {
+                    let names = packet.layers().map(|layer| {
+                        let wrong = layer.error == Some(DissectError::BadChecksum);
+                        format!("{}{}", layer.protocol, if wrong { "!" } else { "" })
+                    });
+                    let names: Vec<_> = names.collect();
+                    log.push(names.join(" "));
+                })
+        };
+        assert_eq!(run(&[packet], builder()), [expected]);
+        // Found before the callback asks. Only then do fragments wait for the rest.
+        let before = run(&[packet], builder().on(tcp::LAYER, |_, _| {}).defragment());
+        if packet.data != first {
+            assert_eq!(before, [expected]);
+        }
+    }
+}
+
+#[test]
+fn forged_fragments_change_nothing() {
+    let datagrams: Vec<Vec<u8>> = (0..40)
+        .map(|port| udp_to(&V4, 1000 + port, &[7; 100]))
+        .collect();
+    let mut datas = Vec::new();
+    for (id, datagram) in (0..).zip(&datagrams) {
+        let piece = |place, data: &[u8], right: bool| {
+            let mut piece = v4_piece(17, place, &[], data);
+            piece[4] = id;
+            let mut header = signed(piece[..20].to_vec(), 10, &[]);
+            header[10] ^= u8::from(!right);
+            piece[..20].copy_from_slice(&header);
+            piece
+        };
+        // Pretends to be for another port, so another worker.
+        let mut forged = datagram[..64].to_vec();
+        forged[0] ^= id;
+        forged[3] = 9;
+        datas.push(piece(8, &[1; 44], false));
+        datas.push(piece(0x2000, &datagram[..64], true));
+        datas.push(piece(0x2000, &forged, false));
+        datas.push(piece(8, &datagram[64..], true));
+    }
+    let packets: Vec<_> = (1..)
+        .zip(&datas)
+        .map(|(number, data)| packet(number, data, Checksums::Unknown))
+        .collect();
+    let count = |workers, verify: bool| {
+        let builder = Mola::new(registry()).on(udp::LAYER, |found: &mut u64, layer| {
+            *found += u64::from(layer.error.is_none() && layer.len == 108);
+        });
+        // Some are complete, but with what was forged.
+        let builder = builder.on(udp::BAD_CHECKSUM, |found, _| *found -= 1);
+        let builder = match verify {
+            true => builder.verify_checksums(),
+            false => builder,
+        };
+        let parallel = builder.parallel(workers, flow_keys()).unwrap().seed(1);
+        let metrics = parallel.metrics();
+        let found: u64 = parallel
+            .run(packets.iter().copied(), |_| 0)
+            .unwrap()
+            .iter()
+            .sum();
+        (found, metrics.read().total().bad_checksums)
+    };
+    for workers in [1, 4] {
+        assert_eq!(count(workers, true), (40, 80), "{workers}");
+        assert!(count(workers, false).0 < 40);
+    }
+}
+
+#[test]
+fn what_cannot_be_checked_is_let_through() {
+    let mut data = segment(1, ACK, b"hello", false);
+    let count = |data: &[u8], checksums| {
+        let builder = Mola::new(registry())
+            .on(tcp::STREAM_DATA, |log: &mut Vec<String>, _| {
+                log.push("data".into());
+            })
+            .verify_checksums();
+        run(&[packet(1, data, checksums)], builder).len()
+    };
+    assert_eq!(count(&data, Checksums::Unknown), 0);
+    assert_eq!(count(&data, Checksums::Unfinished), 1);
+    let start = add(&pseudo(&V4, 6, data.len() - 20)).to_be_bytes();
+    data[36..38].copy_from_slice(&start);
+    assert_eq!(count(&data, Checksums::Unknown), 1);
+    assert_eq!(count(&data, Checksums::Final), 0);
 }

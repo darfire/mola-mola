@@ -77,6 +77,8 @@ pub(crate) struct Plan {
     pub stop: Set,
     /// Whether packets must be analyzed to the end.
     pub all: bool,
+    /// Whether layers with a wrong checksum are left out.
+    pub verify: bool,
 }
 
 /// What the registered events need.
@@ -96,6 +98,7 @@ pub(crate) struct Needs {
     /// Protocols whose payload is left alone.
     pub stop: Vec<ProtocolId>,
     pub all: bool,
+    pub verify: bool,
 }
 
 impl Plan {
@@ -215,6 +218,7 @@ impl Plan {
             datagrams,
             stop,
             all: needs.all,
+            verify: needs.verify,
         })
     }
 

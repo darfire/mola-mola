@@ -45,8 +45,9 @@ pub const STREAM_CONFLICT: OnStreamConflict = OnStreamConflict::new(TCP);
 /// for each such segment, except when it opens, closes or aborts the connection.
 pub const ZERO_WINDOW: EventId = EventId::new(TCP, "zero_window");
 
-/// The checksum is wrong, so the receiver ignores the segment. Its data still counts for
-/// the events about streams.
+/// The checksum is wrong, so the receiver ignores the segment. The other events about the
+/// connection still count it, unless
+/// [`verify_checksums`](mola_core::Builder::verify_checksums) is set.
 ///
 /// Never happens if that is not certain: if bytes are missing, or if the capturing machine
 /// sent the packet before its network card filled in the checksum. Takes reading the whole
@@ -193,7 +194,7 @@ impl PacketDissector for Tcp {
         if data.len() < MIN_HEADER {
             return Err(DissectError::Truncated);
         }
-        checksum::check_transport(BAD_CHECKSUM, data, 16, 6, context);
+        checksum::check_transport(BAD_CHECKSUM, data, 16, 6, context)?;
         let header = header_bytes(data[12]);
         if header < MIN_HEADER {
             return Err(DissectError::Invalid("header length is too small"));

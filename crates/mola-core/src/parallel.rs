@@ -1307,6 +1307,7 @@ struct Distributor<'r, H> {
     keys: &'r [FlowKey],
     programs: &'r [Option<Program>],
     only: Option<&'r Only>,
+    verify: bool,
     fast: bool,
     workers: usize,
     seed: u64,
@@ -1364,6 +1365,7 @@ impl<'r, H> Distributor<'r, H> {
             keys: &parallel.keys,
             programs: &parallel.programs,
             only: parallel.only.as_ref(),
+            verify: parallel.setup.plan.verify,
             fast: parallel.fast,
             workers: parallel.workers,
             seed,
@@ -1597,7 +1599,10 @@ impl<'r, H> Distributor<'r, H> {
                 segment: &mut segment,
                 missing: &mut missing,
                 checksums: packet.checksums,
-                verifiable: &mut true,
+                // Forged fragments must not lead the others to another worker. The
+                // checksums of whole payloads are left to the workers.
+                verify: self.verify,
+                verifiable: &mut false,
                 declared_events: entry.events,
                 wanted: &[],
                 events: &mut Vec::new(),
