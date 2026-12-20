@@ -4,7 +4,7 @@ use mola_core::{LinkType, Timestamp};
 
 use crate::ReadError;
 use crate::reader::Record;
-use crate::source::{Endian, Source};
+use crate::source::{Endian, Source, check_len};
 
 #[derive(Debug)]
 pub(crate) struct Pcap {
@@ -34,6 +34,14 @@ impl Pcap {
             nanos_per_tick,
             link_type,
         })
+    }
+
+    /// Whether `rest` has a whole record, or one that is refused anyway.
+    pub fn is_ready(&self, rest: &[u8]) -> bool {
+        rest.len() >= 16 && {
+            let len = self.endian.u32(rest, 8);
+            check_len(len).is_err() || rest.len() - 16 >= len as usize
+        }
     }
 
     pub fn next(&mut self, source: &mut impl Source) -> Result<Option<Record>, ReadError> {

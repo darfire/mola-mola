@@ -5,8 +5,9 @@ use std::io::{ErrorKind, Read};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Instant;
 
-use mola_core::{LinkType, Packet, PacketBlock, Timestamp};
+use mola_core::{Capture, CaptureStats, Captured, LinkType, Packet, PacketBlock, Timestamp};
 
 use crate::ReadError;
 use crate::reader::Parser;
@@ -19,8 +20,12 @@ pub const CHUNK_SIZE: usize = 4 << 20;
 ///
 /// Unlike [`CaptureReader`](crate::CaptureReader), packets point into chunks
 /// that can be kept and passed to other threads, for example with
-/// [`Parallel::run_blocks`](mola_core::Parallel::run_blocks). Only packets that
+/// [`Parallel::run_capture`](mola_core::Parallel::run_capture). Only packets that
 /// straddle two reads are moved. A chunk's memory is reused once it is dropped.
+///
+/// Packets that arrive slowly, such as from a running `tcpdump -w -`, do not wait for
+/// a chunk to fill up. Waiting for the next one can take forever, though: see
+/// [`Background`](crate::Background).
 #[derive(Debug)]
 pub struct ChunkReader<R> {
     stream: ChunkStream<R>,
@@ -29,6 +34,7 @@ pub struct ChunkReader<R> {
     pending: Vec<Info>,
     error: Option<ReadError>,
     finished: bool,
+    received: u64,
 }
 
 /// Whole packets from a capture, sharing one buffer.
@@ -75,6 +81,7 @@ impl<R: Read> ChunkReader<R> {
             pinned: false,
             size: size.max(1),
             completed: None,
+            drained: false,
             spare,
             home,
         };
@@ -85,6 +92,7 @@ impl<R: Read> ChunkReader<R> {
             pending: Vec::new(),
             error: None,
             finished: false,
+            received: 0,
         })
     }
 
@@ -99,6 +107,13 @@ impl<R: Read> ChunkReader<R> {
             return Ok(None);
         }
         loop {
+            let stream = &mut self.stream;
+            let rest = &stream.buffer[stream.block.end..stream.filled];
+            if stream.drained && !self.pending.is_empty() && !self.parser.is_ready(rest) {
+                // The next packet may take a while.
+                let data = stream.detach();
+                return Ok(Some(self.chunk(data)));
+            }
             let result = self.parser.next(&mut self.stream);
             // A read that did not fit finished the buffer the earlier packets
             // are in.
@@ -144,6 +159,25 @@ impl<R: Read> ChunkReader<R> {
             data,
             packets: std::mem::take(&mut self.pending),
             home: self.stream.home.clone(),
+        }
+    }
+}
+
+impl<R: Read> Capture for ChunkReader<R> {
+    type Block = Chunk;
+    type Error = ReadError;
+
+    /// Takes as long as the source does, whatever the deadline.
+    fn next(&mut self, _deadline: Instant) -> Result<Captured<Chunk>, ReadError> {
+        let chunk = self.next_chunk()?;
+        self.received += chunk.as_ref().map_or(0, |chunk| chunk.len() as u64);
+        Ok(chunk.map_or(Captured::End, Captured::Block))
+    }
+
+    fn stats(&mut self) -> CaptureStats {
+        CaptureStats {
+            received: self.received,
+            dropped: 0,
         }
     }
 }
@@ -202,11 +236,26 @@ struct ChunkStream<R> {
     size: usize,
     /// A buffer finished by the last read, with the packets before it.
     completed: Option<Vec<u8>>,
+    /// Whether the last read got less than it could have, so that the next may have
+    /// to wait.
+    drained: bool,
     spare: Receiver<Vec<u8>>,
     home: Sender<Vec<u8>>,
 }
 
 impl<R> ChunkStream<R> {
+    /// Gives away the buffer, and moves what is unread to a fresh one.
+    fn detach(&mut self) -> Vec<u8> {
+        let unread = self.block.end..self.filled;
+        let rest = unread.len();
+        let mut fresh = self.fresh(rest);
+        fresh[..rest].copy_from_slice(&self.buffer[unread]);
+        self.filled = rest;
+        self.block = 0..0;
+        self.pinned = false;
+        std::mem::replace(&mut self.buffer, fresh)
+    }
+
     /// A buffer for at least `len` bytes, reused if one came back.
     fn fresh(&self, len: usize) -> Vec<u8> {
         let want = len.max(self.size);
@@ -227,23 +276,18 @@ impl<R: Read> Source for ChunkStream<R> {
         let len = len as usize;
         let mut start = self.block.end;
         if self.filled - start < len && self.buffer.len() - start < len {
-            let rest = self.filled - start;
             if self.pinned {
-                let mut fresh = self.fresh(rest);
-                fresh[..rest].copy_from_slice(&self.buffer[start..self.filled]);
-                let mut old = std::mem::replace(&mut self.buffer, fresh);
-                old.truncate(start);
-                self.completed = Some(old);
-                self.pinned = false;
+                self.completed = Some(self.detach());
             } else {
+                let rest = self.filled - start;
                 if self.buffer.is_empty() {
                     self.buffer = self.fresh(rest);
                 }
                 self.buffer.copy_within(start..self.filled, 0);
+                self.filled = rest;
+                self.block = 0..0;
             }
-            self.filled = rest;
             start = 0;
-            self.block = 0..0;
         }
         while self.filled - start < len {
             if self.filled == self.buffer.len() {
@@ -254,7 +298,10 @@ impl<R: Read> Source for ChunkStream<R> {
             match self.source.read(&mut self.buffer[self.filled..]) {
                 Ok(0) if self.filled == start => return Ok(false),
                 Ok(0) => return Err(ReadError::Truncated),
-                Ok(read) => self.filled += read,
+                Ok(read) => {
+                    self.filled += read;
+                    self.drained = self.filled < self.buffer.len();
+                }
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => return Err(error.into()),
             }

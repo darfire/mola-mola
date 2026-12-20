@@ -137,18 +137,11 @@ fn show(name: &Name<'_>) -> String {
 }
 
 fn classify(file: &std::path::Path, workers: usize) -> Result<(), Box<dyn Error>> {
-    let mut reader = ChunkReader::open(file)?;
-    let mut failure = None;
-    let chunks = std::iter::from_fn(|| {
-        reader.next_chunk().unwrap_or_else(|error| {
-            failure = Some(error);
-            None
-        })
-    });
-    let workers = classifier(workers)?.run_blocks(chunks, |_| Found::default())?;
+    let mut capture = ChunkReader::open(file)?;
+    let run = classifier(workers)?.run_capture(&mut capture, |_| Found::default())?;
 
     let mut all = Found::default();
-    for found in workers {
+    for found in run.states {
         for (key, count) in found.seen {
             *all.seen.entry(key).or_default() += count;
         }
@@ -157,7 +150,7 @@ fn classify(file: &std::path::Path, workers: usize) -> Result<(), Box<dyn Error>
         }
     }
     report(&all);
-    match failure {
+    match run.error {
         Some(error) => Err(error.into()),
         None => Ok(()),
     }

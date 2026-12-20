@@ -4,7 +4,7 @@ use mola_core::{LinkType, Timestamp};
 
 use crate::ReadError;
 use crate::reader::Record;
-use crate::source::{Endian, Source, array};
+use crate::source::{Endian, Source, array, check_len};
 
 /// The type of a section header block, which reads the same in either byte
 /// order.
@@ -47,6 +47,26 @@ impl PcapNg {
             interfaces: Vec::new(),
             earlier_interfaces: 0,
         })
+    }
+
+    /// Whether `rest` has a whole packet block, or one that is refused anyway. Does not
+    /// look into another section.
+    pub fn is_ready(&self, mut rest: &[u8]) -> bool {
+        while rest.len() >= 8 && rest[..4] != SECTION_HEADER {
+            let len = self.endian.u32(rest, 4);
+            if len < 12 || check_len(len).is_err() {
+                return true;
+            }
+            let Some(next) = rest.get((len as usize).next_multiple_of(4)..) else {
+                return false;
+            };
+            let kind = self.endian.u32(rest, 0);
+            if matches!(kind, ENHANCED_PACKET | OBSOLETE_PACKET | SIMPLE_PACKET) {
+                return true;
+            }
+            rest = next;
+        }
+        false
     }
 
     pub fn next(&mut self, source: &mut impl Source) -> Result<Option<Record>, ReadError> {

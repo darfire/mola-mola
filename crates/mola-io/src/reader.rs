@@ -2,8 +2,9 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
+use std::time::Instant;
 
-use mola_core::{LinkType, Packet, Timestamp};
+use mola_core::{Capture, CaptureStats, Captured, LinkType, Packet, Timestamp};
 
 use crate::source::{Slice, Source, Stream, array};
 use crate::{ReadError, pcap, pcapng};
@@ -52,6 +53,9 @@ impl<R: Read> CaptureReader<R> {
 pub struct CaptureSlice<'a> {
     source: Slice<'a>,
     parser: Parser,
+    /// An error that comes after the last block.
+    error: Option<ReadError>,
+    received: u64,
 }
 
 impl<'a> CaptureSlice<'a> {
@@ -62,7 +66,50 @@ impl<'a> CaptureSlice<'a> {
             rest: capture,
         };
         let parser = Parser::open(&mut source)?;
-        Ok(Self { source, parser })
+        Ok(Self {
+            source,
+            parser,
+            error: None,
+            received: 0,
+        })
+    }
+}
+
+/// Packets per block of a [`CaptureSlice`].
+const BLOCK: usize = 256;
+
+impl<'a> Capture for CaptureSlice<'a> {
+    type Block = Vec<Packet<'a>>;
+    type Error = ReadError;
+
+    fn next(&mut self, _deadline: Instant) -> Result<Captured<Self::Block>, ReadError> {
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        let mut block = Vec::new();
+        while block.len() < BLOCK {
+            match Iterator::next(self) {
+                Some(Ok(packet)) => block.push(packet),
+                Some(Err(error)) if block.is_empty() => return Err(error),
+                Some(Err(error)) => {
+                    self.error = Some(error);
+                    break;
+                }
+                None => break,
+            }
+        }
+        self.received += block.len() as u64;
+        Ok(match block.is_empty() {
+            true => Captured::End,
+            false => Captured::Block(block),
+        })
+    }
+
+    fn stats(&mut self) -> CaptureStats {
+        CaptureStats {
+            received: self.received,
+            dropped: 0,
+        }
     }
 }
 
@@ -103,6 +150,15 @@ impl Parser {
             packets: 0,
             finished: false,
         })
+    }
+
+    /// Whether `rest`, the bytes that come next, has a whole packet. If not, more
+    /// must be read first.
+    pub(crate) fn is_ready(&self, rest: &[u8]) -> bool {
+        match &self.format {
+            Format::Pcap(pcap) => pcap.is_ready(rest),
+            Format::PcapNg(pcapng) => pcapng.is_ready(rest),
+        }
     }
 
     pub(crate) fn next(&mut self, source: &mut impl Source) -> Result<Option<Record>, ReadError> {

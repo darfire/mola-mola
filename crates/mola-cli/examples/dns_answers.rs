@@ -159,18 +159,15 @@ fn named(field: mola_core::FieldId, number: u64) -> String {
 }
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
-    let mut reader = ChunkReader::open(file)?;
-    let mut failure = None;
-    let chunks = std::iter::from_fn(|| {
-        reader.next_chunk().unwrap_or_else(|error| {
-            failure = Some(error);
-            None
-        })
-    });
-    let workers = matcher(workers)?.run_blocks(chunks, |_| Found::default())?;
+    let mut capture = ChunkReader::open(file)?;
+    let run = matcher(workers)?.run_capture(&mut capture, |_| Found::default())?;
 
-    let unexpected: u64 = workers.iter().map(|found| found.unexpected).sum();
-    let mut lines: Vec<_> = workers.into_iter().flat_map(|found| found.lines).collect();
+    let unexpected: u64 = run.states.iter().map(|found| found.unexpected).sum();
+    let mut lines: Vec<_> = run
+        .states
+        .into_iter()
+        .flat_map(|found| found.lines)
+        .collect();
     // A packet can have several queries over TCP.
     lines.sort_by_key(|line| (line.packet, line.asked.id));
     println!("packet   milliseconds  result     type   name, answers");
@@ -191,7 +188,7 @@ fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     if unexpected > 0 {
         println!("{unexpected} responses to no waiting query");
     }
-    match failure {
+    match run.error {
         Some(error) => Err(error.into()),
         None => Ok(()),
     }

@@ -3,6 +3,9 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use common::{Event, EventKind, keep_connections, keep_layers, keep_streams};
 use mola_core::*;
@@ -221,15 +224,18 @@ fn each_conversation_stays_on_one_worker() {
 }
 
 /// Frames in shared blocks, as a chunked reader would hand them out.
-struct Block(Vec<(u64, Vec<u8>)>);
+struct Block {
+    frames: Vec<(u64, Vec<u8>)>,
+    alive: Arc<AtomicUsize>,
+}
 
 impl PacketBlock for Block {
     fn len(&self) -> usize {
-        self.0.len()
+        self.frames.len()
     }
 
     fn packet(&self, index: usize) -> Packet<'_> {
-        let (number, data) = &self.0[index];
+        let (number, data) = &self.frames[index];
         Packet {
             number: *number,
             timestamp: Some(Timestamp::from_nanos((*number as i64 - 1) * 1_000_000)),
@@ -241,18 +247,123 @@ impl PacketBlock for Block {
     }
 }
 
+impl Drop for Block {
+    fn drop(&mut self) {
+        self.alive.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A source of blocks. Once it has no more, it is quiet for a while, then fails.
+struct Source {
+    blocks: std::vec::IntoIter<Vec<(u64, Vec<u8>)>>,
+    /// How many blocks workers still have.
+    alive: Arc<AtomicUsize>,
+    /// Whether to wait for those, as a source with one block does.
+    single: bool,
+    quiet: u32,
+}
+
+impl Source {
+    fn new(frames: &[Vec<u8>], size: usize) -> Self {
+        let numbered: Vec<(u64, Vec<u8>)> = (1..).zip(frames.iter().cloned()).collect();
+        let blocks: Vec<_> = numbered.chunks(size).map(<[_]>::to_vec).collect();
+        Self {
+            blocks: blocks.into_iter(),
+            alive: Arc::default(),
+            single: false,
+            quiet: 0,
+        }
+    }
+}
+
+impl Capture for Source {
+    type Block = Block;
+    type Error = std::io::Error;
+
+    fn next(&mut self, deadline: Instant) -> std::io::Result<Captured<Block>> {
+        let start = Instant::now();
+        while self.single && self.alive.load(Ordering::SeqCst) > 0 {
+            assert!(start.elapsed() < Duration::from_secs(20), "a block is kept");
+            std::thread::yield_now();
+        }
+        if let Some(frames) = self.blocks.next() {
+            self.alive.fetch_add(1, Ordering::SeqCst);
+            return Ok(Captured::Block(Block {
+                frames,
+                alive: Arc::clone(&self.alive),
+            }));
+        }
+        if self.quiet > 0 {
+            self.quiet -= 1;
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            return Ok(Captured::Idle);
+        }
+        Err(std::io::Error::other("unplugged"))
+    }
+
+    fn stats(&mut self) -> CaptureStats {
+        CaptureStats::default()
+    }
+}
+
+#[test]
+fn blocks_are_given_back_at_once() {
+    // Later fragments whose first piece never comes, and some that come too early.
+    let mut frames = vec![frame([1, 1, 1, 1], [2, 2, 2, 2], 17, 9, 0x0005, &[0; 40])];
+    frames.extend(traffic());
+    let one = merged(events(parallel(1), &packets(&frames)));
+    for workers in [1, 4] {
+        let mut source = Source::new(&frames, 3);
+        source.single = true;
+        let run = parallel(workers).run_capture(&mut source, |_| Vec::new());
+        assert_eq!(merged(run.unwrap().states), one, "{workers} workers");
+        assert_eq!(source.alive.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn timeouts_happen_on_a_quiet_link() {
+    let frames = [frame(
+        [10, 0, 0, 1],
+        [10, 0, 0, 2],
+        17,
+        1,
+        0,
+        &udp_datagram(5000, 5001, 8),
+    )];
+    for workers in [1, 3] {
+        let mut source = Source::new(&frames, 1);
+        source.quiet = 2;
+        let run = Mola::new(mola_protocols::registry())
+            .connection_limits(ConnectionLimits {
+                idle: Some(Duration::from_millis(500)),
+                ..ConnectionLimits::default()
+            })
+            .on(CONNECTION_END, |ends: &mut Vec<EndReason>, end| {
+                ends.push(end.reason);
+            })
+            .parallel(workers, mola_protocols::flow_keys())
+            .unwrap()
+            .run_capture(&mut source, |_| Vec::new())
+            .unwrap();
+        assert_eq!(run.states.concat(), [EndReason::Timeout], "{workers}");
+        // What came before the error is there all the same.
+        assert_eq!(run.error.unwrap().to_string(), "unplugged");
+    }
+}
+
 #[test]
 fn blocks_give_the_same_events_as_borrowed_packets() {
     let frames = traffic();
     let packets = packets(&frames);
     let one = merged(events(parallel(1), &packets));
-    let numbered: Vec<(u64, Vec<u8>)> = (1..).zip(frames.iter().cloned()).collect();
     for workers in [1, 4] {
-        let blocks = numbered.chunks(97).map(|chunk| Block(chunk.to_vec()));
-        let per_worker = parallel(workers)
-            .run_blocks(blocks, |_| Vec::new())
-            .unwrap();
-        assert_eq!(merged(per_worker), one, "{workers} workers");
+        let run = parallel(workers).run_capture(&mut Source::new(&frames, 97), |_| Vec::new());
+        assert_eq!(merged(run.unwrap().states), one, "{workers} workers");
+        let mut memory = Packets::new(packets.iter().copied());
+        let run = parallel(workers).run_capture(&mut memory, |_| Vec::new());
+        assert_eq!(merged(run.unwrap().states), one, "{workers} workers");
+        assert_eq!(memory.stats().received, packets.len() as u64);
     }
 }
 

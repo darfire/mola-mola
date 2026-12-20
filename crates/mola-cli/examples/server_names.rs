@@ -88,18 +88,11 @@ fn harvester(workers: usize) -> Result<Parallel<Found>, BuildError> {
 }
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
-    let mut reader = ChunkReader::open(file)?;
-    let mut failure = None;
-    let chunks = std::iter::from_fn(|| {
-        reader.next_chunk().unwrap_or_else(|error| {
-            failure = Some(error);
-            None
-        })
-    });
-    let workers = harvester(workers)?.run_blocks(chunks, |_| Found::default())?;
+    let mut capture = ChunkReader::open(file)?;
+    let run = harvester(workers)?.run_capture(&mut capture, |_| Found::default())?;
 
     let mut all: BTreeMap<(String, Option<u16>), u64> = BTreeMap::new();
-    for (key, count) in workers.into_iter().flat_map(|found| found.names) {
+    for (key, count) in run.states.into_iter().flat_map(|found| found.names) {
         *all.entry(key).or_default() += count;
     }
     println!("connections  version   server name");
@@ -108,7 +101,7 @@ fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     for ((name, version), count) in ranked {
         println!("{count:>11}  {:<8}  {name}", show(*version));
     }
-    match failure {
+    match run.error {
         Some(error) => Err(error.into()),
         None => Ok(()),
     }

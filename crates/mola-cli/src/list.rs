@@ -7,10 +7,12 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use mola_core::{
-    Builder, DISCARDED, Discard, Field, Layer, Mola, OnLayer, Origin, PACKET, Packet, PacketBlock,
-    Piece, ProtocolId, Registry, UNDISSECTED, Undissected, UndissectedReason, Value,
+    Builder, Capture, CaptureStats, Captured, DISCARDED, Discard, Field, Layer, Mola, OnLayer,
+    Origin, PACKET, Packet, Piece, ProtocolId, Registry, UNDISSECTED, Undissected,
+    UndissectedReason, Value,
 };
 use mola_io::{CaptureReader, ChunkReader};
 
@@ -100,7 +102,7 @@ fn run_parallel(
     registry: Registry,
     stops: Vec<ProtocolId>,
 ) -> Result<(), Failure> {
-    let mut reader = ChunkReader::open(file).map_err(|e| in_file(file, e))?;
+    let reader = ChunkReader::open(file).map_err(|e| in_file(file, e))?;
     let parallel = events(&registry, stops)
         .parallel(options.workers, mola_protocols::flow_keys())
         .expect("only registered protocols are asked for");
@@ -112,44 +114,52 @@ fn run_parallel(
         let (pool, stopped) = (Arc::clone(&pool), Arc::clone(&stopped));
         std::thread::spawn(move || write_in_order(receive, &pool, &stopped))
     };
-    let mut failure = None;
-    let mut last = 0;
-    let blocks = std::iter::from_fn(|| {
-        if stopped.load(Ordering::Relaxed) {
-            return None;
-        }
-        match reader.next_chunk() {
-            Ok(Some(chunk)) => {
-                last = chunk
-                    .len()
-                    .checked_sub(1)
-                    .map_or(last, |i| chunk.packet(i).number);
-                Some(chunk)
-            }
-            Ok(None) => None,
-            Err(error) => {
-                failure = Some(error);
-                None
-            }
-        }
-    });
+    let mut capture = Until {
+        capture: reader,
+        stopped: &stopped,
+    };
     let make_output = |_| Output {
         printer: Printer::new(registry.clone(), options),
         batch: Batch::default(),
         send: send.clone(),
         pool: Arc::clone(&pool),
     };
-    let outputs = parallel.run_blocks(blocks, make_output);
-    let result = outputs.map(|outputs| outputs.into_iter().for_each(Output::close));
+    let result = parallel.run_capture(&mut capture, make_output).map(|run| {
+        run.states.into_iter().for_each(Output::close);
+        run.error
+    });
     drop(send);
     let written = writer.join().expect("the writer does not panic");
-    if let Err(panic) = result {
-        return Err(Failure::Other(panic.to_string()));
-    }
+    let error = result.map_err(|panic| Failure::Other(panic.to_string()))?;
     written?;
-    match failure {
-        Some(error) => Err(in_file(file, format!("after packet {last}: {error}"))),
+    match error {
+        Some(error) => {
+            let last = capture.stats().received;
+            Err(in_file(file, format!("after packet {last}: {error}")))
+        }
         None => Ok(()),
+    }
+}
+
+/// A capture that ends early once `stopped` is set.
+struct Until<'a, C> {
+    capture: C,
+    stopped: &'a AtomicBool,
+}
+
+impl<C: Capture> Capture for Until<'_, C> {
+    type Block = C::Block;
+    type Error = C::Error;
+
+    fn next(&mut self, deadline: Instant) -> Result<Captured<C::Block>, C::Error> {
+        match self.stopped.load(Ordering::Relaxed) {
+            true => Ok(Captured::End),
+            false => self.capture.next(deadline),
+        }
+    }
+
+    fn stats(&mut self) -> CaptureStats {
+        self.capture.stats()
     }
 }
 

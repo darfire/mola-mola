@@ -3,9 +3,10 @@
 //! This crate performs no I/O. Files, live capture and host applications all
 //! feed the same [`Mola`]. Its filter and the events that callbacks are registered
 //! for decide how far it looks, and a [`Registry`] holds the dissectors it can use.
-//! [`Parallel`] does the same on several threads.
+//! [`Parallel`] does the same on several threads, with packets from any [`Capture`].
 
 pub mod bench;
+mod capture;
 mod connection;
 mod connections;
 pub mod decode;
@@ -25,6 +26,7 @@ mod reassembly;
 mod registry;
 mod streams;
 
+pub use capture::{Capture, CaptureRun, CaptureStats, Captured, Packets};
 pub use connection::{Connection, Endpoint};
 pub use connections::{ConnectionLimits, ConnectionStats};
 pub use dissect::{

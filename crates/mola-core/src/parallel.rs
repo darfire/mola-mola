@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::Duration;
 
+use crate::capture::{Pulled, pull};
 use crate::event::FieldSource;
 use crate::mola::{Live, Setup, recycle};
 use crate::plan::{Ahead, Fixed, Needs, Plan};
 use crate::{
-    BuildError, Field, FieldId, Filter, Fragment, FragmentKey, Keys, Layer, LayerContext, Layout,
-    LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext, ProtocolId, Registry, Selector,
-    Timestamp, Value,
+    BuildError, Capture, CaptureRun, Field, FieldId, Filter, Fragment, FragmentKey, Keys, Layer,
+    LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext,
+    ProtocolId, Registry, Selector, Timestamp, Value,
 };
 
 /// Which fields decide the worker that a packet goes to. Packets with the same
@@ -601,8 +602,7 @@ impl Program {
 }
 
 /// Packets that share one buffer, such as a chunk read from a file. Workers
-/// read them from the block itself, so nothing is copied. See
-/// [`Parallel::run_blocks`].
+/// read them from the block itself, so nothing is copied. See [`Capture`].
 pub trait PacketBlock: Send + Sync {
     /// How many packets there are.
     fn len(&self) -> usize;
@@ -614,6 +614,16 @@ pub trait PacketBlock: Send + Sync {
 
     /// One packet, by its index.
     fn packet(&self, index: usize) -> Packet<'_>;
+}
+
+impl PacketBlock for Vec<Packet<'_>> {
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn packet(&self, index: usize) -> Packet<'_> {
+        self[index]
+    }
 }
 
 /// A [`Mola`](crate::Mola) on several threads, made by
@@ -655,6 +665,8 @@ const BATCH: usize = 256;
 const QUEUE: usize = 8;
 /// How often idle workers are told the time, so that their timeouts fire.
 const TICK_EVERY: u64 = 1 << 16;
+/// The same, in nanoseconds of capture time.
+const TICK_AFTER: i64 = 1_000_000_000;
 /// Most fragments held while waiting for the first piece of their payload.
 const MAX_HELD: usize = 4096;
 /// How long to remember where a fragmented payload went, without limits that
@@ -682,13 +694,41 @@ enum Message<'p, B> {
     Packets(Vec<Packet<'p>>),
     /// Some packets of a block, by index.
     Block(Arc<B>, Vec<u32>),
+    Copy(PacketCopy),
     Tick(Timestamp),
 }
 
-/// A packet the distributor holds back: borrowed, or in a block.
-enum Held<'p, B> {
+/// A packet the distributor holds back. One in a block is copied, so as not to keep
+/// the whole block, which its source may be waiting for.
+enum Held<'p> {
     Packet(Packet<'p>),
-    InBlock(Arc<B>, u32),
+    Copy(PacketCopy),
+}
+
+/// A packet with bytes of its own.
+struct PacketCopy {
+    /// Without its bytes.
+    packet: Packet<'static>,
+    data: Box<[u8]>,
+}
+
+impl PacketCopy {
+    fn new(packet: &Packet<'_>) -> Self {
+        Self {
+            packet: Packet {
+                data: &[],
+                ..*packet
+            },
+            data: packet.data.into(),
+        }
+    }
+
+    fn packet(&self) -> Packet<'_> {
+        Packet {
+            data: &self.data,
+            ..self.packet
+        }
+    }
 }
 
 /// The block type of runs without blocks. It has no values.
@@ -824,33 +864,46 @@ impl<S> Parallel<S> {
         })
     }
 
-    /// Like [`run`](Self::run), for packets that come in blocks, such as chunks
-    /// read from a file. Workers read packets from the blocks, and each block
-    /// is dropped once every worker is done with it.
-    pub fn run_blocks<B: PacketBlock>(
+    /// Like [`run`](Self::run), for packets from a [`Capture`], until it ends or
+    /// fails. Workers read packets from its blocks.
+    ///
+    /// Timeouts are noticed on a quiet link too, if the capture keeps its
+    /// deadlines: time then goes on from the last packet's.
+    pub fn run_capture<C: Capture>(
         &self,
-        blocks: impl IntoIterator<Item = B>,
+        capture: &mut C,
         make_state: impl Fn(usize) -> S + Sync,
-    ) -> Result<Vec<S>, WorkerPanicked>
+    ) -> Result<CaptureRun<S, C::Error>, WorkerPanicked>
     where
         S: Send,
     {
         if self.workers == 1 && self.only.is_none() {
             let mut live = self.live(0, make_state(0));
-            for block in blocks {
-                for index in 0..block.len() {
-                    live.process(&self.setup, &block.packet(index));
+            let error = pull(capture, |step| {
+                match step {
+                    Pulled::Block(block) => {
+                        for index in 0..block.len() {
+                            live.process(&self.setup, &block.packet(index));
+                        }
+                    }
+                    Pulled::Time(now) => live.tick(&self.setup, now),
                 }
-            }
-            return Ok(vec![live.finish(&self.setup)]);
+                true
+            });
+            let states = vec![live.finish(&self.setup)];
+            return Ok(CaptureRun { states, error });
         }
-        self.spawn::<B>(make_state, |feeder| {
-            for block in blocks {
-                if feeder.block(block).is_err() {
-                    return;
-                }
-            }
-        })
+        let mut error = None;
+        let states = self.spawn::<C::Block>(make_state, |feeder| {
+            error = pull(capture, |step| {
+                let result = match step {
+                    Pulled::Block(block) => feeder.block(block),
+                    Pulled::Time(now) => feeder.time(now),
+                };
+                result.is_ok()
+            });
+        })?;
+        Ok(CaptureRun { states, error })
     }
 
     /// Runs only the distributor, and counts the packets that each worker would
@@ -920,6 +973,7 @@ impl<S> Parallel<S> {
                 ready: Vec::new(),
                 seen: 0,
                 now: None,
+                ticked: (0, None),
             };
             feed(&mut feeder);
             let _ = feeder.finish();
@@ -966,6 +1020,7 @@ fn work<'p, S, B: PacketBlock>(
                     live.process(setup, &block.packet(index as usize));
                 }
             }
+            Message::Copy(copy) => live.process(setup, &copy.packet()),
             Message::Tick(now) => live.tick(setup, now),
         }
     }
@@ -1012,11 +1067,13 @@ impl<'p, B> Queue<'p, B> {
 
 /// The distributor's side of a run: decides, batches and sends.
 struct Feeder<'a, 'p, B> {
-    distributor: Distributor<'a, Held<'p, B>>,
+    distributor: Distributor<'a, Held<'p>>,
     queues: Vec<Queue<'p, B>>,
-    ready: Vec<(usize, Held<'p, B>)>,
+    ready: Vec<(usize, Held<'p>)>,
     seen: u64,
     now: Option<Timestamp>,
+    /// How many packets there were, and the time, when workers were last told it.
+    ticked: (u64, Option<Timestamp>),
 }
 
 impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
@@ -1036,7 +1093,7 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
         let mut shares: Vec<Vec<u32>> = vec![Vec::new(); self.queues.len()];
         for index in 0..block.len() {
             let packet = block.packet(index);
-            let hold = || Held::InBlock(Arc::clone(&block), index as u32);
+            let hold = || Held::Copy(PacketCopy::new(&packet));
             let worker = self.distributor.assign(&packet, hold, &mut self.ready);
             // Held pieces were captured earlier than this block's packets.
             self.send_ready()?;
@@ -1051,16 +1108,33 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
                 queue.send(Message::Block(Arc::clone(&block), share))?;
             }
         }
-        self.tick_if_due()
+        // Blocks can be small, so not after each.
+        let (seen, time) = self.ticked;
+        let later = match (time, self.now) {
+            (Some(then), Some(now)) => now.as_nanos().saturating_sub(then.as_nanos()) >= TICK_AFTER,
+            (None, now) => now.is_some(),
+            (Some(_), None) => false,
+        };
+        if later || self.seen - seen >= TICK_EVERY {
+            self.tick()?;
+        }
+        Ok(())
+    }
+
+    /// Nothing came for a while, and this is the time.
+    fn time(&mut self, now: Timestamp) -> Result<(), Gone> {
+        self.now = Some(self.now.map_or(now, |seen| seen.max(now)));
+        self.distributor.now = self.now;
+        self.tick()
     }
 
     fn send_ready(&mut self) -> Result<(), Gone> {
         for (worker, held) in self.ready.drain(..) {
             match held {
                 Held::Packet(packet) => self.queues[worker].push(packet)?,
-                Held::InBlock(block, index) => {
+                Held::Copy(copy) => {
                     self.queues[worker].flush()?;
-                    self.queues[worker].send(Message::Block(block, vec![index]))?;
+                    self.queues[worker].send(Message::Copy(copy))?;
                 }
             }
         }
@@ -1071,14 +1145,15 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
         self.now = timestamp.or(self.now);
         self.seen += 1;
         if self.seen % TICK_EVERY == 0 {
-            self.tick_if_due()?;
+            self.tick()?;
         }
         Ok(())
     }
 
     /// Lets held pieces that waited too long go, and tells every worker the
     /// time.
-    fn tick_if_due(&mut self) -> Result<(), Gone> {
+    fn tick(&mut self) -> Result<(), Gone> {
+        self.ticked = (self.seen, self.now);
         self.distributor.expire(&mut self.ready);
         self.send_ready()?;
         if let Some(now) = self.now {
