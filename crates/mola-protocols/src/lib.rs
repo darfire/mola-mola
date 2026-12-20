@@ -4,6 +4,7 @@
 //! shorthands for filters.
 
 pub mod arp;
+pub mod dns;
 pub mod ethernet;
 pub mod icmp;
 pub mod icmpv6;
@@ -101,6 +102,10 @@ pub fn registry() -> Registry {
         .bind(ip::protocol(17), udp::UDP)
         .register(vxlan::Vxlan)
         .bind(vxlan::selector(), vxlan::VXLAN)
+        .register(dns::Dns)
+        .register_stream(dns::Dns)
+        .bind(udp::service(53), dns::DNS)
+        .bind(tcp::service(53), dns::DNS)
         .register_stream(tls::Tls)
         .bind(tcp::service(443), tls::TLS);
     registry

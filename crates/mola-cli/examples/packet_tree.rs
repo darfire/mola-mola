@@ -6,8 +6,8 @@
 //! ```
 //!
 //! A packet alone does not say all. The events registered besides `PACKET` ask for
-//! what takes memory between packets: which connection it belongs to, and the TLS
-//! messages that it completes. Byte ranges count from the start of the packet, or of
+//! what takes memory between packets: which connection it belongs to, and the DNS
+//! and TLS messages that it completes. Byte ranges count from the start of the packet, or of
 //! the message.
 
 use std::error::Error;
@@ -23,7 +23,7 @@ use mola_core::{
     UndissectedReason, Value,
 };
 use mola_io::CaptureReader;
-use mola_protocols::{registry, tcp, tls};
+use mola_protocols::{dns, registry, tcp, tls};
 
 /// Values of more bytes than this are cut short.
 const MAX_BYTES: usize = 24;
@@ -113,6 +113,9 @@ fn analyzer(only: Option<u64>) -> Result<Mola<Tree>, BuildError> {
         .on(tcp::ZERO_WINDOW, |tree, _| {
             tree.note(format_args!("warning: no room for more data"));
         })
+        // Those in UDP are layers.
+        .on(dns::QUERY, message)
+        .on(dns::RESPONSE, message)
         .on(tls::RECORD, message)
         .on(tls::CLIENT_HELLO, message)
         .on(tls::SERVER_HELLO, message)

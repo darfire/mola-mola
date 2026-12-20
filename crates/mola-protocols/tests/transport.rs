@@ -59,14 +59,14 @@ fn no_dissector(offset: usize, len: usize) -> EventKind {
 #[test]
 fn udp_fields_and_payload() {
     // The last byte is outside the datagram.
-    let data = v4(17, &datagram(50000, 53, 11, b"abc!"));
+    let data = v4(17, &datagram(50000, 55, 11, b"abc!"));
     let events = run_on(V4, &data);
     assert_eq!(names(&events), ["ipv4", "udp"]);
     assert_eq!(
         fields(layers(&events)[1]),
         [
             ("src_port", 50000u16.into()),
-            ("dst_port", 53u16.into()),
+            ("dst_port", 55u16.into()),
             ("length", 11u8.into()),
             ("checksum", 0xabcdu16.into()),
         ]
@@ -87,11 +87,11 @@ fn udp_lengths() {
 #[test]
 fn port_filters_match_either_side() {
     let passes = |filter, protocol, payload: &[u8]| passes(filter, V4, &v4(protocol, payload));
-    let datagram = datagram(50000, 53, 11, b"abc");
-    assert!(passes(udp::port(53), 17, &datagram));
+    let datagram = datagram(50000, 55, 11, b"abc");
+    assert!(passes(udp::port(55), 17, &datagram));
     assert!(passes(udp::port(50000), 17, &datagram));
     assert!(!passes(udp::port(54), 17, &datagram));
-    assert!(!passes(tcp::port(53), 17, &datagram));
+    assert!(!passes(tcp::port(55), 17, &datagram));
     let segment = segment(0x10, &[], b"abc");
     assert!(passes(tcp::port(80), 6, &segment));
     assert!(passes(tcp::port(0xc000), 6, &segment));
@@ -123,7 +123,7 @@ fn services_are_found_by_port() {
         let mut registry = mola_protocols::registry();
         registry
             .register(Service(LOW))
-            .bind(udp::service(53), LOW)
+            .bind(udp::service(55), LOW)
             .bind(tcp::service(80), LOW)
             .register(Service(HIGH))
             .bind(udp::service(5000), HIGH);
@@ -145,10 +145,10 @@ fn services_are_found_by_port() {
         mola.process(&packet);
         mola.finish().unwrap()
     };
-    assert_eq!(last(17, &datagram(9, 53, 9, b"a")), LOW);
+    assert_eq!(last(17, &datagram(9, 55, 9, b"a")), LOW);
     assert_eq!(last(17, &datagram(5000, 9, 9, b"a")), HIGH);
-    assert_eq!(last(17, &datagram(5000, 53, 9, b"a")), LOW);
-    assert_eq!(last(17, &datagram(53, 5000, 9, b"a")), LOW);
+    assert_eq!(last(17, &datagram(5000, 55, 9, b"a")), LOW);
+    assert_eq!(last(17, &datagram(55, 5000, 9, b"a")), LOW);
     assert_eq!(last(17, &datagram(9, 80, 9, b"a")), udp::UDP);
     assert_eq!(last(6, &segment(0x10, &[], b"a")), LOW);
 }
@@ -245,7 +245,7 @@ fn icmp_echo() {
 #[test]
 fn icmp_errors_quote_the_packet_at_fault() {
     // Only the ports and length of the datagram made it into the quote.
-    let mut quote = v4(17, &datagram(50000, 53, 11, b"abc"));
+    let mut quote = v4(17, &datagram(50000, 55, 11, b"abc"));
     quote.truncate(28);
     let error = |kind, code| {
         let mut message = vec![kind, code, 0, 0, 10, 0, 5, 0xdc];
@@ -263,7 +263,7 @@ fn icmp_errors_quote_the_packet_at_fault() {
     assert_eq!(detail(5, 1, icmp::GATEWAY), Some(gateway.into()));
 
     // A filter on the port covers errors about it.
-    assert!(passes(udp::port(53), V4, &error(3, 3)));
+    assert!(passes(udp::port(55), V4, &error(3, 3)));
     assert!(!passes(udp::port(54), V4, &error(3, 3)));
 }
 

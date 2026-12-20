@@ -53,13 +53,13 @@ fn lists_packets_as_json() {
     assert_eq!(out.lines().next(), Some(expected));
 }
 
-/// An Ethernet frame with an IPv4 packet with a UDP datagram for port 53.
+/// An Ethernet frame with an IPv4 packet with a UDP datagram for port 55.
 fn query() -> Vec<u8> {
     let mut frame = vec![0xff; 6];
     frame.extend([2, 0, 0, 0, 0, 1, 0x08, 0x00]);
     frame.extend([0x45, 0, 0, 31, 0x12, 0x34, 0, 0, 64, 17, 0xab, 0xcd]);
     frame.extend([10, 0, 0, 1, 10, 0, 0, 2]);
-    frame.extend([0xc3, 0x50, 0, 53, 0, 11, 0, 0]);
+    frame.extend([0xc3, 0x50, 0, 55, 0, 11, 0, 0]);
     frame.extend(b"abc");
     let mut bytes = Vec::new();
     for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65535, 1, 1, 5] {
@@ -80,7 +80,7 @@ fn shows_each_layer_with_its_keys() {
     let expected = "1  1.000005000  45 of 45 bytes  \
                     ethernet(src=02:00:00:00:00:01 dst=ff:ff:ff:ff:ff:ff)  \
                     ipv4(src=10.0.0.1 dst=10.0.0.2)  \
-                    udp(src_port=50000 dst_port=53)  +3 bytes (no dissector)\n";
+                    udp(src_port=50000 dst_port=55)  +3 bytes (no dissector)\n";
     assert_eq!(out, expected);
 }
 
@@ -93,7 +93,7 @@ fn full_shows_every_field_with_its_bytes() {
         "  ipv4  [14..45]",
         "    ttl = 64  [22..23]",
         "    checksum = 43981  [24..26]",
-        "    dst_port = 53  [36..38]",
+        "    dst_port = 55  [36..38]",
         "  3 bytes not dissected (no dissector)  [42..45]",
     ] {
         assert!(out.lines().any(|l| l == line), "{line:?} in\n{out}");
@@ -107,7 +107,7 @@ fn json_has_every_layer_and_field() {
     assert_eq!(code, Some(0));
     for part in [
         "{\"protocol\":\"udp\",\"offset\":34,\"len\":11,\"error\":null,\"fields\":[",
-        "{\"name\":\"dst_port\",\"value\":53,\"range\":[36,38]}",
+        "{\"name\":\"dst_port\",\"value\":55,\"range\":[36,38]}",
         "{\"name\":\"src\",\"value\":\"10.0.0.1\",\"range\":[26,30]}",
         "{\"name\":\"dst\",\"value\":\"ff:ff:ff:ff:ff:ff\",\"range\":[0,6]}",
         "\"undissected\":{\"reason\":\"no_dissector\",\"offset\":42,\"len\":3},",
@@ -122,7 +122,7 @@ fn json_has_every_layer_and_field() {
 
 /// The datagram of [`query`], with 16 more bytes, split in two fragments.
 fn fragments() -> Vec<u8> {
-    let mut udp = vec![0xc3, 0x50, 0, 53, 0, 27, 0, 0];
+    let mut udp = vec![0xc3, 0x50, 0, 55, 0, 27, 0, 0];
     udp.extend(b"abcdefghijklmnopqrs");
     let mut bytes = Vec::new();
     for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65535, 1] {
@@ -155,7 +155,7 @@ fn reassembled_payloads_follow_the_last_fragment() {
     assert_eq!(code, Some(0));
     let second = out.lines().nth(1).unwrap();
     let expected = "ipv4(src=10.0.0.1 dst=10.0.0.2)  +11 bytes (fragment)  \
-                    [reassembled from packets 1,2]  udp(src_port=50000 dst_port=53)  \
+                    [reassembled from packets 1,2]  udp(src_port=50000 dst_port=55)  \
                     +19 bytes (no dissector)";
     assert!(second.ends_with(expected), "{second}");
 

@@ -139,16 +139,16 @@ fn filters_keep_matching_packets_only() {
         over_ip(17, &udp(50000, 443, b"")),
         ethernet(
             0x8100,
-            &[&[0, 12, 8, 0][..], &ipv4(17, 1, 0, &udp(1, 53, b""))].concat(),
+            &[&[0, 12, 8, 0][..], &ipv4(17, 1, 0, &udp(1, 55, b""))].concat(),
         ),
     ];
     let pass = |filter| passing(filter, &datas);
     assert_eq!(pass(tcp::port(443)), [2, 3]);
     let to_server = Filter::Field(tcp::DST_PORT, 443u16.into());
     assert_eq!(pass(to_server), [3]);
-    assert_eq!(pass(tcp::port(443).or(udp::port(53))), [2, 3, 6]);
-    assert_eq!(pass(vlan::id(12).and(udp::port(53))), [6]);
-    assert_eq!(pass(vlan::id(13).and(udp::port(53))), [0u64; 0]);
+    assert_eq!(pass(tcp::port(443).or(udp::port(55))), [2, 3, 6]);
+    assert_eq!(pass(vlan::id(12).and(udp::port(55))), [6]);
+    assert_eq!(pass(vlan::id(13).and(udp::port(55))), [0u64; 0]);
     // A packet without ports is not on port 443 either.
     assert_eq!(pass(tcp::port(443).not()), [1, 4, 5, 6]);
     let address = ip::address(IpAddr::from(A));
@@ -180,10 +180,10 @@ fn filters_look_into_tunnels() {
     );
 }
 
-/// A UDP datagram to port 53 in three fragments, then one to port 54.
+/// A UDP datagram to port 55 in three fragments, then one to port 54.
 fn fragmented() -> Vec<Vec<u8>> {
     let mut datas = Vec::new();
-    for (id, port) in [(7, 53), (8, 54)] {
+    for (id, port) in [(7, 55), (8, 54)] {
         let whole = udp(1, port, &[b'x'; 40]);
         for (i, piece) in whole.chunks(16).enumerate() {
             let more = if i < 2 { 0x2000 } else { 0 };
@@ -199,13 +199,13 @@ fn fragmented() -> Vec<Vec<u8>> {
 #[test]
 fn fragments_are_judged_once_whole() {
     let datas = fragmented();
-    assert_eq!(passing(udp::port(53), &datas), [3]);
-    assert_eq!(passing(udp::port(53).not(), &datas), [6]);
+    assert_eq!(passing(udp::port(55), &datas), [3]);
+    assert_eq!(passing(udp::port(55).not(), &datas), [6]);
     // Addresses are in every fragment.
     let address = ip::address(IpAddr::from(A));
     assert_eq!(passing(address, &datas), [1, 2, 3, 4, 5, 6]);
     let mut mola = Mola::new(registry())
-        .filter(udp::port(53))
+        .filter(udp::port(55))
         .on(ipv4::LAYER, |log: &mut Vec<String>, layer| {
             log.push(format!("{} ip", layer.packet));
         })
@@ -253,7 +253,7 @@ fn packets_alone_are_not_put_together_unless_asked() {
 fn a_match_outside_a_tunnel_does_not_wait_for_what_is_inside() {
     // The tunneled packet is a first fragment, whose rest never comes.
     let mut tunneled = vec![8, 0, 0, 0, 0, 0, 7, 0];
-    tunneled.extend(ethernet(0x0800, &ipv4(17, 1, 0x2000, &udp(1, 53, b""))));
+    tunneled.extend(ethernet(0x0800, &ipv4(17, 1, 0x2000, &udp(1, 55, b""))));
     let datas = [over_ip(17, &udp(9999, 4789, &tunneled))];
     assert_eq!(passing(udp::port(4789), &datas), [1]);
 }
@@ -320,7 +320,7 @@ fn connections_and_streams_are_followed_only_if_asked() {
         over_ip(6, &tcp(50000, 80, 1, 0x10, b"ab")),
         over_ip(6, &tcp(50000, 80, 5, 0x10, b"ef")),
         over_ip(6, &tcp(50000, 80, 3, 0x10, b"cd")),
-        over_ip(17, &udp(1, 53, b"question")),
+        over_ip(17, &udp(1, 55, b"question")),
     ];
     let mut layers = Mola::new(registry())
         .on(tcp::LAYER, |_, _| {})

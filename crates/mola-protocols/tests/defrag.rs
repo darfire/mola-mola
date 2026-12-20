@@ -36,7 +36,7 @@ static ALLOCATOR: Counting = Counting;
 /// A UDP datagram of 40 bytes: header, then 32 bytes of data.
 fn datagram() -> Vec<u8> {
     let mut data = Vec::new();
-    for number in [50000u16, 53, 40, 0] {
+    for number in [50000u16, 55, 40, 0] {
         data.extend(number.to_be_bytes());
     }
     data.extend((0..32).map(|n| b'a' + n));
@@ -142,7 +142,7 @@ fn ipv4_fragments_in_any_order_are_put_together() {
         let inside = reassembled(&events);
         assert_eq!(names(&inside), ["udp"], "{order:?}");
         let udp = layers(&inside)[0];
-        assert_eq!(udp.value(udp::DST_PORT), Some(53u8.into()));
+        assert_eq!(udp.value(udp::DST_PORT), Some(55u8.into()));
         assert_eq!(udp.value(udp::LENGTH), Some(40u8.into()));
         let rest = EventKind::Undissected {
             reason: UndissectedReason::NoDissector,
@@ -227,7 +227,7 @@ fn fragments_of_different_packets_stay_apart() {
         .iter()
         .map(|l| l.value(udp::DST_PORT).unwrap().into_owned())
         .collect();
-    assert_eq!(ports, [54u8.into(), 53u8.into()]);
+    assert_eq!(ports, [54u8.into(), 55u8.into()]);
 }
 
 #[test]
