@@ -733,3 +733,29 @@ pub(crate) const ADDRESS_FAMILIES: Names = Names::new(&[
     (28, "IPv6"),
     (30, "IPv6"),
 ]);
+
+/// Kinds of WebSocket frames.
+pub(crate) const WEBSOCKET_OPCODES: Names = Names::new(&[
+    (0, "continuation"),
+    (1, "text"),
+    (2, "binary"),
+    (8, "close"),
+    (9, "ping"),
+    (10, "pong"),
+]);
+
+/// Why WebSockets close.
+pub(crate) const WEBSOCKET_CLOSE_CODES: Names = Names::new(&[
+    (1000, "normal"),
+    (1001, "going away"),
+    (1002, "protocol error"),
+    (1003, "unsupported data"),
+    (1007, "invalid data"),
+    (1008, "policy violation"),
+    (1009, "message too big"),
+    (1010, "missing extension"),
+    (1011, "internal error"),
+    (1012, "service restart"),
+    (1013, "try again later"),
+    (1014, "bad gateway"),
+]);

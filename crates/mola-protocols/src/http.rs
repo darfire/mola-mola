@@ -12,9 +12,9 @@
 //! After a malformed message, such as one that does not have the length it says,
 //! reading goes on at the next one that starts with a segment.
 //!
-//! Once a proxy turns a connection into a [`TUNNEL`], the application decides how to
-//! read what is in it. Nothing more is read once a connection turns to another
-//! protocol, such as WebSocket.
+//! Once a proxy turns a connection into a [`TUNNEL`], or both sides turn to another
+//! protocol, such as WebSocket, with an [`UPGRADE`], the application decides how to
+//! read what follows.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -68,8 +68,23 @@ pub const UNCLEAR_LENGTH: EventId = EventId::new(HTTP, "unclear_length");
 /// Nothing says what a tunnel carries, and its port is only a hint. See
 /// [`Notice::read_as`](mola_core::Notice::read_as).
 pub const TUNNEL: EventId = EventId::new(HTTP, "tunnel");
+/// A server agreed to go on with another protocol in this connection, which the client
+/// asked for with an `Upgrade` header. The event's bytes and fields are those of the
+/// request. They are empty if there was no room to keep them.
+///
+/// As with [`TUNNEL`], what follows is left alone unless a callback asks for it. See
+/// [`websocket`](crate::websocket) for an example.
+pub const UPGRADE: EventId = EventId::new(HTTP, "upgrade");
 
-const EVENTS: &[EventId] = &[REQUEST, RESPONSE, BODY, END, UNCLEAR_LENGTH, TUNNEL];
+const EVENTS: &[EventId] = &[
+    REQUEST,
+    RESPONSE,
+    BODY,
+    END,
+    UNCLEAR_LENGTH,
+    TUNNEL,
+    UPGRADE,
+];
 
 fields! {
     /// Every field of HTTP.
@@ -459,7 +474,15 @@ struct Side {
 enum Asked {
     Head,
     Connect,
+    Upgrade,
     Other,
+}
+
+impl Asked {
+    /// Whether the connection may then go on with something else.
+    fn turns(&self) -> bool {
+        matches!(self, Self::Connect | Self::Upgrade)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -548,7 +571,7 @@ impl Conversation {
                 return Ok(0);
             }
             // Some clients do not wait for the proxy's answer.
-            Start::Other if side.in_step && self.waiting.back() == Some(&Asked::Connect) => {
+            Start::Other if side.in_step && self.waiting.back().is_some_and(Asked::turns) => {
                 return Ok(0);
             }
             Start::Other if side.in_step => {
@@ -582,16 +605,19 @@ impl Conversation {
                 let asked = match &data[line.method] {
                     b"HEAD" => Asked::Head,
                     b"CONNECT" => Asked::Connect,
+                    _ if context.wants(UPGRADE) && asks_to_upgrade(head, line.end) => {
+                        Asked::Upgrade
+                    }
                     _ => Asked::Other,
                 };
                 if self.waiting.len() == MAX_WAITING {
                     self.waiting.clear();
                     self.missed = true;
                 }
-                if asked == Asked::Connect && context.wants(TUNNEL) {
+                if asked.turns() && (context.wants(TUNNEL) || context.wants(UPGRADE)) {
                     // With two at once, which is not allowed, it would not be clear
                     // which one is meant.
-                    let only = !self.waiting.contains(&Asked::Connect);
+                    let only = !self.waiting.iter().any(Asked::turns);
                     context.forget();
                     if only {
                         context.remember(&data[..end], 0..end);
@@ -611,10 +637,10 @@ impl Conversation {
                 let tunnel = asked == Some(Asked::Connect) && status / 100 == 2;
                 if status == 101 || tunnel {
                     context.event(END, end..end);
-                    if tunnel {
-                        context.hand_over(TUNNEL);
-                    } else {
-                        context.stop();
+                    match asked {
+                        _ if tunnel => context.hand_over(TUNNEL),
+                        Some(Asked::Upgrade) => context.hand_over(UPGRADE),
+                        _ => context.stop(),
                     }
                     return Ok(end);
                 }
@@ -635,6 +661,11 @@ impl Conversation {
         }
         Ok(end)
     }
+}
+
+/// Whether a request offers to go on with another protocol. Its headers start at `at`.
+fn asks_to_upgrade(head: &[u8], at: usize) -> bool {
+    Headers { data: head, at }.any(|(name, _)| head[name].eq_ignore_ascii_case(b"upgrade"))
 }
 
 fn request_body(framing: Framing) -> State {

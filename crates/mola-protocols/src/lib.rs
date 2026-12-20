@@ -6,6 +6,7 @@
 pub mod arp;
 pub mod dns;
 pub mod ethernet;
+pub mod grpc;
 mod hpack;
 pub mod http;
 pub mod http2;
@@ -18,13 +19,16 @@ pub mod ipv6_ext;
 #[cfg(feature = "decrypt")]
 pub mod keys;
 pub mod loopback;
+mod messages;
 mod names;
+pub mod protobuf;
 pub mod sll;
 pub mod tcp;
 pub mod tls;
 pub mod udp;
 pub mod vlan;
 pub mod vxlan;
+pub mod websocket;
 pub mod x509;
 
 use mola_core::{FlowKey, LinkType, ProtocolId, Registry, Selector};
@@ -132,7 +136,9 @@ pub fn registry() -> Registry {
         .bind(tcp::service(443), tls::TLS)
         .register_stream(http::Http)
         .bind(tcp::service(80), http::HTTP)
-        .register_stream(http2::Http2);
+        .register_stream(http2::Http2)
+        .register_stream(websocket::WebSocket)
+        .register_stream(grpc::Grpc);
     registry
 }
 
