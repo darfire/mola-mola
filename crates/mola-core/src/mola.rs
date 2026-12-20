@@ -35,7 +35,7 @@ pub const MAX_LAYERS: usize = 32;
 /// # use mola_core::*;
 /// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
 /// let mut mola = Mola::new(registry)
-///     .on(STREAM_DATA, |bytes: &mut usize, data| *bytes += data.bytes.len())
+///     .on(PACKET, |bytes: &mut usize, event| *bytes += event.packet.data.len())
 ///     .build(0)?;
 /// for packet in packets {
 ///     mola.process(packet);
@@ -231,21 +231,17 @@ impl<S> Builder<S> {
             callbacks.catch_panics();
             self.registry = self.registry.caught();
         }
-        let streams = !callbacks.stream_data.is_empty()
-            || !callbacks.stream_gap.is_empty()
-            || !callbacks.stream_retransmission.is_empty()
-            || !callbacks.stream_out_of_order.is_empty()
-            || !callbacks.stream_conflict.is_empty()
-            || !callbacks.stream_end.is_empty();
+        let (streams, inner) = streams_of(&self.registry, &callbacks)?;
         let unrecognized = !callbacks.stream_unrecognized.is_empty();
-        let inner = !callbacks.inner_data.is_empty();
         let needs = Needs {
             layers: callbacks.layer.iter().map(|(p, _)| *p).collect(),
             events: callbacks.protocol.iter().map(|(id, _)| *id).collect(),
             connections: !callbacks.connection_start.is_empty()
                 || !callbacks.connection_packet.is_empty()
                 || !callbacks.connection_end.is_empty(),
-            streams: streams || unrecognized || inner,
+            streams,
+            inner,
+            unrecognized,
             stop: self.stop_after,
             all: self.defragment
                 || !callbacks.undissected.is_empty()
@@ -280,8 +276,10 @@ impl<S> Builder<S> {
             let declared = dissector.events().iter().copied();
             let wanted = declared.filter(|id| needs.events.contains(id));
             let events: Vec<_> = wanted.collect();
+            let inner = needs.inner.contains(&dissector.protocol());
             Wanted {
-                follow: !events.is_empty() || inner && dissector.has_inner(),
+                follow: !events.is_empty() || inner,
+                inner,
                 protocol: Arc::clone(dissector),
                 events,
             }
@@ -289,9 +287,8 @@ impl<S> Builder<S> {
         Ok(Setup {
             stream_protocols: Protocols::new(
                 stream_protocols.collect(),
-                streams,
+                needs.streams,
                 unrecognized,
-                inner,
             ),
             registry: self.registry,
             plan,
@@ -304,6 +301,50 @@ impl<S> Builder<S> {
             memory: self.memory,
         })
     }
+}
+
+/// Which protocols the registered stream events are of: those whose connections carry
+/// streams, and those that make some from what they carry.
+fn streams_of<S>(
+    registry: &Registry,
+    callbacks: &Callbacks<S>,
+) -> Result<(Vec<ProtocolId>, Vec<ProtocolId>), BuildError> {
+    fn of<C>(list: &[(ProtocolId, C)]) -> impl Iterator<Item = ProtocolId> {
+        list.iter().map(|(protocol, _)| *protocol)
+    }
+    // What is made from other streams has no such events.
+    let transport = of(&callbacks.stream_gap)
+        .chain(of(&callbacks.stream_end))
+        .chain(of(&callbacks.stream_retransmission))
+        .chain(of(&callbacks.stream_out_of_order))
+        .chain(of(&callbacks.stream_conflict))
+        .map(|protocol| (protocol, false));
+    let data = of(&callbacks.stream_data).map(|protocol| (protocol, true));
+    let (mut streams, mut inner) = (Vec::new(), Vec::new());
+    for (protocol, can_be_inner) in data.chain(transport) {
+        let mut entries = registry.entries().iter().filter(|e| e.protocol == protocol);
+        let mut makers = registry
+            .streams()
+            .iter()
+            .filter(|s| s.protocol() == protocol);
+        let carries = entries
+            .clone()
+            .any(|e| e.connection.is_some_and(|c| c.streams));
+        let makes = can_be_inner && makers.clone().any(|s| s.has_inner());
+        if carries {
+            streams.push(protocol);
+        }
+        if makes {
+            inner.push(protocol);
+        }
+        if !carries && !makes {
+            return Err(match entries.next().is_some() || makers.next().is_some() {
+                true => BuildError::NoStreams(protocol),
+                false => BuildError::UnknownProtocol(protocol),
+            });
+        }
+    }
+    Ok((streams, inner))
 }
 
 impl<S> Mola<S> {
@@ -1273,6 +1314,12 @@ impl<'a> Source<'a> {
     }
 }
 
+/// The callbacks for this protocol's event.
+fn of_protocol<C>(list: &[(ProtocolId, C)], protocol: ProtocolId) -> impl Iterator<Item = &C> {
+    let of_it = list.iter().filter(move |(of, _)| *of == protocol);
+    of_it.map(|(_, callback)| callback)
+}
+
 fn stream_data<'a>(
     of: Connection<'_>,
     direction: Direction,
@@ -1350,7 +1397,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 bytes,
             },
         ) => {
-            for callback in &callbacks.stream_data {
+            for callback in of_protocol(&callbacks.stream_data, of.protocol()) {
                 let what = StreamData {
                     connection: of.id(),
                     direction,
@@ -1368,7 +1415,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 len,
             },
         ) => {
-            for callback in &callbacks.stream_gap {
+            for callback in of_protocol(&callbacks.stream_gap, of.protocol()) {
                 let what = StreamGap {
                     connection: of.id(),
                     direction,
@@ -1386,7 +1433,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 len,
             },
         ) => {
-            for callback in &callbacks.stream_retransmission {
+            for callback in of_protocol(&callbacks.stream_retransmission, of.protocol()) {
                 let what = StreamRetransmission {
                     connection: of.id(),
                     direction,
@@ -1405,7 +1452,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 ahead,
             },
         ) => {
-            for callback in &callbacks.stream_out_of_order {
+            for callback in of_protocol(&callbacks.stream_out_of_order, of.protocol()) {
                 let what = StreamOutOfOrder {
                     connection: of.id(),
                     direction,
@@ -1425,7 +1472,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 dropped,
             },
         ) => {
-            for callback in &callbacks.stream_conflict {
+            for callback in of_protocol(&callbacks.stream_conflict, of.protocol()) {
                 let what = StreamConflict {
                     connection: of.id(),
                     direction,
@@ -1464,7 +1511,8 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 what: Told::Inner { offset, bytes },
             },
         ) => {
-            for callback in &callbacks.inner_data {
+            let protocol = inside.map_or(of.protocol(), |inside| inside.protocol);
+            for callback in of_protocol(&callbacks.stream_data, protocol) {
                 let mut notice = at.notice(of, stream_data(of, direction, offset, bytes));
                 notice.stream = number;
                 let place = offset..offset + bytes.len() as u64;
@@ -1522,7 +1570,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
             }
         }
         Out::Stream(of, StreamOut::End { direction, offset }) => {
-            for callback in &callbacks.stream_end {
+            for callback in of_protocol(&callbacks.stream_end, of.protocol()) {
                 let what = StreamEnd {
                     connection: of.id(),
                     direction,

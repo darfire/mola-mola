@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use mola_core::*;
+use mola_protocols::tcp;
 
 const A: [u8; 4] = [10, 0, 0, 1];
 const B: [u8; 4] = [10, 0, 0, 2];
@@ -77,7 +78,7 @@ impl Streams {
 
     fn builder() -> Builder<Self> {
         Mola::new(mola_protocols::registry())
-            .on(STREAM_DATA, |streams: &mut Self, data| {
+            .on(tcp::STREAM_DATA, |streams: &mut Self, data| {
                 let len = data.bytes.len() as u64;
                 let text = streams.follow(data.connection, data.direction, data.offset, len);
                 text.push_str(std::str::from_utf8(&data.bytes).unwrap());
@@ -86,11 +87,11 @@ impl Streams {
                     Cow::Owned(_) => streams.owned += 1,
                 }
             })
-            .on(STREAM_GAP, |streams, gap| {
+            .on(tcp::STREAM_GAP, |streams, gap| {
                 let text = streams.follow(gap.connection, gap.direction, gap.offset, gap.len);
                 text.push_str(&"_".repeat(gap.len as usize));
             })
-            .on(STREAM_END, |streams, end| {
+            .on(tcp::STREAM_END, |streams, end| {
                 let text = streams.follow(end.connection, end.direction, end.offset, 0);
                 text.push('|');
             })

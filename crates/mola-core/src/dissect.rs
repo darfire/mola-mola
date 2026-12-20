@@ -536,7 +536,7 @@ pub trait StreamProtocol: Send + Sync {
     }
 
     /// Whether it can [open an inner stream](StreamContext::open_inner). If the
-    /// application wants [those bytes](crate::INNER_DATA), it is then followed even if
+    /// application wants [those bytes](crate::OnStreamData), it is then followed even if
     /// none of its events is registered.
     fn has_inner(&self) -> bool {
         false
@@ -839,14 +839,14 @@ impl StreamContext<'_> {
     /// Whether anybody may read an inner stream that this event opens. If not, there is
     /// no need to open it.
     pub fn wants_opened(&self, event: EventId) -> bool {
-        self.wants(event) || self.protocols.wants_inner()
+        self.wants(event) || self.protocols.wants_inner(self.index)
     }
 
     /// Whether anybody reads what this side sends in the inner stream. If not, there is
     /// no need to decode it. That does not change back.
     pub fn wants_inner(&self) -> bool {
         let inner = self.inner.get(self.selected);
-        inner.is_some_and(|inner| inner.wants(self.protocols, self.direction))
+        inner.is_some_and(|inner| inner.wants(self.direction))
     }
 
     /// Where to add the next bytes of this side's inner stream. They are passed on when

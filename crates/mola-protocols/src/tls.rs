@@ -75,6 +75,10 @@ pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
 /// ```
 #[cfg(feature = "decrypt")]
 pub const DECRYPTED: EventId = EventId::new(TLS, "decrypted");
+/// The next bytes that one side sent, decrypted. Nothing has to ask for them
+/// with [`read_as`](mola_core::Notice::read_as).
+#[cfg(feature = "decrypt")]
+pub const STREAM_DATA: mola_core::OnStreamData = mola_core::OnStreamData::new(TLS);
 /// What the server chose, such as the [`ALPN`], in a message that TLS 1.3 encrypts.
 #[cfg(feature = "decrypt")]
 pub const ENCRYPTED_EXTENSIONS: EventId = EventId::new(TLS, "encrypted_extensions");
@@ -192,7 +196,7 @@ impl Tls {
     ///
     /// Happens only if it is of use: if one of [`DECRYPTED`], [`CERTIFICATE`],
     /// [`ENCRYPTED_EXTENSIONS`], [`KEYS_MISSING`] or
-    /// [`INNER_DATA`](mola_core::INNER_DATA) is registered, and the data only if
+    /// [`STREAM_DATA`] is registered, and the data only if
     /// somebody reads it.
     ///
     /// This takes TLS 1.2 or 1.3 with AES-GCM or ChaCha20. Other connections stay
@@ -237,7 +241,7 @@ impl StreamProtocol for Tls {
 
     #[cfg(feature = "decrypt")]
     fn has_inner(&self) -> bool {
-        self.keys.is_some()
+        true
     }
 
     fn open(&self) -> Box<dyn StreamDissector> {

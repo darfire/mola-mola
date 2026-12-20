@@ -363,7 +363,7 @@ fn events_know_their_connection() {
             assert_eq!(connection.first_seen(), start.timestamp);
             log.push(format!("start {}", describe(Some(connection))));
         })
-        .on(STREAM_DATA, |log, data| {
+        .on(tcp::STREAM_DATA, |log, data| {
             let sender = data.connection().unwrap().side(data.direction);
             log.push(format!("{} bytes from {sender}", data.bytes.len()));
         })

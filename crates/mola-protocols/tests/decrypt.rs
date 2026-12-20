@@ -240,7 +240,7 @@ fn old_ciphers_stay_encrypted() {
 #[test]
 fn keys_that_change() {
     let recording = update();
-    let builder = || knowing(&recording.keys).on(INNER_DATA, log_data);
+    let builder = || knowing(&recording.keys).on(tls::STREAM_DATA, log_data);
     let expected = ["< first\n", "> tsrif\n", "< second\n", "> dnoces\n"];
     for size in [1, 64, 1400] {
         let (found, stats) = run(builder(), &recording, size);
@@ -343,7 +343,7 @@ fn lost_bytes_end_one_side() {
     let lost = |(reply, data): &(bool, Vec<u8>)| *reply && data.starts_with(&[23, 3, 3, 0, 23]);
     let lost = recording.parts.iter().position(lost).unwrap();
     let mut mola = knowing(&recording.keys)
-        .on(INNER_DATA, log_data)
+        .on(tls::STREAM_DATA, log_data)
         .build(Log::new())
         .unwrap();
     talk(&mut mola, &recording.parts, 1400, |i| i == lost);
@@ -369,7 +369,7 @@ fn damage(text: &str) {
         seed ^= seed << 17;
         seed as usize % below
     };
-    let good = reading(knowing(&keys)).on(INNER_DATA, log_data);
+    let good = reading(knowing(&keys)).on(tls::STREAM_DATA, log_data);
     let good = run(
         good,
         &recording(include_str!("data/tls13_aes128.txt")),
@@ -381,7 +381,7 @@ fn damage(text: &str) {
         let part = random(parts.len());
         let at = random(parts[part].1.len());
         parts[part].1[at] ^= 1 << random(8);
-        let builder = reading(knowing(&keys)).on(INNER_DATA, log_data);
+        let builder = reading(knowing(&keys)).on(tls::STREAM_DATA, log_data);
         let damaged = Recording {
             keys: String::new(),
             parts,
@@ -406,6 +406,6 @@ fn only_as_much_as_is_wanted() {
     let builder = Mola::new(registry())
         .on(tls::DECRYPTED, log)
         .on(tls::KEYS_MISSING, log)
-        .on(INNER_DATA, log_data);
+        .on(tls::STREAM_DATA, log_data);
     assert!(run(builder, &recording, 1400).0.is_empty());
 }

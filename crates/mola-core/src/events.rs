@@ -1,8 +1,8 @@
 //! The events that an application can register callbacks for.
 //!
 //! Each is a constant that says what its callbacks get. Those here are global;
-//! a protocol declares its own, as an [`EventId`], and has an [`OnLayer`] for its
-//! layers.
+//! a protocol declares its own, as an [`EventId`], has an [`OnLayer`] for its
+//! layers, and an [`OnStreamData`] if it provides streams.
 
 use std::cell::Cell;
 use std::ops::{Deref, Range};
@@ -43,10 +43,10 @@ impl<T> Notice<'_, T> {
     /// ```
     /// # use mola_core::*;
     /// # fn example(registry: Registry) -> Builder<Vec<String>> {
-    /// Mola::new(registry).on(STREAM_GAP, |log: &mut Vec<String>, gap| {
-    ///     if let Some(connection) = gap.connection() {
+    /// Mola::new(registry).on(CONNECTION_END, |log: &mut Vec<String>, end| {
+    ///     if let Some(connection) = end.connection() {
     ///         let (from, to) = (connection.initiator(), connection.responder());
-    ///         log.push(format!("{from} to {to}: {} bytes lost", gap.len));
+    ///         log.push(format!("{from} to {to}: {:?}", connection.bytes()));
     ///     }
     /// })
     /// # }
@@ -226,24 +226,26 @@ impl<S, E: EventType> Callback<S, E> {
     }
 }
 
+/// Callbacks for an event that each protocol has its own of.
+type OfProtocol<S, E> = Vec<(ProtocolId, Callback<S, E>)>;
+
 /// Every registered callback.
 pub struct Callbacks<S> {
     pub(crate) packet: Vec<Callback<S, global::OnPacket>>,
-    pub(crate) layer: Vec<(ProtocolId, Callback<S, OnLayer>)>,
+    pub(crate) layer: OfProtocol<S, OnLayer>,
     pub(crate) protocol: Vec<(EventId, Callback<S, EventId>)>,
     pub(crate) undissected: Vec<Callback<S, global::OnUndissected>>,
     pub(crate) discarded: Vec<Callback<S, global::OnDiscarded>>,
     pub(crate) connection_start: Vec<Callback<S, global::OnConnectionStart>>,
     pub(crate) connection_packet: Vec<Callback<S, global::OnConnectionPacket>>,
     pub(crate) connection_end: Vec<Callback<S, global::OnConnectionEnd>>,
-    pub(crate) stream_data: Vec<Callback<S, global::OnStreamData>>,
-    pub(crate) stream_gap: Vec<Callback<S, global::OnStreamGap>>,
-    pub(crate) stream_end: Vec<Callback<S, global::OnStreamEnd>>,
-    pub(crate) stream_retransmission: Vec<Callback<S, global::OnStreamRetransmission>>,
-    pub(crate) stream_out_of_order: Vec<Callback<S, global::OnStreamOutOfOrder>>,
-    pub(crate) stream_conflict: Vec<Callback<S, global::OnStreamConflict>>,
+    pub(crate) stream_data: OfProtocol<S, OnStreamData>,
+    pub(crate) stream_gap: OfProtocol<S, OnStreamGap>,
+    pub(crate) stream_end: OfProtocol<S, OnStreamEnd>,
+    pub(crate) stream_retransmission: OfProtocol<S, OnStreamRetransmission>,
+    pub(crate) stream_out_of_order: OfProtocol<S, OnStreamOutOfOrder>,
+    pub(crate) stream_conflict: OfProtocol<S, OnStreamConflict>,
     pub(crate) stream_unrecognized: Vec<Callback<S, global::OnStreamUnrecognized>>,
-    pub(crate) inner_data: Vec<Callback<S, global::OnInnerData>>,
     pub(crate) panicked: Vec<Callback<S, global::OnPanicked>>,
 }
 
@@ -265,7 +267,6 @@ impl<S> Default for Callbacks<S> {
             stream_out_of_order: Vec::new(),
             stream_conflict: Vec::new(),
             stream_unrecognized: Vec::new(),
-            inner_data: Vec::new(),
             panicked: Vec::new(),
         }
     }
@@ -277,7 +278,10 @@ impl<S> Callbacks<S> {
         fn all<S, E: EventType>(list: &mut [Callback<S, E>]) {
             list.iter_mut().for_each(|callback| callback.catches = true);
         }
-        self.layer.iter_mut().for_each(|(_, c)| c.catches = true);
+        fn of_protocol<S, E: EventType>(list: &mut OfProtocol<S, E>) {
+            list.iter_mut().for_each(|(_, c)| c.catches = true);
+        }
+        of_protocol(&mut self.layer);
         self.protocol.iter_mut().for_each(|(_, c)| c.catches = true);
         all(&mut self.packet);
         all(&mut self.undissected);
@@ -285,14 +289,13 @@ impl<S> Callbacks<S> {
         all(&mut self.connection_start);
         all(&mut self.connection_packet);
         all(&mut self.connection_end);
-        all(&mut self.stream_data);
-        all(&mut self.stream_gap);
-        all(&mut self.stream_end);
-        all(&mut self.stream_retransmission);
-        all(&mut self.stream_out_of_order);
-        all(&mut self.stream_conflict);
+        of_protocol(&mut self.stream_data);
+        of_protocol(&mut self.stream_gap);
+        of_protocol(&mut self.stream_end);
+        of_protocol(&mut self.stream_retransmission);
+        of_protocol(&mut self.stream_out_of_order);
+        of_protocol(&mut self.stream_conflict);
         all(&mut self.stream_unrecognized);
-        all(&mut self.inner_data);
         all(&mut self.panicked);
     }
 }
@@ -310,26 +313,68 @@ pub trait EventType: Copy + sealed::Sealed + 'static {
     fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>);
 }
 
-/// Happens for each layer of one protocol. Protocols declare one each, such as
-/// `arp::LAYER`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OnLayer(ProtocolId);
+macro_rules! of_protocol {
+    ($($(#[$doc:meta])* $type:ident => $data:ty, $list:ident;)*) => {$(
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct $type(ProtocolId);
 
-impl OnLayer {
-    /// The event for this protocol's layers.
-    pub const fn new(protocol: ProtocolId) -> Self {
-        Self(protocol)
-    }
+        impl $type {
+            /// The event for this protocol.
+            pub const fn new(protocol: ProtocolId) -> Self {
+                Self(protocol)
+            }
+        }
+
+        impl sealed::Sealed for $type {}
+
+        impl EventType for $type {
+            type Data<'a> = $data;
+
+            fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>) {
+                callbacks.$list.push((self.0, callback));
+            }
+        }
+    )*};
 }
 
-impl sealed::Sealed for OnLayer {}
-
-impl EventType for OnLayer {
-    type Data<'a> = Notice<'a, Layer<'a>>;
-
-    fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>) {
-        callbacks.layer.push((self.0, callback));
-    }
+of_protocol! {
+    /// Happens for each layer of one protocol. Protocols declare one each, such as
+    /// `arp::LAYER`.
+    OnLayer => Notice<'a, Layer<'a>>, layer;
+    /// Happens for the next bytes of one direction of a stream that this protocol
+    /// provides, in order. Protocols with streams declare one each, such as
+    /// `tcp::STREAM_DATA`.
+    ///
+    /// That is a protocol whose [connections carry streams](crate::Connections::streams),
+    /// or one that makes a [stream of its own](crate::StreamProtocol::has_inner) from
+    /// what it carries, for example by decrypting it. Offsets then count from the start
+    /// of that stream, [`Notice::origin`] says so, and [`Notice::stream_id`] says which
+    /// one it is if there are several. Nothing has to ask for those with
+    /// [`Notice::read_as`].
+    OnStreamData => Notice<'a, StreamData<'a>>, stream_data;
+    /// Happens when bytes of a stream will never be seen. This and the events below
+    /// are for protocols whose [connections carry streams](crate::Connections::streams),
+    /// which declare one each, such as `tcp::STREAM_GAP`.
+    OnStreamGap => Notice<'a, StreamGap>, stream_gap;
+    /// Happens when one direction of a stream is closed. Protocols declare one each,
+    /// such as `tcp::STREAM_END`.
+    OnStreamEnd => Notice<'a, StreamEnd>, stream_end;
+    /// Happens when stream data arrives again: usually a retransmission, because
+    /// it or its acknowledgment was lost on the way. A keep-alive that repeats one
+    /// byte counts too, and so does data that comes after its [gap](OnStreamGap) was
+    /// reported. Protocols declare one each, such as `tcp::STREAM_RETRANSMISSION`.
+    OnStreamRetransmission => Notice<'a, StreamRetransmission>, stream_retransmission;
+    /// Happens when a segment arrives before the data that goes before it, which
+    /// was lost or took longer. Its data waits, and is part of the stream later.
+    /// Protocols declare one each, such as `tcp::STREAM_OUT_OF_ORDER`.
+    OnStreamOutOfOrder => Notice<'a, StreamOutOfOrder>, stream_out_of_order;
+    /// Happens when stream data arrives again with other contents, which no
+    /// proper sender does. It can be an attempt to show an analyzer something
+    /// else than the receiver. Noticed only while the first version waits for
+    /// data before it, since nothing is kept once it was passed on. Protocols declare
+    /// one each, such as `tcp::STREAM_CONFLICT`.
+    OnStreamConflict => Notice<'a, StreamConflict<'a>>, stream_conflict;
 }
 
 impl sealed::Sealed for EventId {}
@@ -385,37 +430,11 @@ pub mod global {
         /// Happens when a connection is over, or the capture ended while it was
         /// open.
         CONNECTION_END = OnConnectionEnd => Notice<'a, ConnectionEnd>, connection_end;
-        /// Happens for the next bytes of one direction of a stream, in order.
-        STREAM_DATA = OnStreamData => Notice<'a, StreamData<'a>>, stream_data;
-        /// Happens when bytes of a stream will never be seen.
-        STREAM_GAP = OnStreamGap => Notice<'a, StreamGap>, stream_gap;
-        /// Happens when one direction of a stream is closed.
-        STREAM_END = OnStreamEnd => Notice<'a, StreamEnd>, stream_end;
-        /// Happens when stream data arrives again: usually a retransmission, because
-        /// it or its acknowledgment was lost on the way. A keep-alive that repeats one
-        /// byte counts too, and so does data that comes after its
-        /// [gap](STREAM_GAP) was reported.
-        STREAM_RETRANSMISSION = OnStreamRetransmission => Notice<'a, StreamRetransmission>, stream_retransmission;
-        /// Happens when a segment arrives before the data that goes before it, which
-        /// was lost or took longer. Its data waits, and is part of the stream later.
-        STREAM_OUT_OF_ORDER = OnStreamOutOfOrder => Notice<'a, StreamOutOfOrder>, stream_out_of_order;
-        /// Happens when stream data arrives again with other contents, which no
-        /// proper sender does. It can be an attempt to show an analyzer something
-        /// else than the receiver. Noticed only while the first version waits for
-        /// data before it, since nothing is kept once it was passed on.
-        STREAM_CONFLICT = OnStreamConflict => Notice<'a, StreamConflict<'a>>, stream_conflict;
         /// Happens when a callback asked to [read a stream](Notice::read_as) as a
         /// protocol that is not in the registry, or to guess and nothing fits. Has the
         /// first bytes that could not be read. Does not happen for other connections
         /// whose protocol is unknown.
         STREAM_UNRECOGNIZED = OnStreamUnrecognized => Notice<'a, StreamData<'a>>, stream_unrecognized;
-        /// Happens for the next bytes of a stream that a protocol made from what it
-        /// carries, for example by decrypting it. Their offset counts from the start of
-        /// that stream, and [`Notice::origin`] says which protocol made it, and
-        /// [`Notice::stream_id`] which one it is if that made several. Nothing has
-        /// to ask for them with [`Notice::read_as`]. The connection's own bytes are in
-        /// [`STREAM_DATA`].
-        INNER_DATA = OnInnerData => Notice<'a, StreamData<'a>>, inner_data;
         /// Happens when a callback or a dissector panicked. Registering it keeps the
         /// panic from ending the run; without it, panics go on as usual.
         ///
@@ -437,7 +456,6 @@ pub mod global {
 }
 
 pub use global::{
-    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, INNER_DATA, PACKET, PANICKED,
-    STREAM_CONFLICT, STREAM_DATA, STREAM_END, STREAM_GAP, STREAM_OUT_OF_ORDER,
-    STREAM_RETRANSMISSION, STREAM_UNRECOGNIZED, UNDISSECTED,
+    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, PACKET, PANICKED,
+    STREAM_UNRECOGNIZED, UNDISSECTED,
 };

@@ -334,9 +334,9 @@ fn nothing_is_held_for_ever() {
             ..ConnectionLimits::default()
         })
         .on(PANICKED, |panics: &mut [u64; 2], _| panics[0] += 1)
-        .on(STREAM_DATA, |_, _| panic!("data"))
-        .on(STREAM_GAP, |_, _| panic!("gap"))
-        .on(STREAM_OUT_OF_ORDER, |_, _| panic!("early"))
+        .on(tcp::STREAM_DATA, |_, _| panic!("data"))
+        .on(tcp::STREAM_GAP, |_, _| panic!("gap"))
+        .on(tcp::STREAM_OUT_OF_ORDER, |_, _| panic!("early"))
         .on(CONNECTION_END, |panics, _| {
             panics[1] += 1;
             panic!("end");

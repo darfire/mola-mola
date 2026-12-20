@@ -37,7 +37,7 @@ pub struct ConnectionLimits {
     /// [stream protocols](crate::StreamProtocol) may take as much again, and
     /// `stream_buffer` each; past either, their connection is no longer looked into.
     pub stream_memory: usize,
-    /// [Inner streams](crate::INNER_DATA) that one connection can have open, such as
+    /// [Inner streams](crate::StreamProtocol::has_inner) that one connection can have open, such as
     /// those of a protocol that carries many. 1000 by default; more are
     /// [not followed](ConnectionStats::inner_refused).
     pub inner_streams: usize,
@@ -74,7 +74,7 @@ pub struct ConnectionStats {
     /// Stream segments that arrived ahead of a hole.
     pub out_of_order: u64,
     /// Stream bytes that arrived again. See
-    /// [`STREAM_RETRANSMISSION`](crate::STREAM_RETRANSMISSION).
+    /// [`OnStreamRetransmission`](crate::OnStreamRetransmission).
     pub retransmitted_bytes: u64,
     /// Connections that the application chose to skip.
     pub skipped: u64,
@@ -427,8 +427,9 @@ impl Tracker {
                 flow.follower = Follower::asked(&self.protocols, choice);
             }
         }
-        let unwanted =
-            flow.ended || skipped || !flow.follower.wants(&self.protocols, info.direction);
+        let raw = self.protocols.raw(id.0);
+        let wanted = |f: &Follower| raw || f.wants(&self.protocols, info.direction);
+        let unwanted = flow.ended || skipped || !wanted(&flow.follower);
         if let (Some((segment, payload, missing)), false) = (segment, unwanted) {
             let streams = flow.streams.get_or_insert_with(Default::default);
             let stream = &mut streams[index(info.direction)];
@@ -446,7 +447,7 @@ impl Tracker {
                     }
                 },
             );
-            if !flow.follower.wants(&self.protocols, info.direction) {
+            if !wanted(&flow.follower) {
                 stream.release(&mut self.buffers);
             }
         }

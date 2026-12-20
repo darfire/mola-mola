@@ -9,9 +9,9 @@ use std::time::Instant;
 
 use mola_core::{
     Builder, CONNECTION_PACKET, Capture, CaptureStats, Captured, LinkType, Mola, Packet,
-    PacketBlock, STREAM_DATA, Stats, Timestamp,
+    PacketBlock, Stats, Timestamp,
 };
-use mola_protocols::{flow_keys, http, registry};
+use mola_protocols::{flow_keys, http, registry, tcp};
 
 #[path = "common/veil.rs"]
 mod veil;
@@ -287,7 +287,7 @@ fn builder(limit: usize) -> Builder<()> {
     with_secrets(registry)
         .on(veil::OPENED, |_, opened| opened.read_as(http::HTTP))
         .on(CONNECTION_PACKET, |(), _| {})
-        .on(STREAM_DATA, |_, _| {})
+        .on(tcp::STREAM_DATA, |_, _| {})
         .on(http::REQUEST, |_, _| {})
         .defragment()
         .memory(limit)

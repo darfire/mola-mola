@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use mola_core::{
     Carries, Connections, DissectError, EventId, FieldId, FieldList, Filter, LayerContext, Layout,
-    Next, NextProtocol, OnLayer, PacketDissector, ProtocolId, Require, Segment, Selector, Signal,
-    Value, decode, fields,
+    Next, NextProtocol, OnLayer, OnStreamConflict, OnStreamData, OnStreamEnd, OnStreamGap,
+    OnStreamOutOfOrder, OnStreamRetransmission, PacketDissector, ProtocolId, Require, Segment,
+    Selector, Signal, Value, decode, fields,
 };
 
 use crate::be16;
@@ -16,6 +17,29 @@ pub const TCP: ProtocolId = ProtocolId::new("tcp");
 
 /// Happens for each layer of this protocol.
 pub const LAYER: OnLayer = OnLayer::new(TCP);
+
+/// The next bytes that one side sent, in order.
+///
+/// ```
+/// use mola_core::Mola;
+/// use mola_protocols::{registry, tcp};
+///
+/// Mola::new(registry()).on(tcp::STREAM_DATA, |total: &mut usize, data| {
+///     *total += data.bytes.len();
+/// });
+/// ```
+pub const STREAM_DATA: OnStreamData = OnStreamData::new(TCP);
+/// Bytes of a stream will never be seen.
+pub const STREAM_GAP: OnStreamGap = OnStreamGap::new(TCP);
+/// One side is done sending.
+pub const STREAM_END: OnStreamEnd = OnStreamEnd::new(TCP);
+/// Data arrived again, usually since it was lost on the way. See
+/// [`OnStreamRetransmission`].
+pub const STREAM_RETRANSMISSION: OnStreamRetransmission = OnStreamRetransmission::new(TCP);
+/// A segment arrived before the data that goes before it.
+pub const STREAM_OUT_OF_ORDER: OnStreamOutOfOrder = OnStreamOutOfOrder::new(TCP);
+/// Data arrived again with other contents. See [`OnStreamConflict`].
+pub const STREAM_CONFLICT: OnStreamConflict = OnStreamConflict::new(TCP);
 
 /// The receiver has no room: its window is zero, so the other side must wait. Happens
 /// for each such segment, except when it opens, closes or aborts the connection.

@@ -1,7 +1,7 @@
 //! Streams that a protocol makes from what it carries.
 
 use mola_core::*;
-use mola_protocols::{http, registry};
+use mola_protocols::{http, registry, tcp, udp};
 
 #[path = "common/veil.rs"]
 mod veil;
@@ -182,11 +182,13 @@ fn the_bytes_themselves() {
     let parts = [Client(OPEN), Client(&get), Server(&ok), Client(&get)];
     let expected = ["<1:0 anything", ">1:0 at all", "<1:8 anything"];
     // Nothing else has to be registered, or asked for.
-    assert_eq!(run(new().on(INNER_DATA, log_data), &parts), expected);
-    let catching = new().on(INNER_DATA, log_data).on(PANICKED, |_, _| {});
+    assert_eq!(run(new().on(veil::STREAM_DATA, log_data), &parts), expected);
+    let catching = new()
+        .on(veil::STREAM_DATA, log_data)
+        .on(PANICKED, |_, _| {});
     assert_eq!(run(catching, &parts), expected);
     // The connection's own bytes are something else.
-    let raw = new().on(STREAM_DATA, |log: &mut Log, data| {
+    let raw = new().on(tcp::STREAM_DATA, |log: &mut Log, data| {
         log.push(data.bytes.len().to_string());
     });
     assert_eq!(run(raw, &parts), ["5", "10", "8", "10"]);
@@ -225,7 +227,7 @@ fn after_lost_bytes_only_the_other_side_goes_on() {
         Client(&get),
         Server(&ok),
     ];
-    let found = run(guessing().on(INNER_DATA, log_data), &parts);
+    let found = run(guessing().on(veil::STREAM_DATA, log_data), &parts);
     let from_client = found.iter().filter(|line| line.starts_with("<1"));
     assert_eq!(from_client.count(), 3, "one request: {found:?}");
     assert!(found.contains(&">1:0 response".into()), "{found:?}");
@@ -236,7 +238,7 @@ fn nothing_comes_of_an_error() {
     let bad = [b"\x02x".as_slice(), &[!b'h', !b'i']].concat();
     let good = hide(b"good");
     let parts = [Client(OPEN), Client(&good), Client(&bad), Client(&good)];
-    let (found, stats) = run_on(PORT, new().on(INNER_DATA, log_data), &parts, 1400);
+    let (found, stats) = run_on(PORT, new().on(veil::STREAM_DATA, log_data), &parts, 1400);
     assert_eq!(found, ["<1:0 good"]);
     assert_eq!(stats.errors, [(VEIL, 1)]);
 }
@@ -334,7 +336,10 @@ fn many_at_once() {
         about(b'B', 3, &both),
     ]
     .concat();
-    let found = run(new().on(INNER_DATA, log_numbered_data), &[Client(&client)]);
+    let found = run(
+        new().on(veil::STREAM_DATA, log_numbered_data),
+        &[Client(&client)],
+    );
     let ok = String::from_utf8_lossy(OK);
     let expected = [3, 4].map(|n| format!("Some({n}) <1:0 {ok}"));
     assert_eq!(found, expected);
@@ -389,7 +394,10 @@ fn each_ends_on_its_own() {
 #[test]
 fn what_a_reset_comes_with_is_passed_on() {
     let client = [about(b'O', 1, b""), about(b'R', 1, b"last words")].concat();
-    let found = run(new().on(INNER_DATA, log_numbered_data), &[Client(&client)]);
+    let found = run(
+        new().on(veil::STREAM_DATA, log_numbered_data),
+        &[Client(&client)],
+    );
     assert_eq!(found, ["Some(1) <1:0 last words"]);
 }
 
@@ -430,7 +438,7 @@ fn only_so_many_are_open() {
         about(b'D', 4, b"there is room again"),
     ]
     .concat();
-    let builder = new().on(INNER_DATA, log_numbered_data);
+    let builder = new().on(veil::STREAM_DATA, log_numbered_data);
     let builder = builder.connection_limits(limits);
     let (found, stats) = run_on(PORT, builder, &[Client(&messages)], 1400);
     assert_eq!(found, ["Some(4) <1:0 there is room again"]);
@@ -440,7 +448,7 @@ fn only_so_many_are_open() {
     let more = [about(b'O', 2, b""), about(b'O', 3, b"")].concat();
     for (close, refused) in [(Server(&end), 0), (Client(&end), 1)] {
         let parts = [Client(&open), Client(&end), close, Client(&more)];
-        let builder = new().on(INNER_DATA, log_numbered_data);
+        let builder = new().on(veil::STREAM_DATA, log_numbered_data);
         let builder = builder.connection_limits(limits);
         let (_, stats) = run_on(PORT, builder, &parts, 1400);
         assert_eq!(stats.connections.inner_refused, refused);
@@ -458,7 +466,7 @@ fn lost_bytes_end_that_side_of_all() {
         Client(&data),
         Server(&data),
     ];
-    let found = run(new().on(INNER_DATA, log_numbered_data), &parts);
+    let found = run(new().on(veil::STREAM_DATA, log_numbered_data), &parts);
     let expected = [
         "Some(1) <1:0 a",
         "Some(2) <1:0 b",
@@ -466,4 +474,34 @@ fn lost_bytes_end_that_side_of_all() {
         "Some(2) >1:0 b",
     ];
     assert_eq!(found, expected);
+}
+
+#[test]
+fn only_what_is_asked_for_is_followed() {
+    // Veil would find a mistake in this.
+    let parts = [Client(OPEN), Client(b"\x01xy")];
+    let count = |log: &mut Log, _: &mut Notice<'_, StreamData<'_>>| log.push("data".into());
+    let (found, stats) = run_on(PORT, new().on(tcp::STREAM_DATA, count), &parts, 1400);
+    assert_eq!((found.len(), stats.errors), (2, vec![]));
+    let (found, stats) = run_on(PORT, new().on(veil::STREAM_DATA, count), &parts, 1400);
+    assert_eq!((found.len(), stats.errors), (0, vec![(VEIL, 1)]));
+}
+
+#[test]
+fn stream_events_need_a_protocol_with_streams() {
+    let refused = |builder: Builder<Log>| builder.build(Log::new()).err();
+    let data = |protocol| new().on(OnStreamData::new(protocol), |_, _| {});
+    assert_eq!(refused(data(tcp::TCP)), None);
+    assert_eq!(refused(data(VEIL)), None);
+    for none in [udp::UDP, http::HTTP] {
+        assert_eq!(refused(data(none)), Some(BuildError::NoStreams(none)));
+    }
+    let other = ProtocolId::new("other");
+    assert_eq!(
+        refused(data(other)),
+        Some(BuildError::UnknownProtocol(other))
+    );
+    // It makes its stream from one without gaps.
+    let gap = new().on(OnStreamGap::new(VEIL), |_, _| {});
+    assert_eq!(refused(gap), Some(BuildError::NoStreams(VEIL)));
 }

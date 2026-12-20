@@ -21,6 +21,9 @@ pub enum BuildError {
     /// The filter or a flow key uses a field that its protocol does not list as a
     /// [key](crate::PacketDissector::keys).
     NotAKey(FieldId),
+    /// A stream event is of a protocol that provides no streams, or none that have such
+    /// events.
+    NoStreams(ProtocolId),
     /// Workers need a flow key, and there is none.
     NoFlowKey,
 }
@@ -36,6 +39,7 @@ impl fmt::Display for BuildError {
             Self::NotAKey(id) => {
                 write!(f, "field `{id}` is not a key, so nothing can go by it")
             }
+            Self::NoStreams(id) => write!(f, "protocol `{id}` has no such stream events"),
             Self::NoFlowKey => f.write_str("workers need a flow key"),
         }
     }
@@ -80,7 +84,12 @@ pub(crate) struct Needs {
     /// Events that protocols declare.
     pub events: Vec<EventId>,
     pub connections: bool,
-    pub streams: bool,
+    /// Protocols whose connections carry streams that matter themselves.
+    pub streams: Vec<ProtocolId>,
+    /// Protocols that make streams which matter.
+    pub inner: Vec<ProtocolId>,
+    /// Whether streams matter that cannot be read.
+    pub unrecognized: bool,
     /// Protocols whose payload is left alone.
     pub stop: Vec<ProtocolId>,
     pub all: bool,
@@ -124,7 +133,9 @@ impl Plan {
                 .iter()
                 .any(|d| d.events().contains(event))
         };
-        let streams = needs.streams || needs.events.iter().any(in_streams);
+        let inside =
+            needs.unrecognized || !needs.inner.is_empty() || needs.events.iter().any(in_streams);
+        let streams = inside || !needs.streams.is_empty();
         // Some of those also come in packets of their own. They have a connection
         // either way.
         let both: Set = registry
@@ -141,9 +152,11 @@ impl Plan {
             .enumerate()
             .map(|(i, entry)| {
                 let carries = || followers[i].iter().any(|next| both[*next]);
-                entry
-                    .connection
-                    .is_some_and(|c| connections || (streams && c.streams) || carries())
+                entry.connection.is_some_and(|c| {
+                    connections
+                        || (c.streams && (inside || needs.streams.contains(&entry.protocol)))
+                        || carries()
+                })
             })
             .collect();
         let mut wanted = track.clone();

@@ -19,6 +19,8 @@ pub(crate) struct Wanted {
     pub events: Vec<EventId>,
     /// Whether to follow it at all, which can have other reasons.
     pub follow: bool,
+    /// Whether the application wants the streams that it makes.
+    pub inner: bool,
 }
 
 /// The registered stream protocols, and which of their events are wanted.
@@ -27,25 +29,28 @@ pub(crate) struct Protocols {
     list: Arc<[Wanted]>,
     /// Whether any event is wanted, or to know of streams that cannot be read.
     any: bool,
-    /// Whether the application wants the streams themselves.
-    raw: bool,
-    /// Whether it wants those inside.
-    inner: bool,
+    /// Protocols whose streams the application wants themselves.
+    raw: Arc<[ProtocolId]>,
 }
 
 impl Protocols {
-    pub fn new(list: Vec<Wanted>, raw: bool, unrecognized: bool, inner: bool) -> Self {
+    pub fn new(list: Vec<Wanted>, raw: Vec<ProtocolId>, unrecognized: bool) -> Self {
         Self {
             any: unrecognized || list.iter().any(|one| one.follow),
             list: list.into(),
-            raw,
-            inner,
+            raw: raw.into(),
         }
     }
 
-    /// Whether the application wants the bytes of inner streams.
-    pub fn wants_inner(&self) -> bool {
-        self.inner
+    /// Whether the application wants the streams themselves that this protocol
+    /// carries.
+    pub fn raw(&self, protocol: ProtocolId) -> bool {
+        self.raw.contains(&protocol)
+    }
+
+    /// Whether it wants those that this one makes, by its place in the list.
+    pub fn wants_inner(&self, index: usize) -> bool {
+        self.list[index].inner
     }
 
     pub fn get(&self, index: usize) -> &dyn StreamProtocol {
@@ -242,6 +247,8 @@ pub(crate) struct Conversation {
 /// A stream that a dissector makes from what it reads, and who follows that.
 pub(crate) struct Inner {
     protocol: ProtocolId,
+    /// Whether the application wants its bytes.
+    wanted: bool,
     follower: Follower,
     /// How much each side sent.
     at: [u64; 2],
@@ -342,8 +349,8 @@ impl InnerStreams {
 const MAX_MADE: usize = 32 << 10;
 
 impl Inner {
-    pub fn wants(&self, protocols: &Protocols, direction: Direction) -> bool {
-        !self.over[index(direction)] && (protocols.inner || self.follower.reads(direction))
+    pub fn wants(&self, direction: Direction) -> bool {
+        !self.over[index(direction)] && (self.wanted || self.follower.reads(direction))
     }
 
     /// Takes in the next bytes of one side, and perhaps its end.
@@ -378,7 +385,7 @@ impl Inner {
         let offset = self.at[side];
         self.at[side] += bytes.len() as u64;
         if !bytes.is_empty() {
-            if protocols.inner {
+            if self.wanted {
                 out(Message {
                     direction,
                     inside: None,
@@ -415,7 +422,8 @@ impl StreamContext<'_> {
         let Err(at) = self.inner.find(self.selected) else {
             return;
         };
-        if choice.is_none() && !self.protocols.inner || usize::from(self.depth) + 1 >= MAX_LAYERS {
+        let wanted = self.protocols.wants_inner(self.index);
+        if choice.is_none() && !wanted || usize::from(self.depth) + 1 >= MAX_LAYERS {
             return;
         }
         let counted = INNER + if choice.is_some() { FOLLOWING } else { 0 };
@@ -431,6 +439,7 @@ impl StreamContext<'_> {
         };
         let inner = Box::new(Inner {
             protocol: self.protocols.get(self.index).protocol(),
+            wanted,
             follower: choice.map_or(Follower::Done, |choice| Follower::Undecided(start(choice))),
             at: [0; 2],
             over: [false; 2],
@@ -525,9 +534,9 @@ impl Follower {
         })
     }
 
-    /// Whether anybody wants the bytes that this side sends.
+    /// Whether it needs the bytes that this side sends.
     pub fn wants(&self, protocols: &Protocols, direction: Direction) -> bool {
-        protocols.raw || protocols.any && self.reads(direction)
+        protocols.any && self.reads(direction)
     }
 
     /// Whether it reads the bytes that this side sends.

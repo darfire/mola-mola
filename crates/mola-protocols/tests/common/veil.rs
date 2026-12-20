@@ -13,6 +13,10 @@ pub const VEIL: ProtocolId = ProtocolId::new("veil");
 /// What follows is hidden. Has the name that one side sent.
 pub const OPENED: EventId = EventId::new(VEIL, "opened");
 
+/// What is hidden.
+#[allow(dead_code)]
+pub const STREAM_DATA: OnStreamData = OnStreamData::new(VEIL);
+
 pub const PORT: u16 = 7002;
 
 pub struct Veil;

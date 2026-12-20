@@ -355,7 +355,7 @@ fn connections_and_streams_are_followed_only_if_asked() {
     );
 
     let mut streams = Mola::new(registry())
-        .on(STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
             bytes.extend(&*data.bytes);
         })
         .build(Vec::new())
@@ -378,7 +378,7 @@ fn filtered_packets_never_join_a_connection() {
     ];
     let mut mola = Mola::new(registry())
         .filter(tcp::port(443))
-        .on(STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
             bytes.extend(&*data.bytes);
         })
         .build(Vec::new())

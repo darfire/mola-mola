@@ -51,7 +51,7 @@ fn at<T>(notice: &Notice<'_, T>, direction: Direction) -> String {
 
 fn everything() -> Builder<Log> {
     Mola::new(registry())
-        .on(STREAM_RETRANSMISSION, |log: &mut Log, e| {
+        .on(tcp::STREAM_RETRANSMISSION, |log: &mut Log, e| {
             log.push(format!(
                 "{}: {} again at {}",
                 at(e, e.direction),
@@ -59,14 +59,14 @@ fn everything() -> Builder<Log> {
                 e.offset
             ));
         })
-        .on(STREAM_OUT_OF_ORDER, |log, e| {
+        .on(tcp::STREAM_OUT_OF_ORDER, |log, e| {
             let at = at(e, e.direction);
             log.push(format!(
                 "{at}: {} at {}, early by {}",
                 e.len, e.offset, e.ahead
             ));
         })
-        .on(STREAM_CONFLICT, |log, e| {
+        .on(tcp::STREAM_CONFLICT, |log, e| {
             let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
             let (kept, dropped) = (text(&e.kept), text(&e.dropped));
             log.push(format!(
@@ -127,14 +127,17 @@ fn one_finding_alone_is_enough_to_follow_streams() {
     };
     let mola = || Mola::new(registry());
     assert_eq!(
-        count(mola().on(STREAM_RETRANSMISSION, |n, _| *n += 1)),
+        count(mola().on(tcp::STREAM_RETRANSMISSION, |n, _| *n += 1)),
         (1, 2)
     );
     assert_eq!(
-        count(mola().on(STREAM_OUT_OF_ORDER, |n, _| *n += 1)),
+        count(mola().on(tcp::STREAM_OUT_OF_ORDER, |n, _| *n += 1)),
         (1, 2)
     );
-    assert_eq!(count(mola().on(STREAM_CONFLICT, |n, _| *n += 1)), (1, 1));
+    assert_eq!(
+        count(mola().on(tcp::STREAM_CONFLICT, |n, _| *n += 1)),
+        (1, 1)
+    );
     // This one is about a packet, and follows nothing.
     assert_eq!(count(mola().on(tcp::ZERO_WINDOW, |n, _| *n += 1)), (0, 1));
 }
@@ -143,7 +146,7 @@ fn one_finding_alone_is_enough_to_follow_streams() {
 fn findings_can_skip_the_connection_and_workers_agree() {
     let datas = conversation();
     let mut mola = everything()
-        .on(STREAM_RETRANSMISSION, |_, e| e.skip_connection())
+        .on(tcp::STREAM_RETRANSMISSION, |_, e| e.skip_connection())
         .build(Log::new())
         .unwrap();
     packets(&datas).iter().for_each(|p| mola.process(p));

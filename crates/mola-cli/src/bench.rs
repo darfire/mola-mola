@@ -6,8 +6,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use mola_core::bench::Benchmark;
-use mola_core::{Builder, CONNECTION_PACKET, Layer, Mola, PACKET, Packet, Parallel, STREAM_DATA};
+use mola_core::{Builder, CONNECTION_PACKET, Layer, Mola, PACKET, Packet, Parallel};
 use mola_io::CaptureSlice;
+use mola_protocols::tcp;
 
 use crate::{Failure, allocations, in_file};
 
@@ -166,7 +167,7 @@ fn modes() -> [(&'static str, Builder<()>); 5] {
         ),
         (
             "streams",
-            setup().on(STREAM_DATA, |(), data| {
+            setup().on(tcp::STREAM_DATA, |(), data| {
                 black_box(&data.bytes);
             }),
         ),

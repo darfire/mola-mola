@@ -3,6 +3,7 @@
 #![allow(dead_code)] // Not every test file uses all of them.
 
 use mola_core::*;
+use mola_protocols::tcp;
 
 /// An event, copied so that it can be kept and compared.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,17 +80,17 @@ pub fn keep_connections(builder: Builder<Vec<Event>>) -> Builder<Vec<Event>> {
 /// Keeps what streams carry.
 pub fn keep_streams(builder: Builder<Vec<Event>>) -> Builder<Vec<Event>> {
     builder
-        .on(STREAM_DATA, |events, e| {
+        .on(tcp::STREAM_DATA, |events, e| {
             let data = StreamData {
                 bytes: e.bytes.to_vec().into(),
                 ..e.what
             };
             keep(events, e, EventKind::StreamData(data));
         })
-        .on(STREAM_GAP, |events, e| {
+        .on(tcp::STREAM_GAP, |events, e| {
             keep(events, e, EventKind::StreamGap(e.what));
         })
-        .on(STREAM_END, |events, e| {
+        .on(tcp::STREAM_END, |events, e| {
             keep(events, e, EventKind::StreamEnd(e.what));
         })
 }

@@ -185,7 +185,7 @@ fn a_skipped_connection_only_ends() {
         .on(CONNECTION_START, |log: &mut Log, start| {
             log.push(format!("start {}", start.connection_id().unwrap().0));
         })
-        .on(STREAM_DATA, |log, data| {
+        .on(tcp::STREAM_DATA, |log, data| {
             let id = data.connection_id().unwrap();
             assert_eq!(id, data.connection);
             log.push(format!("data {} at {}", id.0, data.offset));
@@ -193,8 +193,8 @@ fn a_skipped_connection_only_ends() {
                 data.skip_connection();
             }
         })
-        .on(STREAM_DATA, |log, _| log.push("same event".into()))
-        .on(STREAM_GAP, |log, gap| {
+        .on(tcp::STREAM_DATA, |log, _| log.push("same event".into()))
+        .on(tcp::STREAM_GAP, |log, gap| {
             log.push(format!("gap {}", gap.connection.0));
         })
         .on(HELLO, |log, event| {
@@ -306,7 +306,7 @@ fn skipping_does_nothing_without_tracking() {
 #[test]
 fn a_new_connection_on_the_same_ports_is_not_skipped() {
     let mut mola = chat()
-        .on(STREAM_DATA, |log: &mut Log, data| {
+        .on(tcp::STREAM_DATA, |log: &mut Log, data| {
             log.push(format!("data {}", data.connection.0));
             data.skip_connection();
         })

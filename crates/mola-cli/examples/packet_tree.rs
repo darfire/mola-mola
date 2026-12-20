@@ -19,8 +19,7 @@ use std::process::ExitCode;
 
 use mola_core::{
     BuildError, CONNECTION_START, Field, Mola, Notice, Origin, PACKET, PacketEvent, ProtocolEvent,
-    STREAM_CONFLICT, STREAM_GAP, STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, UNDISSECTED,
-    UndissectedReason, Value,
+    UNDISSECTED, UndissectedReason, Value,
 };
 use mola_io::CaptureReader;
 use mola_protocols::{dns, registry, tcp, tls};
@@ -92,19 +91,19 @@ fn analyzer(only: Option<u64>) -> Result<Mola<Tree>, BuildError> {
                 start.connection.protocol
             ));
         })
-        .on(STREAM_RETRANSMISSION, |tree, found| {
+        .on(tcp::STREAM_RETRANSMISSION, |tree, found| {
             tree.note(format_args!("warning: {} bytes sent again", found.len));
         })
-        .on(STREAM_OUT_OF_ORDER, |tree, found| {
+        .on(tcp::STREAM_OUT_OF_ORDER, |tree, found| {
             tree.note(format_args!("warning: {} bytes too early", found.ahead));
         })
-        .on(STREAM_CONFLICT, |tree, found| {
+        .on(tcp::STREAM_CONFLICT, |tree, found| {
             let len = found.dropped.len();
             tree.note(format_args!(
                 "warning: {len} bytes sent again with other contents"
             ));
         })
-        .on(STREAM_GAP, |tree, gap| {
+        .on(tcp::STREAM_GAP, |tree, gap| {
             tree.note(format_args!(
                 "warning: {} bytes before this were never seen",
                 gap.len

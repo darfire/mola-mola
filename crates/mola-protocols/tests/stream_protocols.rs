@@ -350,7 +350,10 @@ fn a_connection_is_left_alone_once_nothing_more_comes() {
         let bytes = |log: &mut Log, data: &mut Notice<'_, StreamData<'_>>| {
             log.push(format!("{} bytes", data.bytes.len()));
         };
-        let mut mola = notes().on(STREAM_DATA, bytes).build(Log::new()).unwrap();
+        let mut mola = notes()
+            .on(tcp::STREAM_DATA, bytes)
+            .build(Log::new())
+            .unwrap();
         packets(&datas).iter().for_each(|p| mola.process(p));
         assert_eq!(
             mola.state()[..],
