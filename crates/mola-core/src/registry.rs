@@ -293,11 +293,13 @@ impl Registry {
     }
 
     /// The stream protocol that selectors lead to, as an index into
-    /// [`streams`](Self::streams).
-    pub(crate) fn bound_stream(&self, selectors: &[Selector]) -> Option<usize> {
+    /// [`streams`](Self::streams): one that reads datagrams, or one that does not.
+    pub(crate) fn bound_stream(&self, selectors: &[Selector], datagrams: bool) -> Option<usize> {
         selectors.iter().find_map(|selector| {
             let protocol = self.bindings.get(selector)?;
-            self.streams.iter().position(|d| d.protocol() == *protocol)
+            self.streams
+                .iter()
+                .position(|d| d.protocol() == *protocol && d.datagrams() == datagrams)
         })
     }
 

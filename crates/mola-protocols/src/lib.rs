@@ -24,6 +24,7 @@ pub mod loopback;
 mod messages;
 mod names;
 pub mod protobuf;
+pub mod quic;
 mod sha256;
 pub mod sll;
 pub mod ssh;
@@ -145,6 +146,8 @@ pub fn registry() -> Registry {
         .bind(dhcpv6::relayed(), dhcpv6::DHCPV6)
         .register_stream(tls::Tls::new())
         .bind(tcp::service(443), tls::TLS)
+        .register_stream(quic::Quic)
+        .bind(udp::service(443), quic::QUIC)
         .register_stream(http::Http)
         .bind(tcp::service(80), http::HTTP)
         .register_stream(ssh::Ssh)

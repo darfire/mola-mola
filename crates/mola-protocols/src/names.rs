@@ -960,3 +960,15 @@ pub(crate) const MLD_RECORDS: Names = Names::new(&[
     (5, "also listens to these senders"),
     (6, "no longer listens to these senders"),
 ]);
+
+/// Versions of QUIC.
+pub(crate) const QUIC_VERSIONS: Names = Names::new(&[
+    (0, "negotiation"),
+    (1, "QUIC v1"),
+    (0x6b33_43cf, "QUIC v2"),
+    (0xff00_001b, "QUIC draft 27"),
+    (0xff00_001c, "QUIC draft 28"),
+    (0xff00_001d, "QUIC draft 29"),
+    (0xff00_0020, "QUIC draft 32"),
+    (0xff00_0022, "QUIC draft 34"),
+]);

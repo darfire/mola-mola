@@ -169,6 +169,10 @@ impl StreamProtocol for CaughtStream {
         self.0.shared_events()
     }
 
+    fn datagrams(&self) -> bool {
+        self.0.datagrams()
+    }
+
     fn has_inner(&self) -> bool {
         self.0.has_inner()
     }

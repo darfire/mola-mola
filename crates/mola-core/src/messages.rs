@@ -181,6 +181,8 @@ pub(crate) enum Follower {
 #[derive(Debug)]
 pub(crate) struct Start {
     how: How,
+    /// Whether it comes in datagrams.
+    datagrams: bool,
     /// How many protocols came before in this connection.
     depth: u8,
     /// Those that this same stream had.
@@ -253,14 +255,14 @@ enum How {
 }
 
 impl How {
-    fn asked(protocols: &Protocols, choice: ReadAs) -> Self {
+    fn asked(protocols: &Protocols, choice: ReadAs, datagrams: bool) -> Self {
         let ReadAs::Protocol(id) = choice else {
             return Self::Guess;
         };
         match protocols
             .list
             .iter()
-            .position(|p| p.protocol.protocol() == id)
+            .position(|p| p.protocol.protocol() == id && p.protocol.datagrams() == datagrams)
         {
             Some(index) => Self::Known(index as u32),
             None => Self::Missing,
@@ -492,6 +494,7 @@ impl StreamContext<'_> {
         self.room.pool.add(counted);
         let start = |ready, how| Start {
             how,
+            datagrams: false,
             depth: self.depth + 1,
             before: None,
             done: [false; 2],
@@ -502,7 +505,7 @@ impl StreamContext<'_> {
             protocol: self.protocols.get(self.index).protocol(),
             wanted,
             follower: choice.map_or(Follower::Done, |choice| {
-                let how = How::asked(self.protocols, choice);
+                let how = How::asked(self.protocols, choice, false);
                 Follower::Undecided(start(self.opened(event, how), how))
             }),
             at: [0; 2],
@@ -615,9 +618,10 @@ const DIRECTIONS: [Direction; 2] = [Direction::FromInitiator, Direction::FromRes
 impl Follower {
     /// For a new connection. Its port may suggest a protocol, by its place in the
     /// list.
-    pub fn by_port(hint: Option<usize>) -> Self {
+    pub fn by_port(hint: Option<usize>, datagrams: bool) -> Self {
         Self::Undecided(Start {
             how: hint.map_or(How::Probe, |index| How::Hint(index as u32)),
+            datagrams,
             depth: 0,
             before: None,
             done: [false; 2],
@@ -627,9 +631,10 @@ impl Follower {
     }
 
     /// For a new connection that the application wants read like this.
-    pub fn asked(protocols: &Protocols, choice: ReadAs) -> Self {
+    pub fn asked(protocols: &Protocols, choice: ReadAs, datagrams: bool) -> Self {
         Self::Undecided(Start {
-            how: How::asked(protocols, choice),
+            how: How::asked(protocols, choice, datagrams),
+            datagrams,
             depth: 0,
             before: None,
             done: [false; 2],
@@ -674,6 +679,30 @@ impl Follower {
         }
     }
 
+    /// Takes in a datagram.
+    pub fn datagram(
+        &mut self,
+        protocols: &Protocols,
+        within: Path<'_>,
+        direction: Direction,
+        bytes: &[u8],
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) {
+        let offset = match self {
+            Self::Following(conversation) => conversation.sides[index(direction)].end,
+            _ => 0,
+        };
+        let found = StreamOut::Data {
+            direction,
+            offset,
+            bytes,
+        };
+        if !bytes.is_empty() {
+            self.take(protocols, within, found, room, out);
+        }
+    }
+
     /// Takes in what a stream's reassembly found. `within` says whose stream it is.
     pub fn take(
         &mut self,
@@ -711,7 +740,8 @@ impl Follower {
                         unread[i] = Some((side.end - left.len() as u64, left));
                     }
                 }
-                let protocol = protocols.get(conversation.index).protocol();
+                let protocol = protocols.get(conversation.index);
+                let (protocol, datagrams) = (protocol.protocol(), protocol.datagrams());
                 let mut before = conversation.before.take();
                 self.finish(room);
                 if usize::from(depth) >= MAX_LAYERS || !room.pool.fits(BEFORE) {
@@ -720,7 +750,8 @@ impl Follower {
                     room.pool.add(BEFORE);
                     let before = Some(Box::new(Before { protocol, before }));
                     *self = Self::Undecided(Start {
-                        how: How::asked(protocols, choice),
+                        how: How::asked(protocols, choice, datagrams),
+                        datagrams,
                         depth,
                         before,
                         done,
@@ -788,11 +819,12 @@ impl Follower {
         let mut chosen = None;
         let mut short = false;
         if !waits {
-            chosen = choose(protocols, start.how, bytes);
-            short = is_short(chosen) && start.wait(at, offset, bytes, room);
+            chosen = choose(protocols, start, bytes);
+            // The rest is not in the next datagram.
+            short = is_short(chosen) && !start.datagrams && start.wait(at, offset, bytes, room);
         } else if start.wait(at, offset, bytes, room) {
             let all = start.waiting.as_deref().map_or(&[][..], |w| &w[at].1);
-            chosen = choose(protocols, start.how, all);
+            chosen = choose(protocols, start, all);
             // Nothing more comes after a gap or the end.
             short = is_short(chosen) && !bytes.is_empty() && all.len() < MAX_WAITING;
         }
@@ -851,7 +883,10 @@ impl Follower {
                 How::Known(index) | How::Hint(index) => Some(index as usize),
                 _ => None,
             };
-            if chosen.is_none() {
+            // Most datagrams are no mystery: what they carry has its own layer. So this is only
+            // of interest to whom asked.
+            let silent = start.datagrams && matches!(start.how, How::Probe);
+            if chosen.is_none() && !silent {
                 out(Message {
                     direction: *direction,
                     path: Path::after(start.before.as_deref(), within),
@@ -927,12 +962,14 @@ fn is_short(chosen: Option<(Probe, usize)>) -> bool {
 }
 
 /// Chooses a stream's protocol by its first bytes. `None` if none fits.
-fn choose(protocols: &Protocols, how: How, bytes: &[u8]) -> Option<(Probe, usize)> {
-    let all = matches!(how, How::Guess);
+fn choose(protocols: &Protocols, start: &Start, bytes: &[u8]) -> Option<(Probe, usize)> {
+    let all = matches!(start.how, How::Guess);
     let mut best = None;
     let mut sure = Probe::No;
     for index in 0..protocols.list.len() {
-        if !all && !protocols.list[index].follow {
+        if !all && !protocols.list[index].follow
+            || protocols.get(index).datagrams() != start.datagrams
+        {
             continue;
         }
         let probe = protocols.get(index).probe(bytes);
@@ -941,7 +978,7 @@ fn choose(protocols: &Protocols, how: How, bytes: &[u8]) -> Option<(Probe, usize
             best = Some((probe, index));
         }
     }
-    if let How::Hint(index) = how {
+    if let How::Hint(index) = start.how {
         let hinted = (protocols.get(index as usize).probe(bytes), index as usize);
         // What others only might be is no reason to doubt the port.
         if hinted.0 == Probe::Likely || sure == Probe::Maybe {
@@ -975,6 +1012,7 @@ impl Conversation {
             return Then::GoOn;
         }
         let go_on = |yes| if yes { Then::GoOn } else { Then::Stop };
+        let datagrams = protocols.get(self.index).datagrams();
         let (mut stopped, mut turned) = (false, None);
         let choice = Cell::new(None);
         let (offset, bytes) = match found {
@@ -1040,8 +1078,10 @@ impl Conversation {
             match read(&mut *self.dissector, &mut context, bytes, offset) {
                 Some(used) => {
                     let gone = used.min(bytes.len());
-                    *skip = (used - gone) as u64;
-                    context.room.append(left, &bytes[gone..])
+                    datagrams || {
+                        *skip = (used - gone) as u64;
+                        context.room.append(left, &bytes[gone..])
+                    }
                 }
                 None => {
                     context.room.count_error(self.index);

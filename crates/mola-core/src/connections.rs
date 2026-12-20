@@ -299,6 +299,8 @@ pub(crate) struct Seen {
     pub idle: Duration,
     /// The stream protocol that its port suggests.
     pub hint: Option<usize>,
+    /// Whether it carries datagrams, not streams.
+    pub datagrams: bool,
 }
 
 fn index(direction: Direction) -> usize {
@@ -388,7 +390,7 @@ impl Tracker {
     pub fn track(
         &mut self,
         seen: Seen,
-        segment: Option<(Segment, &[u8], usize)>,
+        segment: Option<(Option<Segment>, &[u8], usize)>,
         out: &mut impl FnMut(Out<'_>),
     ) -> bool {
         if let Some(time) = seen.timestamp {
@@ -424,13 +426,26 @@ impl Tracker {
             let choice = Cell::new(None);
             out(Out::Connection(connection, info, &choice));
             if let Some(choice) = choice.get() {
-                flow.follower = Follower::asked(&self.protocols, choice);
+                flow.follower = Follower::asked(&self.protocols, choice, seen.datagrams);
             }
         }
         let raw = self.protocols.raw(id.0);
         let wanted = |f: &Follower| raw || f.wants(&self.protocols, info.direction);
         let unwanted = flow.ended || skipped || !wanted(&flow.follower);
-        if let (Some((segment, payload, missing)), false) = (segment, unwanted) {
+        if let (Some((None, payload, _)), false) = (segment, unwanted) {
+            let out = &mut |m: Message<'_>| out(Out::Message(connection, m));
+            let path = Path::connection(id.0);
+            let protocols = &self.protocols;
+            flow.follower.datagram(
+                protocols,
+                path,
+                info.direction,
+                payload,
+                &mut self.room,
+                out,
+            );
+        }
+        if let (Some((Some(segment), payload, missing)), false) = (segment, unwanted) {
             let streams = flow.streams.get_or_insert_with(Default::default);
             let stream = &mut streams[index(info.direction)];
             stream.segment(
@@ -619,7 +634,7 @@ impl Tracker {
                 ended: false,
                 idle,
                 streams: None,
-                follower: Follower::by_port(seen.hint),
+                follower: Follower::by_port(seen.hint, seen.datagrams),
             },
         );
         self.queue(id);

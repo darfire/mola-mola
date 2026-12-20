@@ -71,6 +71,8 @@ pub(crate) struct Plan {
     pub track: Set,
     /// Whether streams matter, themselves or for what they carry.
     pub streams: bool,
+    /// Whether datagrams matter for what they carry.
+    pub datagrams: bool,
     /// Protocols whose payload is left alone.
     pub stop: Set,
     /// Whether packets must be analyzed to the end.
@@ -129,8 +131,18 @@ impl Plan {
         let connections = needs.connections;
         // Events of protocols in streams take the streams.
         let in_streams = |event: &EventId| registry.streams().iter().any(|d| reports(&**d, *event));
-        let inside =
-            needs.unrecognized || !needs.inner.is_empty() || needs.events.iter().any(in_streams);
+        let followed = |datagrams: bool| {
+            let mut protocols = registry.streams().iter();
+            protocols.any(|d| {
+                d.datagrams() == datagrams
+                    && (needs.inner.contains(&d.protocol())
+                        || needs.events.iter().any(|event| reports(&**d, *event)))
+            })
+        };
+        let inside = needs.unrecognized || followed(false);
+        // Those that cannot be read are reported only if the application said how to read
+        // them, which it can do once it knows of the connection.
+        let datagrams = followed(true) || needs.unrecognized && connections;
         let streams = inside || !needs.streams.is_empty();
         // Some of those also come in packets of their own. They have a connection
         // either way.
@@ -151,6 +163,7 @@ impl Plan {
                 entry.connection.is_some_and(|c| {
                     connections
                         || (c.streams && (inside || needs.streams.contains(&entry.protocol)))
+                        || (!c.streams && datagrams)
                         || carries()
                 })
             })
@@ -199,6 +212,7 @@ impl Plan {
             wanted_from,
             track,
             streams,
+            datagrams,
             stop,
             all: needs.all,
         })

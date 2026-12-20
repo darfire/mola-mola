@@ -9,7 +9,7 @@ use sha2::{Sha256, Sha384};
 
 use crate::keys::Secret;
 
-const TAG: usize = 16;
+pub(crate) const TAG: usize = 16;
 /// The part of a nonce that TLS 1.2 sends along with AES.
 const SENT: usize = 8;
 
@@ -30,14 +30,14 @@ pub(super) struct Master {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Suite {
+pub(crate) enum Suite {
     Aes128,
     Aes256,
     ChaCha20,
 }
 
 #[allow(clippy::large_enum_variant)] // The keys are boxed as a whole.
-enum Cipher {
+pub(crate) enum Cipher {
     Aes128(Aes128Gcm),
     Aes256(Aes256Gcm),
     ChaCha20(ChaCha20Poly1305),
@@ -65,7 +65,7 @@ impl Suite {
         }
     }
 
-    fn cipher(self, key: &[u8]) -> Option<Cipher> {
+    pub fn cipher(self, key: &[u8]) -> Option<Cipher> {
         Some(match self {
             Self::Aes128 => Cipher::Aes128(Aes128Gcm::new_from_slice(key).ok()?),
             Self::Aes256 => Cipher::Aes256(Aes256Gcm::new_from_slice(key).ok()?),
@@ -75,7 +75,7 @@ impl Suite {
 
     /// Makes as many bytes from a secret as fit in `out`. `None` if the secret does
     /// not belong to this suite.
-    fn expand(self, secret: &Secret, label: &str, out: &mut [u8]) -> Option<()> {
+    pub fn expand(self, secret: &Secret, label: &str, out: &mut [u8]) -> Option<()> {
         let len = (out.len() as u16).to_be_bytes();
         let label = [b"tls13 ", label.as_bytes()].concat();
         let info = [&len[..], &[label.len() as u8], &label[..], &[0]].concat();
@@ -195,14 +195,23 @@ impl RecordKeys {
         let (data, tag) = record[sent..].split_at_mut(len);
         let mut bytes = [0; TAG];
         bytes.copy_from_slice(tag);
-        let (nonce, tag) = (nonce.into(), bytes.into());
-        let opened = match &self.cipher {
-            Cipher::Aes128(aes) => aes.decrypt_inout_detached(&nonce, header, data.into(), &tag),
-            Cipher::Aes256(aes) => aes.decrypt_inout_detached(&nonce, header, data.into(), &tag),
-            Cipher::ChaCha20(c) => c.decrypt_inout_detached(&nonce, header, data.into(), &tag),
-        };
+        let opened = self.cipher.open(nonce, header, data, bytes);
         record.truncate(sent + len);
         record.drain(..sent);
+        opened
+    }
+}
+
+impl Cipher {
+    /// Decrypts in place. Returns whether this is the right key and nothing was changed. If
+    /// not, what is there means nothing.
+    pub fn open(&self, nonce: [u8; 12], header: &[u8], data: &mut [u8], tag: [u8; TAG]) -> bool {
+        let (nonce, tag) = (nonce.into(), tag.into());
+        let opened = match self {
+            Self::Aes128(aes) => aes.decrypt_inout_detached(&nonce, header, data.into(), &tag),
+            Self::Aes256(aes) => aes.decrypt_inout_detached(&nonce, header, data.into(), &tag),
+            Self::ChaCha20(c) => c.decrypt_inout_detached(&nonce, header, data.into(), &tag),
+        };
         opened.is_ok()
     }
 }

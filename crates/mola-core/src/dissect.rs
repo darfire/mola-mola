@@ -280,7 +280,8 @@ pub struct Connections {
     /// capture time.
     pub idle: Duration,
     /// Whether it carries streams of bytes, and reports their
-    /// [segments](LayerContext::segment).
+    /// [segments](LayerContext::segment). If not, each payload is a datagram, for
+    /// [protocols that read those](crate::StreamProtocol::datagrams).
     pub streams: bool,
 }
 
@@ -517,7 +518,8 @@ pub enum Resync {
     GiveUp,
 }
 
-/// A protocol carried over a stream of bytes, such as TCP's.
+/// A protocol carried over a stream of bytes, such as TCP's, or in
+/// [datagrams](Self::datagrams) that belong together.
 ///
 /// Connections get one by their port, if it is [bound](crate::Registry::bind) to
 /// one, or else by [probing](Self::probe). If the first bytes are clearly another
@@ -547,6 +549,16 @@ pub trait StreamProtocol: Send + Sync {
     /// once per connection, about the first piece of data seen.
     fn probe(&self, _data: &[u8]) -> Probe {
         Probe::No
+    }
+
+    /// Whether it comes in datagrams, such as UDP's, rather than in a stream. Each payload
+    /// then goes to [`data`](StreamDissector::data) by itself, in the order it was
+    /// captured. Whatever that leaves unread is dropped, not kept for later. Offsets
+    /// count what each side sent before, as if it was a stream.
+    ///
+    /// Some can be missing without notice, or come twice.
+    fn datagrams(&self) -> bool {
+        false
     }
 
     /// Whether it can [open an inner stream](StreamContext::open_inner). If the
@@ -803,6 +815,13 @@ impl<'a> StreamContext<'a> {
             *self.reserved += bytes;
         }
         fits
+    }
+
+    /// Gives back some of what was [reserved](Self::reserve), before the connection ends.
+    pub fn release(&mut self, bytes: usize) {
+        let bytes = bytes.min(*self.reserved);
+        self.room.pool.remove(bytes);
+        *self.reserved -= bytes;
     }
 
     /// Gives the events of this message a field that is not in their bytes, such as

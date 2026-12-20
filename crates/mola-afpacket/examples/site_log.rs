@@ -17,7 +17,7 @@
 //! A program may write a key only after the packets that it is for have come in. So
 //! packets wait here for a moment before they are read.
 //!
-//! HTTP/3 cannot be read yet, and is only noted. With Encrypted Client Hello, the name
+//! HTTP/3 comes over QUIC, whose certificates cannot be read yet. With Encrypted Client Hello, the name
 //! is a stand-in, such as that of a hosting company.
 
 #[cfg(target_os = "linux")]
@@ -39,12 +39,12 @@ mod linux {
 
     use mola_afpacket::{AfPacket, Settings};
     use mola_core::{
-        BuildError, CONNECTION_END, CONNECTION_START, Capture, CaptureStats, Captured, Connection,
-        ConnectionId, Direction, Mola, Notice, Origin, Parallel, ProtocolEvent, Timestamp, Value,
+        BuildError, CONNECTION_END, Capture, CaptureStats, Captured, Connection, ConnectionId,
+        Direction, Mola, Notice, Origin, Parallel, ProtocolEvent, Timestamp, Value,
     };
     use mola_protocols::keys::KeyLog;
     use mola_protocols::x509::{Certificate, Name};
-    use mola_protocols::{flow_keys, http, registry, tls, udp};
+    use mola_protocols::{flow_keys, http, quic, registry, tls};
 
     /// How long packets wait for their keys.
     const WAIT: Duration = Duration::from_millis(500);
@@ -180,6 +180,9 @@ mod linux {
                     let name = version.value_name().map(str::to_owned);
                     site.version = name.unwrap_or_else(|| version.value().to_string());
                 }
+                if hello.path().contains(quic::QUIC) {
+                    no_certificate(log, hello, "over QUIC");
+                }
             })
             .on(tls::CERTIFICATE, certificate)
             // Without a certificate before that, they go on from an earlier connection.
@@ -196,16 +199,6 @@ mod linux {
                 if let Some(host) = http::header(request, "host") {
                     show(request, &clean(&host.to_string()), "HTTP", "not encrypted");
                     request.skip_connection();
-                }
-            })
-            .on(CONNECTION_START, |_, start| {
-                let server = start.connection().map(|c| c.responder());
-                let Some(server) = server.filter(|server| server.port() == Some(443)) else {
-                    return;
-                };
-                if start.connection().map(|c| c.protocol()) == Some(udp::UDP) {
-                    let server = server.to_string();
-                    show(start, &server, "HTTP/3", "cannot be read yet");
                 }
             })
             // With more workers, each would only know the authorities that it saw itself.

@@ -661,8 +661,9 @@ enum Step {
 /// A layer's part in a connection.
 struct Track {
     signal: Option<Signal>,
-    /// The segment, its payload within the layer, and how many more bytes it had.
-    segment: Option<(Segment, Range<usize>, usize)>,
+    /// The segment, or `None` for a datagram, its payload within the layer, and how many
+    /// more bytes it had.
+    segment: Option<(Option<Segment>, Range<usize>, usize)>,
     /// The nearest layer below with endpoints.
     lower: Option<Place>,
     /// The stream protocol that its port suggests.
@@ -780,9 +781,10 @@ impl<S> Walk<'_, S> {
                 len: layer_data.len(),
                 entry: index,
             };
+            let carries_datagrams = entry.connection.is_some_and(|c| !c.streams);
             let hint = match parsed.next {
                 Ok(Next::Payload(_)) if self.setup.stream_protocols.any() => {
-                    registry.bound_stream(&self.live.selectors)
+                    registry.bound_stream(&self.live.selectors, carries_datagrams)
                 }
                 _ => None,
             };
@@ -790,7 +792,10 @@ impl<S> Walk<'_, S> {
                 signal: parsed.signal,
                 segment: match (&parsed.next, parsed.segment) {
                     (Ok(Next::Payload(payload)), Some(segment)) if plan.streams => {
-                        Some((segment, payload.clone(), missing))
+                        Some((Some(segment), payload.clone(), missing))
+                    }
+                    (Ok(Next::Payload(payload)), None) if plan.datagrams && carries_datagrams => {
+                        Some((None, payload.clone(), missing))
                     }
                     _ => None,
                 },
@@ -1255,6 +1260,7 @@ fn follow<S>(
         signal: track.signal,
         idle: connections.idle,
         hint: track.hint,
+        datagrams: !connections.streams,
     };
     let segment = track.segment.as_ref();
     let segment =

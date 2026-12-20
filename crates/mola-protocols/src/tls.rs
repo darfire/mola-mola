@@ -8,7 +8,7 @@
 //! of TLS 1.2 and 1.3. See `Tls::with_keys`.
 
 #[cfg(feature = "decrypt")]
-mod cipher;
+pub(crate) mod cipher;
 #[cfg(feature = "decrypt")]
 mod decrypt;
 #[cfg(not(feature = "decrypt"))]
@@ -40,6 +40,7 @@ pub const RECORD: EventId = EventId::new(TLS, "record");
 ///
 /// TLS in a proxy's tunnel is only looked at if a callback for
 /// [`http::TUNNEL`](crate::http::TUNNEL) asks for it.
+/// QUIC has this event too, with the `decrypt` feature: see [`quic`](crate::quic).
 pub const CLIENT_HELLO: EventId = EventId::new(TLS, "client_hello");
 /// The server answers, perhaps to ask for another client hello. See
 /// [`RETRY_RANDOM`].
@@ -165,14 +166,14 @@ const DATA: u8 = 23;
 const HEARTBEAT: u8 = 24;
 
 /// Handshake message types.
-const CLIENT: u8 = 1;
-const SERVER: u8 = 2;
+pub(crate) const CLIENT: u8 = 1;
+pub(crate) const SERVER: u8 = 2;
 #[cfg(feature = "decrypt")]
 const ENCRYPTED_EXTENSIONS_MESSAGE: u8 = 8;
 const CERTIFICATES: u8 = 11;
 
 const RECORD_HEADER: usize = 5;
-const MESSAGE_HEADER: usize = 4;
+pub(crate) const MESSAGE_HEADER: usize = 4;
 /// The most that a record may have, with what encryption adds.
 const MAX_RECORD: usize = (1 << 14) + 2048;
 const TLS_1_3: u16 = 0x0304;
@@ -316,7 +317,7 @@ fn unsure(data: &[u8]) -> bool {
 
 /// The total length of the handshake message at the start of `data`, which has
 /// its header, or `None` if there is no such message.
-fn message(data: &[u8]) -> Option<usize> {
+pub(crate) fn message(data: &[u8]) -> Option<usize> {
     let known = matches!(data[0], 0..=6 | 8 | 11..=16 | 20..=25 | 67 | 254);
     let len = u32::from_be_bytes([0, data[1], data[2], data[3]]) as usize;
     known.then_some(MESSAGE_HEADER + len)
