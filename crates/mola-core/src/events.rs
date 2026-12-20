@@ -8,9 +8,10 @@ use std::cell::Cell;
 use std::ops::{Deref, Range};
 
 use crate::connection::{Connection, Link};
+use crate::keys::Key;
 use crate::panics;
 use crate::{
-    ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, Field, FieldId, Layer, Origin,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, FieldId, Layer, Origin,
     PacketEvent, Panicked, Path, ProtocolId, ReadAs, StreamConflict, StreamData, StreamEnd,
     StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
 };
@@ -147,7 +148,7 @@ impl<T> Deref for Notice<'_, T> {
 pub struct ConnectionStart<'a> {
     /// Which connection, and which side sent this first packet.
     pub connection: ConnectionInfo,
-    pub(crate) keys: &'a [Field<'a>],
+    pub(crate) keys: &'a [Key<'a>],
 }
 
 impl ConnectionStart<'_> {
@@ -157,8 +158,8 @@ impl ConnectionStart<'_> {
         self.keys
             .iter()
             .rev()
-            .find(|f| f.id() == id)
-            .map(Field::value)
+            .find(|k| k.id() == id)
+            .map(Key::value)
     }
 }
 

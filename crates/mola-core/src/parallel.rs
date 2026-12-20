@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::capture::{Pulled, pull};
 use crate::event::FieldSource;
+use crate::keys::Key;
 use crate::mola::{Live, Setup, recycle};
 use crate::panics;
 use crate::plan::{Ahead, Fixed, Needs, Plan};
@@ -1579,7 +1580,7 @@ impl<'r, H> Distributor<'r, H> {
             for id in entry.keys {
                 if let Some(position) = id.position() {
                     keys.0
-                        .extend(Field::encoded(*id, layer_data, range.start, position));
+                        .extend(Key::new(*id, layer_data, range.start, position));
                 }
             }
             self.selectors.clear();

@@ -4,10 +4,11 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::keys::Key;
 use crate::messages::{InnerStreams, Kept, Message, Noted, Protocols, Room, Told};
 use crate::path::Node;
 use crate::{
-    Checksums, EventId, Field, FieldId, Keys, Layer, LinkType, Path, ProtocolId, Timestamp, Value,
+    Checksums, EventId, FieldId, Keys, Layer, LinkType, Path, ProtocolId, Timestamp, Value,
 };
 
 /// A key that leads to the protocol of a payload.
@@ -407,9 +408,9 @@ impl<'p> LayerContext<'_, 'p> {
     pub fn key(&mut self, id: FieldId, range: Range<usize>) {
         debug_assert!(self.declared.contains(&id), "`{id}` is not a listed key");
         debug_assert!(id.position().is_none(), "`{id}` has a fixed position");
-        if let Some(field) = Field::encoded(id, self.data, self.offset, range) {
-            self.keys.push(field);
-        }
+        self.keys
+            .0
+            .extend(Key::new(id, self.data, self.offset, range));
     }
 
     /// Whether the application registered this event. Skip any work that only

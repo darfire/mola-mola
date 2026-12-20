@@ -488,11 +488,21 @@ impl<'a> Field<'a> {
         range: Range<usize>,
     ) -> Option<Self> {
         layer.get(range.clone())?;
-        Some(Self {
+        Some(Self::located(id, layer, offset, range))
+    }
+
+    /// Creates a field from its layer and its range there, which fits.
+    pub(crate) fn located(
+        id: FieldId,
+        layer: &'a [u8],
+        offset: usize,
+        range: Range<usize>,
+    ) -> Self {
+        Self {
             id,
             range: offset + range.start..offset + range.end,
             content: Content::Encoded { layer, offset },
-        })
+        }
     }
 
     /// Which field of the protocol this is.

@@ -10,6 +10,7 @@ use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::event::FieldSource;
 use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent};
+use crate::keys::Key;
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
 use crate::panics;
@@ -19,11 +20,11 @@ use crate::registry::Entry;
 use crate::streams::StreamOut;
 use crate::{
     BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction, Discard,
-    DissectError, EventId, EventType, Field, Filter, FlowKey, Fragment, Keys, Layer, LayerContext,
-    Next, Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId,
-    ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal, Stats, StreamConflict,
-    StreamData, StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp,
-    Undissected, UndissectedReason,
+    DissectError, EventId, EventType, Filter, FlowKey, Fragment, Keys, Layer, LayerContext, Next,
+    Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId, ReassemblyLimits,
+    ReassemblyStats, Registry, Segment, Selector, Signal, Stats, StreamConflict, StreamData,
+    StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, Undissected,
+    UndissectedReason,
 };
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
@@ -84,7 +85,7 @@ pub(crate) struct Live<S> {
     /// What the events of those steps are about, within their layer.
     events: Vec<(EventId, Range<usize>)>,
     selectors: Vec<Selector>,
-    keys: Vec<Vec<Field<'static>>>,
+    keys: Vec<Vec<Key<'static>>>,
     /// For events that no packet caused, such as timeouts.
     last_packet: u64,
     packets: u64,
@@ -993,7 +994,7 @@ impl<S> Walk<'_, S> {
         self.all |= !self.setup.callbacks.packet.is_empty();
         // They see the keys of the layers around them.
         let mut inner_keys = Keys(recycle(self.live.keys.pop().unwrap_or_default()));
-        inner_keys.0.extend(keys.0.iter().cloned());
+        inner_keys.0.extend_from_slice(&keys.0);
         self.run(&inner, Some(index), &mut inner_keys);
         self.live.keys.push(recycle(inner_keys.0));
         self.live.reassembler.recycle(assembly);
@@ -1205,7 +1206,7 @@ fn parse<'d>(
     // The dissector reports the others.
     for id in entry.keys {
         if let Some(position) = id.position() {
-            keys.0.extend(Field::encoded(*id, data, offset, position));
+            keys.0.extend(Key::new(*id, data, offset, position));
         }
     }
     selectors.clear();
@@ -1302,7 +1303,7 @@ fn follow<S>(
     packet: &Packet<'_>,
     place: &Place,
     track: &Track,
-    keys: &[Field<'_>],
+    keys: &[Key<'_>],
     skip: &Cell<bool>,
 ) -> (Option<(Id, ConnectionId)>, bool) {
     let entries = setup.registry.entries();
@@ -1369,7 +1370,7 @@ struct Source<'a> {
     packet: u64,
     timestamp: Option<Timestamp>,
     pieces: Option<&'a [Piece]>,
-    keys: &'a [Field<'a>],
+    keys: &'a [Key<'a>],
     /// Set by callbacks that are done with the connection.
     skip: &'a Cell<bool>,
 }
@@ -1688,7 +1689,7 @@ pub struct PacketEvent<'a> {
     /// Every step, if the analysis went through the whole packet.
     found: Option<(&'a [Step], &'a Buffer<'a>)>,
     selectors: &'a mut Vec<Selector>,
-    keys: &'a mut Vec<Vec<Field<'static>>>,
+    keys: &'a mut Vec<Vec<Key<'static>>>,
     connection: Link<'a>,
     skip: &'a Cell<bool>,
 }
@@ -1764,7 +1765,7 @@ enum Found<'a> {
     Ahead {
         keys: Keys<'a>,
         /// Where the memory of `keys` goes back to.
-        pool: &'a mut Vec<Vec<Field<'static>>>,
+        pool: &'a mut Vec<Vec<Key<'static>>>,
         selectors: &'a mut Vec<Selector>,
         range: Range<usize>,
         /// These three as in `Walk::run`.

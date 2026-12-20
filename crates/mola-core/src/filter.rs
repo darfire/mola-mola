@@ -76,7 +76,7 @@ fn combine(filters: &[Filter], keys: &Keys<'_>, decisive: bool) -> Option<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Field, ProtocolId, decode, field};
+    use crate::{ProtocolId, decode, field};
 
     const VLAN: ProtocolId = ProtocolId::new("vlan");
     const TAG: FieldId = field!(FieldId::new(VLAN, "id", decode::unsigned));
@@ -85,8 +85,13 @@ mod tests {
 
     fn to_port(port: u16) -> Keys<'static> {
         let mut keys = Keys::new();
-        keys.push(Field::new(PORT, port));
+        keys.push(PORT, bytes(port), 0..2);
         keys
+    }
+
+    /// A number's bytes, for as long as the test runs.
+    fn bytes(number: u16) -> &'static [u8] {
+        Box::leak(Box::new(number.to_be_bytes()))
     }
 
     fn port(port: u16) -> Filter {
@@ -96,8 +101,8 @@ mod tests {
     #[test]
     fn any_nested_layer_matches() {
         let mut keys = to_port(4789);
-        keys.push(Field::new(TAG, 7u16));
-        keys.push(Field::new(PORT, 53u16));
+        keys.push(TAG, bytes(7), 0..2);
+        keys.push(PORT, bytes(53), 0..2);
         for wanted in [port(4789), port(53), Filter::Field(TAG, 7u16.into())] {
             assert_eq!(wanted.matches(&keys), Some(true), "{wanted:?}");
         }
