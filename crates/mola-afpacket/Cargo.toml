@@ -19,3 +19,11 @@ mola-core.workspace = true
 
 [dev-dependencies]
 mola-protocols.workspace = true
+
+[features]
+# For the examples that need it.
+decrypt = ["mola-protocols/decrypt"]
+
+[[example]]
+name = "site_log"
+required-features = ["decrypt"]
