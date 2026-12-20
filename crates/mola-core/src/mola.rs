@@ -14,17 +14,18 @@ use crate::keys::Key;
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
 use crate::panics;
-use crate::plan::{Ahead, Needs, Plan};
+use crate::plan::{Needs, Plan};
 use crate::reassembly::{Arrival, Reassembler};
 use crate::registry::Entry;
+use crate::stack::Matching;
 use crate::streams::StreamOut;
 use crate::{
     BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction, Discard,
-    DissectError, EventId, EventType, Filter, FlowKey, Fragment, Keys, Layer, LayerContext, Next,
+    DissectError, EventId, EventType, FieldId, FlowKey, Fragment, Keys, Layer, LayerContext, Next,
     Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId, ReassemblyLimits,
-    ReassemblyStats, Registry, Segment, Selector, Signal, Stats, StreamConflict, StreamData,
+    ReassemblyStats, Registry, Segment, Selector, Signal, Stack, Stats, StreamConflict, StreamData,
     StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, Undissected,
-    UndissectedReason,
+    UndissectedReason, Value,
 };
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
@@ -86,6 +87,8 @@ pub(crate) struct Live<S> {
     events: Vec<(EventId, Range<usize>)>,
     selectors: Vec<Selector>,
     keys: Vec<Vec<Key<'static>>>,
+    /// How far the filter's stacks got in the packet.
+    matching: Matching,
     /// For events that no packet caused, such as timeouts.
     last_packet: u64,
     packets: u64,
@@ -99,7 +102,7 @@ pub(crate) struct Live<S> {
 /// Sets up a [`Mola`].
 pub struct Builder<S> {
     registry: Registry,
-    filter: Option<Filter>,
+    filter: Option<Vec<Stack>>,
     callbacks: Callbacks<S>,
     stop_after: Vec<ProtocolId>,
     defragment: bool,
@@ -128,15 +131,16 @@ impl<S> Mola<S> {
 }
 
 impl<S> Builder<S> {
-    /// Looks only at packets that match. The others cause no events, and never
-    /// become part of a connection or stream. Replaces any earlier filter.
+    /// Looks only at packets that match one of these stacks. The others cause no
+    /// events, and never become part of a connection or stream. Replaces any earlier
+    /// filter.
     ///
-    /// A field matches if any layer has the value, so tunnels are looked into.
-    /// A packet without the field does not match. Fragments that cannot be judged
-    /// alone are judged once their payload is whole, as part of the packet that
+    /// A packet is out as soon as no stack can match its layers so far, and in as soon
+    /// as one has matched, unless it [ends](Stack::end) there. Fragments that cannot be
+    /// judged alone are judged once their payload is whole, as part of the packet that
     /// completed it.
-    pub fn filter(mut self, filter: Filter) -> Self {
-        self.filter = Some(filter);
+    pub fn filter(mut self, stacks: impl IntoIterator<Item = Stack>) -> Self {
+        self.filter = Some(stacks.into_iter().collect());
         self
     }
 
@@ -273,7 +277,7 @@ impl<S> Builder<S> {
                 || !callbacks.discarded.is_empty(),
             verify: self.verify,
         };
-        let plan = Plan::new(&self.registry, self.filter.as_ref(), &needs)?;
+        let plan = Plan::new(&self.registry, self.filter.as_deref(), &needs)?;
         let layer_callbacks = self
             .registry
             .entries()
@@ -483,6 +487,7 @@ impl<S> Live<S> {
             events: Vec::new(),
             selectors: Vec::new(),
             keys: Vec::new(),
+            matching: Matching::default(),
             last_packet: 0,
             packets: 0,
             bytes: 0,
@@ -561,6 +566,7 @@ impl<S> Live<S> {
             return;
         }
         let mut keys = Keys(recycle(walk.live.keys.pop().unwrap_or_default()));
+        walk.live.matching.start(setup.plan.stacks());
         walk.live.selectors.clear();
         let start = Selector::LinkType(packet.link_type);
         walk.live.selectors.push(start);
@@ -777,14 +783,12 @@ impl<S> Walk<'_, S> {
                 break;
             };
 
-            // 3. Is there any point in going on? Not if the filter already says no, nor if
-            // it says yes and no event can come from here on.
-            if !self.matched {
-                match plan.passes(keys, parent, Ahead::From(index)) {
-                    Some(false) => return,
-                    Some(true) => self.matched(buffer, keys),
-                    None => {}
-                }
+            // 3. Is there any point in going on? Not if no stack of the filter can have
+            // this protocol here, nor if the packet passed and no event can come from here
+            // on.
+            let protocol = registry.entries()[index].protocol;
+            if !self.matched && !self.live.matching.could_take(plan.stacks(), protocol) {
+                return;
             }
             if self.enough(plan.wants(Some(index), None)) {
                 break;
@@ -796,6 +800,7 @@ impl<S> Walk<'_, S> {
             let live = &mut *self.live;
             let offset = range.start;
             let events = live.events.len();
+            let own_keys = keys.0.len();
             let wanted: &[EventId] = &self.setup.wanted[index];
             let parsed = parse(
                 entry,
@@ -813,6 +818,18 @@ impl<S> Walk<'_, S> {
                 live.errors[index] += 1;
                 if parsed.next == Err(DissectError::BadChecksum) {
                     live.bad_checksums += 1;
+                }
+            }
+            // Now the filter can test the layer's fields.
+            if !self.matched {
+                let own = &keys.0[own_keys..];
+                let read = |id: FieldId| layer_value(id, layer_data, own);
+                let matching = &mut live.matching;
+                matching.advance(plan.stacks(), protocol, &read);
+                match matching.decided(plan.stacks()) {
+                    Some(false) => return,
+                    Some(true) => self.matched(buffer, keys),
+                    None => {}
                 }
             }
             let place = Place {
@@ -899,7 +916,7 @@ impl<S> Walk<'_, S> {
 
         // 9. No more layers, so now the filter has its answer. Last come the callbacks for
         // the packet as a whole.
-        if !self.matched && plan.passes(keys, None, Ahead::Nothing) == Some(true) {
+        if !self.matched && self.live.matching.finish(plan.stacks()) {
             self.matched(buffer, keys);
         }
         let complete = self.all;
@@ -926,12 +943,10 @@ impl<S> Walk<'_, S> {
         }
         // What the whole payload will start with, if selectors say.
         let next = registry.bound(&self.live.selectors);
-        if !self.matched {
-            let ahead = next.map_or(Ahead::After(index), Ahead::From);
-            match plan.passes(keys, Some(index), ahead) {
-                Some(false) => return Some(false),
-                Some(true) => self.matched(buffer, keys),
-                None => {}
+        if let (false, Some(next)) = (self.matched, next) {
+            let protocol = registry.entries()[next].protocol;
+            if !self.live.matching.could_take(plan.stacks(), protocol) {
+                return Some(false);
             }
         }
         if !range.is_empty() {
@@ -1239,6 +1254,15 @@ fn parse<'d>(
         fragment,
         signal,
         segment,
+    }
+}
+
+/// A field of a layer that a filter can test: at a fixed position, or one of the keys
+/// that its dissector found.
+pub(crate) fn layer_value<'d>(id: FieldId, data: &'d [u8], keys: &[Key<'d>]) -> Option<Value<'d>> {
+    match id.position() {
+        Some(at) => data.get(at.clone()).map(|_| (id.decoder())(data, at)),
+        None => keys.iter().rev().find(|key| key.id() == id).map(Key::value),
     }
 }
 

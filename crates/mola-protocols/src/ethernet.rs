@@ -1,8 +1,8 @@
 //! Ethernet II and IEEE 802.3.
 
 use mola_core::{
-    Carries, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next, NextProtocol,
-    OnLayer, PacketDissector, ProtocolId, Selector, decode, fields,
+    Carries, DissectError, FieldId, FieldList, LayerContext, Layout, Next, NextProtocol, OnLayer,
+    PacketDissector, ProtocolId, Selector, Test, decode, fields,
 };
 
 use crate::{be16, names};
@@ -27,11 +27,11 @@ fields! {
     pub const LENGTH = FieldId::new(ETHERNET, "length", decode::unsigned);
 }
 
-/// Matches frames from or to an address.
-pub fn address(address: [u8; 6]) -> Filter {
-    Filter::Any(vec![
-        Filter::Field(SRC, address.into()),
-        Filter::Field(DST, address.into()),
+/// For an Ethernet step of a [`Stack`](mola_core::Stack): from or to an address.
+pub fn address(address: [u8; 6]) -> Test {
+    Test::Any(vec![
+        Test::Is(SRC, address.into()),
+        Test::Is(DST, address.into()),
     ])
 }
 

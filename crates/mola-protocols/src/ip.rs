@@ -3,23 +3,23 @@
 use std::net::IpAddr;
 use std::ops::Range;
 
-use mola_core::{Filter, Fragment, FragmentKey, LayerContext, Next, ProtocolId, Selector};
+use mola_core::{Fragment, FragmentKey, LayerContext, Next, ProtocolId, Selector, Test};
 
 use crate::{ipv4, ipv6};
 
 /// Names the numbering of protocols carried over IP, whatever its version.
 pub(crate) const IP: ProtocolId = ProtocolId::new("ip");
 
-/// Matches packets from or to an address. In a tunnel, any of the nested
-/// packets will do.
-pub fn address(address: IpAddr) -> Filter {
+/// For an IPv4 or IPv6 step of a [`Stack`](mola_core::Stack), whichever the
+/// address is: from or to it.
+pub fn address(address: IpAddr) -> Test {
     let (src, dst) = match address {
         IpAddr::V4(_) => (ipv4::SRC, ipv4::DST),
         IpAddr::V6(_) => (ipv6::SRC, ipv6::DST),
     };
-    Filter::Any(vec![
-        Filter::Field(src, address.into()),
-        Filter::Field(dst, address.into()),
+    Test::Any(vec![
+        Test::Is(src, address.into()),
+        Test::Is(dst, address.into()),
     ])
 }
 

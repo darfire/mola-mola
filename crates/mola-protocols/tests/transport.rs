@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use common::*;
 use mola_core::*;
-use mola_protocols::{icmp, icmpv6, tcp, udp};
+use mola_protocols::{icmp, icmpv6, ipv4, tcp, udp};
 
 const V4: LinkType = LinkType::IPV4;
 const V6: LinkType = LinkType::IPV6;
@@ -86,16 +86,28 @@ fn udp_lengths() {
 
 #[test]
 fn port_filters_match_either_side() {
-    let passes = |filter, protocol, payload: &[u8]| passes(filter, V4, &v4(protocol, payload));
+    let passes = |stack, protocol, payload: &[u8]| passes(stack, V4, &v4(protocol, payload));
+    let udp = |port| {
+        Stack::new()
+            .layer(ipv4::IPV4)
+            .layer(udp::UDP)
+            .test(udp::port(port))
+    };
+    let tcp = |port| {
+        Stack::new()
+            .layer(ipv4::IPV4)
+            .layer(tcp::TCP)
+            .test(tcp::port(port))
+    };
     let datagram = datagram(50000, 55, 11, b"abc");
-    assert!(passes(udp::port(55), 17, &datagram));
-    assert!(passes(udp::port(50000), 17, &datagram));
-    assert!(!passes(udp::port(54), 17, &datagram));
-    assert!(!passes(tcp::port(55), 17, &datagram));
+    assert!(passes(udp(55), 17, &datagram));
+    assert!(passes(udp(50000), 17, &datagram));
+    assert!(!passes(udp(54), 17, &datagram));
+    assert!(!passes(tcp(55), 17, &datagram));
     let segment = segment(0x10, &[], b"abc");
-    assert!(passes(tcp::port(80), 6, &segment));
-    assert!(passes(tcp::port(0xc000), 6, &segment));
-    assert!(!passes(udp::port(80), 6, &segment));
+    assert!(passes(tcp(80), 6, &segment));
+    assert!(passes(tcp(0xc000), 6, &segment));
+    assert!(!passes(udp(80), 6, &segment));
 }
 
 #[test]
@@ -265,7 +277,9 @@ fn icmp_errors_quote_the_packet_at_fault() {
     assert_eq!(detail(5, 1, icmp::GATEWAY), Some(gateway.into()));
 
     // A filter does not look inside the quote.
-    assert!(!passes(udp::port(55), V4, &error(3, 3)));
+    let icmp = Stack::new().layer(ipv4::IPV4).layer(icmp::ICMP);
+    assert!(passes(icmp.clone(), V4, &error(3, 3)));
+    assert!(!passes(icmp.layer(ipv4::IPV4), V4, &error(3, 3)));
 }
 
 #[test]

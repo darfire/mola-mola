@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use mola_core::{
-    Carries, Connections, DissectError, EventId, FieldId, Filter, LayerContext, Layout, Next,
-    NextProtocol, OnLayer, PacketDissector, ProtocolId, Selector, decode, fields,
+    Carries, Connections, DissectError, EventId, FieldId, LayerContext, Layout, Next, NextProtocol,
+    OnLayer, PacketDissector, ProtocolId, Selector, Test, decode, fields,
 };
 
 use crate::{be16, checksum};
@@ -39,11 +39,11 @@ fields! {
 
 const HEADER: usize = 8;
 
-/// Matches datagrams from or to a port.
-pub fn port(port: u16) -> Filter {
-    Filter::Any(vec![
-        Filter::Field(SRC_PORT, port.into()),
-        Filter::Field(DST_PORT, port.into()),
+/// For a UDP step of a [`Stack`](mola_core::Stack): from or to a port.
+pub fn port(port: u16) -> Test {
+    Test::Any(vec![
+        Test::Is(SRC_PORT, port.into()),
+        Test::Is(DST_PORT, port.into()),
     ])
 }
 

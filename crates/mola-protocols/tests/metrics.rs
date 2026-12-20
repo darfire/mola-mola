@@ -141,8 +141,7 @@ fn workers_add_up_to_one() {
 #[test]
 fn the_distributor_counts_too() {
     let datas = traffic();
-    let port = |port: u16| Filter::Field(udp::DST_PORT, port.into());
-    let only_tcp = Filter::Not(Box::new(port(53).or(port(55))));
+    let only_tcp = [Stack::new().layer(ipv4::IPV4).layer(tcp::TCP)];
     let parallel = builder().parallel(2, flow_keys()).unwrap();
     let parallel = parallel.seed(1).distribute_only(only_tcp).unwrap();
     let metrics = parallel.metrics();

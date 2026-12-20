@@ -217,7 +217,7 @@ pub trait PacketDissector: Send + Sync {
     fn fields(&self) -> &'static [FieldId];
 
     /// The fields that tell the protocol's traffic apart, such as addresses or
-    /// ports. A [`Filter`](crate::Filter) can use them.
+    /// ports. Flow keys use them, and a [`Stack`](crate::Stack) can test them.
     ///
     /// They are located in every packet, so list only what is needed.
     fn keys(&self) -> &'static [FieldId] {

@@ -208,7 +208,8 @@ fn payloads_can_be_left_alone() {
     assert_eq!(count(Mola::new(registry())), 2);
     assert_eq!(count(Mola::new(registry()).stop_after([OUTER])), 1);
     // A filter sees no further either.
-    let inside = || Mola::new(registry()).filter(Filter::Field(LAST, b'o'.into()));
+    let stack = Stack::new().layer(OUTER).layer(INNER).with(LAST, b'o');
+    let inside = || Mola::new(registry()).filter([stack.clone()]);
     assert_eq!(count(inside()), 2);
     assert_eq!(count(inside().stop_after([OUTER])), 0);
 
@@ -251,7 +252,7 @@ fn nesting_is_bounded() {
 #[test]
 fn filters_can_use_keys_without_a_fixed_position() {
     let count = |data: &[u8]| {
-        let builder = mola().filter(Filter::Field(LAST, b'x'.into()));
+        let builder = mola().filter([Stack::new().layer(OUTER).layer(INNER).with(LAST, b'x')]);
         run_with(builder, Vec::new(), data).len()
     };
     assert_eq!(count(b"\x05\x06\x01>abx"), 3);
@@ -274,11 +275,22 @@ fn fields_of_another_protocol_are_not_read() {
 }
 
 #[test]
-fn a_filter_that_could_never_match_is_refused() {
-    let selector = Filter::Field(SELECTOR, 1u8.into());
-    let filter = Filter::Field(SOURCE, 5u8.into()).or(selector.not());
-    let refused = mola().filter(filter).build(Vec::new()).err();
-    assert_eq!(refused, Some(BuildError::NotAKey(SELECTOR)));
+fn filters_test_only_what_is_known_while_walking() {
+    let refused = |stack: Stack| mola().filter([stack]).build(Vec::new()).err();
+    let outer = || Stack::new().layer(OUTER);
+    // Fixed fields can be tested, keys or not.
+    assert_eq!(refused(outer().with(SELECTOR, 1u8)), None);
+    assert_eq!(refused(outer().layer(INNER).with(LAST, 1u8)), None);
+    // Others are only found when a callback asks.
+    let text = refused(outer().layer(INNER).with(TEXT, "a"));
+    assert_eq!(text, Some(BuildError::Untestable(TEXT)));
+    assert_eq!(
+        refused(outer().with(LAST, 1u8)),
+        Some(BuildError::NotOfStep(LAST))
+    );
+    let elsewhere = ProtocolId::new("elsewhere");
+    let unknown = refused(outer().layer(elsewhere));
+    assert_eq!(unknown, Some(BuildError::UnknownProtocol(elsewhere)));
 }
 
 /// Registers a protocol that has nothing but these tables.

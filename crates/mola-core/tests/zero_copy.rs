@@ -100,7 +100,7 @@ fn run(look: impl Fn(&Layer<'_>, &[u8]) + Copy + Send + Sync + 'static) -> usize
     let builder = || {
         Mola::new(registry.clone())
             // Looks at keys.
-            .filter(Filter::Field(BYTES, b"only".to_vec().into()))
+            .filter([Stack::new().layer(CHUNK).with(BYTES, b"only".to_vec())])
             .on(PACKET, move |count, event| {
                 let data = event.packet.data;
                 for layer in event.layers() {

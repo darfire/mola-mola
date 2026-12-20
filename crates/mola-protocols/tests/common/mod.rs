@@ -119,10 +119,10 @@ pub fn run(data: &[u8]) -> Vec<EventKind> {
     run_on(LinkType::ETHERNET, data)
 }
 
-/// Whether a packet passes a filter.
-pub fn passes(filter: Filter, link_type: LinkType, data: &[u8]) -> bool {
+/// Whether a packet passes a filter of one stack.
+pub fn passes(stack: Stack, link_type: LinkType, data: &[u8]) -> bool {
     let mut mola = Mola::new(mola_protocols::registry())
-        .filter(filter)
+        .filter([stack])
         .on(PACKET, |passed, _| *passed = true)
         .build(false)
         .unwrap();

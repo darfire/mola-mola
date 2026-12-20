@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use mola_core::*;
-use mola_protocols::{ethernet, registry, tcp, udp};
+use mola_protocols::{ethernet, ipv4, registry, tcp, udp};
 
 /// A made-up protocol: each byte is a message, `H` for hello or `B` for bye,
 /// after one byte that says who is talking.
@@ -136,7 +136,11 @@ fn protocols_report_their_own_events() {
 fn protocol_events_respect_the_filter() {
     let datas = [udp(1, &[1, b'H']), tcp(1, 0, 0x10, &[2, b'H', b'B'])];
     let mut mola = chat()
-        .filter(tcp::port(PORT))
+        .filter([Stack::new()
+            .layer(ethernet::ETHERNET)
+            .layer(ipv4::IPV4)
+            .layer(tcp::TCP)
+            .test(tcp::port(PORT))])
         .on(BYE, |log: &mut Log, event| {
             log.push(format!("bye {}", event.packet));
         })

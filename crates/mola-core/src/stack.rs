@@ -1,8 +1,5 @@
 //! Filters as stacks of layers: which protocols, in which order, with which values.
 
-// The engine takes these up in the next step.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::ops::RangeInclusive;
 
 use crate::{FieldId, ProtocolId, Value};
@@ -145,8 +142,8 @@ impl Stack {
         self.step(choice, Count::Repeat)
     }
 
-    /// The last step's layer must have this value. With alternatives, each of them
-    /// must.
+    /// The last step's layer must have this value. With alternatives, the field must
+    /// belong to one of them; layers of the others fail the test.
     pub fn with(self, field: FieldId, value: impl Into<Value<'static>>) -> Self {
         self.test(Test::Is(field, value.into()))
     }
@@ -166,8 +163,8 @@ impl Stack {
         self.test(Test::Not(field, value.into()))
     }
 
-    /// The last step's layer must pass this test. With alternatives, each of them
-    /// must.
+    /// The last step's layer must pass this test. With alternatives, as for
+    /// [`with`](Self::with).
     ///
     /// # Panics
     ///
@@ -187,12 +184,13 @@ impl Stack {
     }
 
     /// Every field that the stack tests, with the protocol of its step.
-    pub(crate) fn fields(&self) -> impl Iterator<Item = (ProtocolId, FieldId)> + '_ {
-        let steps = self.steps.iter().flat_map(|element| &element.choices);
-        steps.flat_map(|step| {
-            step.tests
-                .iter()
-                .flat_map(move |t| t.fields().map(move |f| (step.protocol, f)))
+    pub(crate) fn fields(&self) -> impl Iterator<Item = (Vec<ProtocolId>, FieldId)> + '_ {
+        self.steps.iter().flat_map(|element| {
+            let protocols: Vec<_> = element.choices.iter().map(|s| s.protocol).collect();
+            let tests = element.choices.iter().flat_map(|step| &step.tests);
+            tests
+                .flat_map(Test::fields)
+                .map(move |field| (protocols.clone(), field))
         })
     }
 
@@ -230,6 +228,8 @@ impl Stack {
         protocol: ProtocolId,
         read: &dyn Fn(FieldId) -> Option<Value<'v>>,
     ) -> u64 {
+        // Only fields of the layer's own protocol are there.
+        let own = |id: FieldId| id.is_of(protocol).then(|| read(id)).flatten();
         // Done, and more layers may follow: it stays done.
         let mut next = match self.end {
             false => positions & (1 << self.steps.len()),
@@ -242,7 +242,7 @@ impl Stack {
             let fits = element
                 .choices
                 .iter()
-                .any(|step| step.protocol == protocol && step.tests.iter().all(|t| t.holds(read)));
+                .any(|step| step.protocol == protocol && step.tests.iter().all(|t| t.holds(&own)));
             if fits {
                 next |= match element.count {
                     Count::Repeat => (1 << at) | (1 << (at + 1)),
@@ -251,6 +251,17 @@ impl Stack {
             }
         }
         self.closure(next)
+    }
+
+    /// Whether a layer of this protocol can come next.
+    fn takes(&self, positions: u64, protocol: ProtocolId) -> bool {
+        if self.done(positions) && !self.end {
+            return true;
+        }
+        let mut elements = self.steps.iter().enumerate();
+        elements.any(|(at, element)| {
+            positions & (1 << at) != 0 && element.choices.iter().any(|s| s.protocol == protocol)
+        })
     }
 
     fn done(&self, positions: u64) -> bool {
@@ -329,6 +340,12 @@ impl Matching {
                 *positions = stack.advance(*positions, protocol, read);
             }
         }
+    }
+
+    /// Whether any stack can take a layer of this protocol next.
+    pub(crate) fn could_take(&self, stacks: &[Stack], protocol: ProtocolId) -> bool {
+        let mut each = self.positions.iter().zip(stacks);
+        each.any(|(positions, stack)| stack.takes(*positions, protocol))
     }
 
     /// The answer, if more layers cannot change it.
@@ -579,7 +596,19 @@ mod tests {
                 Test::Is(DST, 1u16.into()),
             ]));
         let fields: Vec<_> = stack.fields().collect();
-        assert_eq!(fields, [(VLAN, ID), (UDP, SRC), (UDP, DST)]);
+        assert_eq!(
+            fields,
+            [(vec![VLAN], ID), (vec![UDP], SRC), (vec![UDP], DST)]
+        );
+        // With alternatives, the test is for the one that has the field.
+        let either = Stack::new().layer([IPV4, UDP]).with(DST, 53u16);
+        let read = |_: FieldId| Some(Value::Unsigned(53));
+        let mut matching = Matching::default();
+        for (protocol, passes) in [(UDP, true), (IPV4, false)] {
+            matching.start(std::slice::from_ref(&either));
+            matching.advance(std::slice::from_ref(&either), protocol, &read);
+            assert_eq!(matching.finish(std::slice::from_ref(&either)), passes);
+        }
         assert_eq!(stack.protocols().collect::<Vec<_>>(), [ETH, VLAN, UDP]);
     }
 }

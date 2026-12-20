@@ -109,13 +109,32 @@ fn numbers_between_lengths_and_types_are_invalid() {
 #[test]
 fn filters_match_addresses_and_vlans() {
     let data = frame(&[&[0x81, 0, 0, 7, 0x08, 0x06], ARP_REQUEST]);
-    let passes = |filter| passes(filter, LinkType::ETHERNET, &data);
-    for matching in [ethernet::address(SRC), ethernet::address(DST), vlan::id(7)] {
+    let passes = |stack| passes(stack, LinkType::ETHERNET, &data);
+    let ethernet = |test| Stack::new().layer(ethernet::ETHERNET).test(test);
+    let vlan = |id| {
+        Stack::new()
+            .layer(ethernet::ETHERNET)
+            .layer(vlan::VLAN)
+            .test(vlan::id(id))
+    };
+    for matching in [
+        ethernet(ethernet::address(SRC)),
+        ethernet(ethernet::address(DST)),
+        vlan(7),
+    ] {
         assert!(passes(matching));
     }
-    for other in [ethernet::address([9; 6]), vlan::id(8)] {
+    for other in [ethernet(ethernet::address([9; 6])), vlan(8)] {
         assert!(!passes(other));
     }
+    // Without a tag, a stack that wants one does not match.
+    let untagged = Stack::new().layer(ethernet::ETHERNET).layer(arp::ARP);
+    assert!(!passes(untagged.clone()));
+    let tagged = Stack::new()
+        .layer(ethernet::ETHERNET)
+        .maybe(vlan::VLAN)
+        .layer(arp::ARP);
+    assert!(passes(tagged));
 }
 
 #[test]
@@ -239,7 +258,14 @@ fn filters_look_into_the_new_link_types() {
     packet.extend([10, 0, 0, 1, 10, 0, 0, 2]);
     let mut captured = cooked(6, 0x0800, &packet).to_vec();
     captured.push((LinkType::BSD_NULL, [&[2, 0, 0, 0], &packet[..]].concat()));
-    let source = |last| Filter::Field(ipv4::SRC, std::net::IpAddr::from([10, 0, 0, last]).into());
+    let source = |last| {
+        let links = [sll::SLL, sll::v2::SLL2, loopback::LOOPBACK];
+        let address = std::net::IpAddr::from([10, 0, 0, last]);
+        Stack::new()
+            .layer(links)
+            .layer(ipv4::IPV4)
+            .with(ipv4::SRC, address)
+    };
     for (link, data) in captured {
         assert!(passes(source(1), link, &data));
         assert!(!passes(source(2), link, &data));

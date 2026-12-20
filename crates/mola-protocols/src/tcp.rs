@@ -4,10 +4,10 @@ use std::ops::Range;
 use std::time::Duration;
 
 use mola_core::{
-    Carries, Connections, DissectError, EventId, FieldId, FieldList, Filter, LayerContext, Layout,
-    Next, NextProtocol, OnLayer, OnStreamConflict, OnStreamData, OnStreamEnd, OnStreamGap,
+    Carries, Connections, DissectError, EventId, FieldId, FieldList, LayerContext, Layout, Next,
+    NextProtocol, OnLayer, OnStreamConflict, OnStreamData, OnStreamEnd, OnStreamGap,
     OnStreamOutOfOrder, OnStreamRetransmission, PacketDissector, ProtocolId, Require, Segment,
-    Selector, Signal, Value, decode, fields,
+    Selector, Signal, Test, Value, decode, fields,
 };
 
 use crate::{be16, checksum};
@@ -121,11 +121,11 @@ const SYN_BIT: u8 = 0x02;
 const RST_BIT: u8 = 0x04;
 const ACK_BIT: u8 = 0x10;
 
-/// Matches segments from or to a port.
-pub fn port(port: u16) -> Filter {
-    Filter::Any(vec![
-        Filter::Field(SRC_PORT, port.into()),
-        Filter::Field(DST_PORT, port.into()),
+/// For a TCP step of a [`Stack`](mola_core::Stack): from or to a port.
+pub fn port(port: u16) -> Test {
+    Test::Any(vec![
+        Test::Is(SRC_PORT, port.into()),
+        Test::Is(DST_PORT, port.into()),
     ])
 }
 

@@ -76,9 +76,9 @@ fn run<S>(mola: &mut Mola<S>, datas: &[Vec<u8>]) {
 }
 
 /// The numbers of the packets that pass a filter.
-fn passing(filter: Filter, datas: &[Vec<u8>]) -> Vec<u64> {
+fn passing(stacks: impl IntoIterator<Item = Stack>, datas: &[Vec<u8>]) -> Vec<u64> {
     let mut mola = Mola::new(registry())
-        .filter(filter)
+        .filter(stacks)
         .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number);
         })
@@ -143,31 +143,54 @@ fn filters_keep_matching_packets_only() {
             &[&[0, 12, 8, 0][..], &ipv4(17, 1, 0, &udp(1, 55, b""))].concat(),
         ),
     ];
-    let pass = |filter| passing(filter, &datas);
-    assert_eq!(pass(tcp::port(443)), [2, 3]);
-    let to_server = Filter::Field(tcp::DST_PORT, 443u16.into());
-    assert_eq!(pass(to_server), [3]);
-    assert_eq!(pass(tcp::port(443).or(udp::port(55))), [2, 3, 6]);
-    assert_eq!(pass(vlan::id(12).and(udp::port(55))), [6]);
-    assert_eq!(pass(vlan::id(13).and(udp::port(55))), [0u64; 0]);
-    // A packet without ports is not on port 443 either.
-    assert_eq!(pass(tcp::port(443).not()), [1, 4, 5, 6]);
+    let pass = |stacks: &[Stack]| passing(stacks.to_vec(), &datas);
+    let eth = || Stack::new().layer(ethernet::ETHERNET);
+    let tcp = || eth().layer(ipv4::IPV4).layer(tcp::TCP);
+    let udp = || eth().maybe(vlan::VLAN).layer(ipv4::IPV4).layer(udp::UDP);
+    assert_eq!(pass(&[tcp().test(tcp::port(443))]), [2, 3]);
+    assert_eq!(pass(&[tcp().with(tcp::DST_PORT, 443u16)]), [3]);
+    let either = [tcp().test(tcp::port(443)), udp().test(udp::port(55))];
+    assert_eq!(pass(&either), [2, 3, 6]);
+    let tagged = |id| eth().layer(vlan::VLAN).test(vlan::id(id)).layer(ipv4::IPV4);
+    assert_eq!(pass(&[tagged(12).layer(udp::UDP).test(udp::port(55))]), [6]);
+    assert_eq!(pass(&[tagged(13)]), [0u64; 0]);
+    // Everything but port 443: what each stack allows.
+    let not_443 = tcp()
+        .without(tcp::SRC_PORT, 443u16)
+        .without(tcp::DST_PORT, 443u16);
+    assert_eq!(
+        pass(&[eth().layer(arp::ARP), not_443.clone(), udp()]),
+        [1, 4, 5, 6]
+    );
     let address = ip::address(IpAddr::from(A));
-    assert_eq!(pass(address.clone().and(tcp::port(443).not())), [4, 5, 6]);
-    assert_eq!(pass(address.not()), [1]);
+    let from_a = eth().maybe(vlan::VLAN).layer(ipv4::IPV4).test(address);
+    assert_eq!(pass(&[from_a]), [2, 3, 4, 5, 6]);
+    assert_eq!(pass(&[]), [0u64; 0], "no stack, no packet");
 }
 
 #[test]
-fn filters_look_into_tunnels() {
+fn filters_tell_tunnels_apart() {
     let inner = over_ip(6, &tcp(50000, 443, 0, 0x10, b""));
     let mut tunneled = vec![8, 0, 0, 0, 0, 0, 7, 0];
     tunneled.extend(&inner);
     let datas = [over_ip(17, &udp(9999, 4789, &tunneled)), inner];
-    assert_eq!(passing(tcp::port(443), &datas), [1, 2]);
-    assert_eq!(passing(tcp::port(443).not(), &datas), [0u64; 0]);
+    let ip = || Stack::new().layer(ethernet::ETHERNET).layer(ipv4::IPV4);
+    let outer = ip().layer(tcp::TCP).test(tcp::port(443));
+    let vxlan = ip()
+        .layer(udp::UDP)
+        .with(udp::DST_PORT, 4789u16)
+        .layer(vxlan::VXLAN);
+    let tunneled = vxlan
+        .layer(ethernet::ETHERNET)
+        .layer(ipv4::IPV4)
+        .layer(tcp::TCP);
+    let tunneled = tunneled.test(tcp::port(443));
+    assert_eq!(passing([outer.clone()], &datas), [2]);
+    assert_eq!(passing([tunneled.clone()], &datas), [1]);
+    assert_eq!(passing([outer, tunneled.clone()], &datas), [1, 2]);
     // Layers found before the filter was decided are still reported, in order.
     let mut mola = Mola::new(registry())
-        .filter(tcp::port(443))
+        .filter([tunneled])
         .on(udp::LAYER, |log: &mut Vec<&str>, _| log.push("udp"))
         .on(ethernet::LAYER, |log, _| log.push("ethernet"))
         .on(vxlan::LAYER, |log, _| log.push("vxlan"))
@@ -200,13 +223,15 @@ fn fragmented() -> Vec<Vec<u8>> {
 #[test]
 fn fragments_are_judged_once_whole() {
     let datas = fragmented();
-    assert_eq!(passing(udp::port(55), &datas), [3]);
-    assert_eq!(passing(udp::port(55).not(), &datas), [6]);
+    let ip = || Stack::new().layer(ethernet::ETHERNET).layer(ipv4::IPV4);
+    let udp = || ip().layer(udp::UDP);
+    assert_eq!(passing([udp().test(udp::port(55))], &datas), [3]);
+    assert_eq!(passing([udp().without(udp::DST_PORT, 55u16)], &datas), [6]);
     // Addresses are in every fragment.
     let address = ip::address(IpAddr::from(A));
-    assert_eq!(passing(address, &datas), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(passing([ip().test(address)], &datas), [1, 2, 3, 4, 5, 6]);
     let mut mola = Mola::new(registry())
-        .filter(udp::port(55))
+        .filter([udp().test(udp::port(55))])
         .on(ipv4::LAYER, |log: &mut Vec<String>, layer| {
             log.push(format!("{} ip", layer.packet));
         })
@@ -256,7 +281,11 @@ fn a_match_outside_a_tunnel_does_not_wait_for_what_is_inside() {
     let mut tunneled = vec![8, 0, 0, 0, 0, 0, 7, 0];
     tunneled.extend(ethernet(0x0800, &ipv4(17, 1, 0x2000, &udp(1, 55, b""))));
     let datas = [over_ip(17, &udp(9999, 4789, &tunneled))];
-    assert_eq!(passing(udp::port(4789), &datas), [1]);
+    let outer = Stack::new()
+        .layer(ethernet::ETHERNET)
+        .layer(ipv4::IPV4)
+        .layer(udp::UDP);
+    assert_eq!(passing([outer.test(udp::port(4789))], &datas), [1]);
 }
 
 /// How often the dissector below ran.
@@ -308,7 +337,11 @@ fn only_needed_layers_are_parsed() {
     assert_eq!(parsed(mola().on(arp::LAYER, count)), (0, 1));
     assert_eq!(parsed(mola().on(ipv4::LAYER, count)), (0, 1));
     assert_eq!(parsed(mola().on(CONNECTION_START, |_, _| {})), (0, 0));
-    let filtered = mola().filter(tcp::port(1)).on(PACKET, packets);
+    let tcp = Stack::new()
+        .layer(ethernet::ETHERNET)
+        .layer(ipv4::IPV4)
+        .layer(tcp::TCP);
+    let filtered = mola().filter([tcp.test(tcp::port(1))]).on(PACKET, packets);
     assert_eq!(parsed(filtered), (0, 0));
     let counted = mola().on(OnLayer::new(COUNTED), count);
     assert_eq!(parsed(counted), (1, 1));
@@ -377,8 +410,12 @@ fn filtered_packets_never_join_a_connection() {
         over_ip(6, &tcp(50000, 80, 0, 0x10, b"no")),
         over_ip(6, &tcp(50000, 443, 0, 0x10, b"yes")),
     ];
+    let tcp = Stack::new()
+        .layer(ethernet::ETHERNET)
+        .layer(ipv4::IPV4)
+        .layer(tcp::TCP);
     let mut mola = Mola::new(registry())
-        .filter(tcp::port(443))
+        .filter([tcp.test(tcp::port(443))])
         .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
             bytes.extend(&*data.bytes);
         })
@@ -417,13 +454,21 @@ fn mistakes_are_found_when_building() {
         error(mola().on(OnLayer::new(OTHER), |_, _| {})),
         Some(BuildError::UnknownProtocol(OTHER))
     );
+    let filter = |stack: Stack| mola().filter([stack]);
+    let other = Stack::new().layer(OTHER).with(FIELD, 1u8);
     assert_eq!(
-        error(mola().filter(Filter::Field(FIELD, 1u8.into()))),
-        Some(BuildError::UnknownField(FIELD))
+        error(filter(other)),
+        Some(BuildError::UnknownProtocol(OTHER))
     );
-    let window = Filter::Field(tcp::WINDOW, 1u8.into());
-    assert_eq!(
-        error(mola().filter(window.not())),
-        Some(BuildError::NotAKey(tcp::WINDOW))
-    );
+    let tcp = || {
+        Stack::new()
+            .layer(ethernet::ETHERNET)
+            .layer(ipv4::IPV4)
+            .layer(tcp::TCP)
+    };
+    assert_eq!(error(filter(tcp().with(tcp::WINDOW, 1u8))), None);
+    let mss = filter(tcp().with(tcp::MSS, 1u8));
+    assert_eq!(error(mss), Some(BuildError::Untestable(tcp::MSS)));
+    let wrong = filter(tcp().with(udp::DST_PORT, 1u8));
+    assert_eq!(error(wrong), Some(BuildError::NotOfStep(udp::DST_PORT)));
 }

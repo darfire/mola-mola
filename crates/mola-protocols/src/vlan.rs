@@ -1,8 +1,8 @@
 //! IEEE 802.1Q VLAN tags, including stacked ones.
 
 use mola_core::{
-    Carries, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next, NextProtocol,
-    OnLayer, PacketDissector, ProtocolId, decode, fields,
+    Carries, DissectError, FieldId, FieldList, LayerContext, Layout, Next, NextProtocol, OnLayer,
+    PacketDissector, ProtocolId, Test, decode, fields,
 };
 
 use crate::{ethernet, names};
@@ -29,9 +29,9 @@ fields! {
     pub const LENGTH = FieldId::new(VLAN, "length", decode::unsigned);
 }
 
-/// Matches traffic in a VLAN. With stacked tags, any of them will do.
-pub fn id(id: u16) -> Filter {
-    Filter::Field(ID, id.into())
+/// For a VLAN step of a [`Stack`](mola_core::Stack): in this VLAN.
+pub fn id(id: u16) -> Test {
+    Test::Is(ID, id.into())
 }
 
 /// The VLAN dissector.

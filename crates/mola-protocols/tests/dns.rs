@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use common::*;
 use mola_core::*;
 use mola_protocols::dns::{self, Section};
-use mola_protocols::{registry, udp};
+use mola_protocols::{ipv4, registry, udp};
 
 fn name(text: &str) -> Vec<u8> {
     let mut data = Vec::new();
@@ -392,6 +392,10 @@ fn broken_messages() {
     torture(LinkType::IPV4, &full);
     let events = run_on(LinkType::IPV4, &datagram(false, &query("a")[..11]));
     assert_eq!(layers(&events)[2].error, Some(DissectError::Truncated));
-    let passed = passes(udp::port(53), LinkType::IPV4, &full);
+    let dns = Stack::new()
+        .layer(ipv4::IPV4)
+        .layer(udp::UDP)
+        .test(udp::port(53));
+    let passed = passes(dns, LinkType::IPV4, &full);
     assert!(passed);
 }

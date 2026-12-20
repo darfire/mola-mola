@@ -30,19 +30,6 @@ impl<'a> Keys<'a> {
     pub fn get(&self, id: FieldId) -> Option<Value<'a>> {
         self.0.iter().rev().find(|k| k.id == id).map(Key::value)
     }
-
-    /// Whether any layer has this value for the field, or `None` if the field
-    /// has not been seen.
-    pub fn include(&self, id: FieldId, value: &Value<'_>) -> Option<bool> {
-        let mut result = None;
-        for key in self.0.iter().filter(|k| k.id == id) {
-            if key.value() == *value {
-                return Some(true);
-            }
-            result = Some(false);
-        }
-        result
-    }
 }
 
 /// Where a key is: little enough to copy for every packet. The [`Field`] is only

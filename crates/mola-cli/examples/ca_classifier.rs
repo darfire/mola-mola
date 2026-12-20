@@ -13,11 +13,14 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use mola_core::{
-    BuildError, CONNECTION_END, ConnectionId, Mola, Notice, Origin, Parallel, ProtocolEvent, Value,
+    BuildError, CONNECTION_END, ConnectionId, Mola, Notice, Origin, Parallel, ProtocolEvent, Stack,
+    Value,
 };
 use mola_io::ChunkReader;
 use mola_protocols::x509::{Certificate, Name};
-use mola_protocols::{flow_keys, registry, tcp, tls};
+use mola_protocols::{
+    ethernet, flow_keys, ipv4, ipv6, ipv6_ext, loopback, registry, sll, tcp, tls, vlan,
+};
 
 /// What each worker finds.
 #[derive(Default)]
@@ -57,7 +60,7 @@ fn main() -> ExitCode {
 
 fn classifier(workers: usize) -> Result<Parallel<Found>, BuildError> {
     Mola::new(registry())
-        .filter(tcp::port(443))
+        .filter([https()])
         .on(tls::CLIENT_HELLO, |found: &mut Found, hello| {
             if let Some(id) = hello.connection_id() {
                 let name = hello.value(tls::SERVER_NAME);
@@ -83,7 +86,25 @@ fn classifier(workers: usize) -> Result<Parallel<Found>, BuildError> {
         // Both sides of a connection go to the same worker. Other packets go to
         // none.
         .parallel(workers, flow_keys())?
-        .distribute_only(tcp::port(443))
+        .distribute_only([https()])
+}
+
+/// TCP on port 443, over whatever link the capture has.
+fn https() -> Stack {
+    let links = [
+        ethernet::ETHERNET,
+        sll::SLL,
+        sll::v2::SLL2,
+        loopback::LOOPBACK,
+    ];
+    let extensions = [ipv6_ext::IPV6_OPTIONS, ipv6_ext::IPV6_ROUTING];
+    Stack::new()
+        .maybe(links)
+        .repeat(vlan::VLAN)
+        .layer([ipv4::IPV4, ipv6::IPV6])
+        .repeat(extensions)
+        .layer(tcp::TCP)
+        .test(tcp::port(443))
 }
 
 /// The server's address, if this is from the server.

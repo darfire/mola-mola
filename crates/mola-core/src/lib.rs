@@ -13,7 +13,6 @@ pub mod decode;
 mod dissect;
 mod event;
 mod events;
-mod filter;
 mod hash;
 mod id;
 mod keys;
@@ -51,7 +50,6 @@ pub use events::{
     OnStreamRetransmission, PACKET, PANICKED, ProtocolEvent, STREAM_UNRECOGNIZED, UNDISSECTED,
     Undissected, global,
 };
-pub use filter::Filter;
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
 pub use keys::Keys;
 pub use mola::{Builder, Layers, MAX_LAYERS, Mola, PacketEvent};

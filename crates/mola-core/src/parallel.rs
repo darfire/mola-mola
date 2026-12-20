@@ -12,14 +12,15 @@ use std::time::Duration;
 use crate::capture::{Pulled, pull};
 use crate::event::FieldSource;
 use crate::keys::Key;
-use crate::mola::{Live, Setup, recycle};
+use crate::mola::{Live, Setup, layer_value, recycle};
 use crate::panics;
-use crate::plan::{Ahead, Fixed, Needs, Plan};
+use crate::plan::{Needs, Plan};
+use crate::stack::Matching;
 use crate::stats::{Board, Metrics};
 use crate::{
-    BuildError, Capture, CaptureRun, Field, FieldId, Filter, Fragment, FragmentKey, Keys, Layer,
+    BuildError, Capture, CaptureRun, Field, FieldId, Fragment, FragmentKey, Keys, Layer,
     LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext,
-    ProtocolId, Registry, Selector, Timestamp, Value,
+    ProtocolId, Registry, Selector, Stack, Timestamp, Value,
 };
 
 /// Which fields decide the worker that a packet goes to. Packets with the same
@@ -299,6 +300,7 @@ struct Program {
     /// The same key by position in the stack, for walked packets.
     protocols: Vec<ProtocolId>,
     /// Where they start, for the fast path.
+    #[allow(dead_code)] // For filters at fixed offsets, next.
     starts: Vec<usize>,
     checks: Vec<(usize, FieldId, u64)>,
     parts: Vec<(usize, Part)>,
@@ -660,8 +662,6 @@ pub struct Parallel<S> {
 /// Which packets to distribute at all.
 struct Only {
     plan: Plan,
-    /// The filter at the fixed offsets of each stack key.
-    fixed: Vec<Option<Fixed>>,
 }
 
 /// Packets handed to a worker at once.
@@ -807,7 +807,11 @@ impl<S> Parallel<S> {
     /// cannot be judged are let through, so use both filters if that matters.
     /// Packets with malformed lengths can be judged differently too, as stack keys
     /// do not check those.
-    pub fn distribute_only(mut self, filter: Filter) -> Result<Self, BuildError> {
+    pub fn distribute_only(
+        mut self,
+        stacks: impl IntoIterator<Item = Stack>,
+    ) -> Result<Self, BuildError> {
+        let stacks: Vec<_> = stacks.into_iter().collect();
         let registry = &self.setup.registry;
         let stops = registry.entries().iter().zip(&self.setup.plan.stop);
         let needs = Needs {
@@ -817,17 +821,8 @@ impl<S> Parallel<S> {
                 .collect(),
             ..Needs::default()
         };
-        let plan = Plan::new(registry, Some(&filter), &needs)?;
-        let fixed = |program: &Program| {
-            let layers = program.protocols.iter().zip(&program.starts);
-            let stack: Option<Vec<_>> = layers
-                .map(|(protocol, start)| Some((registry.index(*protocol)?, *start)))
-                .collect();
-            plan.fixed(registry, &stack?)
-        };
-        let fixed = self.programs.iter().map(|p| p.as_ref().and_then(fixed));
-        let fixed = fixed.collect();
-        self.only = Some(Only { plan, fixed });
+        let plan = Plan::new(registry, Some(&stacks), &needs)?;
+        self.only = Some(Only { plan });
         Ok(self)
     }
 
@@ -1317,6 +1312,8 @@ struct Distributor<'r, H> {
     /// Whether some key needs the walk to go on as far as the packet does.
     unbounded: bool,
     keys_found: Vec<Field<'static>>,
+    /// How far the filter's stacks got in the packet.
+    matching: Matching,
     layers: Vec<(ProtocolId, usize)>,
     selectors: Vec<Selector>,
     custom: Vec<(KeyBuilder, bool)>,
@@ -1373,6 +1370,7 @@ impl<'r, H> Distributor<'r, H> {
             deepest,
             unbounded,
             keys_found: Vec::new(),
+            matching: Matching::default(),
             layers: Vec::new(),
             selectors: Vec::new(),
             custom: Vec::new(),
@@ -1401,19 +1399,15 @@ impl<'r, H> Distributor<'r, H> {
             self.now = Some(self.now.map_or(time, |now| now.max(time)));
         }
         if self.fast {
-            for (i, program) in self.programs.iter().enumerate() {
+            for program in self.programs {
                 let Some(program) = program else {
                     break;
                 };
                 match program.run(packet) {
                     Fast::Match => {
-                        if let Some(only) = self.only {
-                            let fixed = only.fixed[i].as_ref();
-                            match fixed.and_then(|f| f.decide(packet.data)) {
-                                Some(true) => {}
-                                Some(false) => return To::Nowhere,
-                                None => break,
-                            }
+                        // A filter takes the walk.
+                        if self.only.is_some() {
+                            break;
                         }
                         let mut builder = KeyBuilder::new(self.seed);
                         program.read(packet.data, &mut builder);
@@ -1549,6 +1543,8 @@ impl<'r, H> Distributor<'r, H> {
         // Whether the packet passes, once known, and whether it ends too early to
         // tell from what is there.
         let mut passes = self.only.is_none().then_some(true);
+        let stacks = self.only.map_or(&[][..], |only| only.plan.stacks());
+        self.matching.start(stacks);
         let mut cut = false;
         for _ in 0..MAX_LAYERS {
             if range.is_empty() {
@@ -1567,16 +1563,15 @@ impl<'r, H> Distributor<'r, H> {
             let Some(index) = found else {
                 break;
             };
-            if let (None, Some(only)) = (passes, self.only) {
-                passes = only.plan.passes(&keys, parent, Ahead::From(index));
-                if passes == Some(false) {
-                    break;
-                }
+            let protocol = self.registry.entries()[index].protocol;
+            if passes.is_none() && !self.matching.could_take(stacks, protocol) {
+                passes = Some(false);
+                break;
             }
             parent = Some(index);
             let entry = &self.registry.entries()[index];
-            let protocol = entry.protocol;
             self.layers.push((protocol, range.start));
+            let own_keys = keys.0.len();
             for id in entry.keys {
                 if let Some(position) = id.position() {
                     keys.0
@@ -1609,6 +1604,12 @@ impl<'r, H> Distributor<'r, H> {
                 events: &mut Vec::new(),
             };
             let result = entry.dissector.parse_frame(layer_data, &mut context);
+            if passes.is_none() {
+                let own = &keys.0[own_keys..];
+                let read = |id: FieldId| layer_value(id, layer_data, own);
+                self.matching.advance(stacks, protocol, &read);
+                passes = self.matching.decided(stacks);
+            }
             if !self.custom.is_empty() {
                 let layer = Layer {
                     protocol,
@@ -1655,7 +1656,7 @@ impl<'r, H> Distributor<'r, H> {
             if let (None, Some(only)) = (passes, self.only) {
                 if only.plan.stop[index] {
                     // The filter sees no further.
-                    passes = only.plan.passes(&keys, None, Ahead::Nothing);
+                    passes = Some(self.matching.finish(stacks));
                 }
             }
             if layer_data.get(payload.clone()).is_none() {
@@ -1667,17 +1668,20 @@ impl<'r, H> Distributor<'r, H> {
             }
             range = range.start + payload.start..range.start + payload.end;
         }
-        if let (None, Some(only)) = (passes, self.only) {
-            let ahead = match (&seen, parent) {
-                (Seen::Later(_), Some(last)) => {
+        if passes.is_none() {
+            passes = match (&seen, parent) {
+                // What the whole payload starts with, if selectors say, must fit.
+                (Seen::Later(_), Some(_)) => {
                     let next = self.registry.bound(&self.selectors);
-                    next.map_or(Ahead::After(last), Ahead::From)
+                    let entries = self.registry.entries();
+                    let fits =
+                        |next: usize| self.matching.could_take(stacks, entries[next].protocol);
+                    next.filter(|next| !fits(*next)).map(|_| false)
                 }
                 // The rest may be in the other pieces.
-                (Seen::First(_), Some(last)) if cut => Ahead::After(last),
-                _ => Ahead::Nothing,
+                (Seen::First(_), Some(_)) if cut => None,
+                _ => Some(self.matching.finish(stacks)),
             };
-            passes = only.plan.passes(&keys, parent, ahead);
         }
         let builder = match passes {
             Some(false) => None,
