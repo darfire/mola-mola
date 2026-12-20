@@ -7,6 +7,10 @@
 //! name of the server. With the connection's secrets, everything else can be read too: see
 //! `Quic::with_keys`.
 //!
+//! What the streams carry is up to the application, as for TLS: callbacks for
+//! `tls::DECRYPTED` can ask for a protocol that reads all of them, such as HTTP/3, and those for
+//! `STREAM_START` for one that reads a single one.
+//!
 //! Packets with short headers do not say whose they are. They count to the connection
 //! between the same addresses and ports, so one that moves to others is not followed.
 
@@ -28,7 +32,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use mola_core::{
-    Direction, DissectError, EventId, FieldId, FieldList, Probe, ProtocolId, StreamContext,
+    Direction, DissectError, EventId, FieldId, FieldList, Form, Probe, ProtocolId, StreamContext,
     StreamDissector, StreamProtocol, Value, decode, fields,
 };
 
@@ -106,6 +110,7 @@ const EVENTS: &[EventId] = &[
 /// Events of TLS that it also has.
 #[cfg(feature = "decrypt")]
 const SHARED: &[EventId] = &[
+    tls::DECRYPTED,
     tls::CLIENT_HELLO,
     tls::SERVER_HELLO,
     tls::ENCRYPTED_EXTENSIONS,
@@ -212,7 +217,7 @@ fn packet_type(header: &[u8], range: Range<usize>) -> Value<'_> {
 }
 
 /// A number whose first two bits say how long it is.
-fn number(data: &[u8], range: Range<usize>) -> Value<'_> {
+pub(crate) fn number(data: &[u8], range: Range<usize>) -> Value<'_> {
     match varint(&data[..range.end], &mut { range.start }) {
         Some(number) => number.into(),
         None => decode::bytes(data, range),
@@ -242,7 +247,7 @@ fn stream_number(number: u64) -> [u8; 8] {
 }
 
 /// Reads a number whose first two bits say how long it is.
-fn varint(data: &[u8], at: &mut usize) -> Option<u64> {
+pub(crate) fn varint(data: &[u8], at: &mut usize) -> Option<u64> {
     let first = *data.get(*at)?;
     let len = 1 << (first >> 6);
     let bytes = data.get(*at..*at + len)?;
@@ -349,7 +354,7 @@ impl Quic {
     ///
     /// Then there are events about the rest of the handshake, such as
     /// [`CERTIFICATE`](crate::tls::CERTIFICATE), and about streams, such as
-    /// [`STREAM_DATA`]. Only what is of use for the registered ones is decrypted.
+    /// [`STREAM_DATA`]. [`DECRYPTED`](crate::tls::DECRYPTED) comes before the first of those. Only what is of use for the registered ones is decrypted.
     ///
     /// The start of the connection must have been seen. Secrets can come a little later than
     /// what they are for: the first packets of each side are kept, within
@@ -395,8 +400,8 @@ impl StreamProtocol for Quic {
         true
     }
 
-    fn datagrams(&self) -> bool {
-        true
+    fn form(&self) -> Form {
+        Form::Datagrams
     }
 
     fn probe(&self, data: &[u8]) -> Probe {

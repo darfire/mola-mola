@@ -14,7 +14,7 @@ use super::{CLOSE, Header, Kind, RESET, STOP_SENDING, STREAM_END, STREAM_LOST, S
 use crate::keys::{KeySource, SecretKind};
 use crate::tls::cipher::Suite;
 use crate::tls::{
-    self, CERTIFICATE, CERTIFICATES, CLIENT, CLIENT_HELLO, ENCRYPTED_EXTENSIONS,
+    self, CERTIFICATE, CERTIFICATES, CLIENT, CLIENT_HELLO, DECRYPTED, ENCRYPTED_EXTENSIONS,
     ENCRYPTED_EXTENSIONS_MESSAGE, KEYS_MISSING, MESSAGE_HEADER, RETRY_RANDOM, SERVER, SERVER_HELLO,
 };
 
@@ -65,17 +65,23 @@ struct Needs {
     handshake: bool,
     /// What comes after that.
     data: bool,
+    /// Whether that is only for who reads all streams together.
+    together: bool,
 }
 
 impl Needs {
     fn new(has_keys: bool, context: &StreamContext<'_>) -> Self {
         let any = |events: &[EventId]| events.iter().any(|event| context.wants(*event));
+        let streams = context.wants_opened(STREAM_START)
+            || any(&[STREAM_END, STREAM_LOST, RESET, STOP_SENDING, CLOSE]);
+        let inside = context.wants(DECRYPTED);
+        // What is inside is known from the handshake.
+        let handshake = any(&[CERTIFICATE, ENCRYPTED_EXTENSIONS, KEYS_MISSING, CLOSE]);
         Self {
             hellos: any(&[CLIENT_HELLO, SERVER_HELLO, CLOSE]),
-            handshake: has_keys && any(&[CERTIFICATE, ENCRYPTED_EXTENSIONS, KEYS_MISSING, CLOSE]),
-            data: has_keys
-                && (context.wants_opened(STREAM_START)
-                    || any(&[STREAM_END, STREAM_LOST, RESET, STOP_SENDING, CLOSE])),
+            handshake: has_keys && (handshake || inside),
+            data: has_keys && (streams || inside),
+            together: !streams,
         }
     }
 
@@ -116,8 +122,13 @@ struct State {
     /// What to find the secrets with.
     random: Option<[u8; 32]>,
     suite: Option<Suite>,
-    /// The client's hello, to say whose secrets are missing, until that is known.
+    /// The client's hello, to say whose secrets are missing or what is inside, until that is
+    /// known.
     hello: Vec<u8>,
+    /// The message with the protocol that the server chose, for the same.
+    choice: Vec<u8>,
+    /// Whether the application was told that there is something to read.
+    opened: bool,
     missing: bool,
     /// Whether the client went on to data, so that it has all of the handshake.
     confirmed: bool,
@@ -242,7 +253,10 @@ impl Session {
             let handshake = sides.iter().all(|side| side.finished)
                 || state.confirmed && sides.iter().all(|side| side.waiting.is_empty());
             match needs {
-                Needs { data: true, .. } => sides.iter().all(|side| side.off),
+                Needs { data: true, .. } => {
+                    let unread = state.opened && needs.together && !context.wants_streams();
+                    unread && handshake || sides.iter().all(|side| side.off)
+                }
                 Needs {
                     handshake: true, ..
                 } => handshake || sides.iter().all(|side| side.off),
@@ -380,6 +394,8 @@ impl Session {
                     random: None,
                     suite: None,
                     hello: Vec::new(),
+                    choice: Vec::new(),
+                    opened: false,
                     missing: false,
                     confirmed: false,
                     established: false,
@@ -575,9 +591,44 @@ impl State {
         good
     }
 
+    /// Forgets the client's hello, unless it is still needed to say what is inside.
     fn forget_hello(&mut self, context: &mut StreamContext<'_>) {
+        if !self.opened && context.wants(DECRYPTED) {
+            return;
+        }
+        let choice = std::mem::take(&mut self.choice);
+        self.held.give_back(choice.len(), context);
         let hello = std::mem::take(&mut self.hello);
         self.held.give_back(hello.len(), context);
+    }
+
+    /// Says that there is something to read from now on.
+    fn open(&mut self, context: &mut StreamContext<'_>) {
+        self.opened = true;
+        if !context.wants(DECRYPTED) {
+            return;
+        }
+        if self.choice.is_empty() {
+            // The server's message is late. But it can only accept what was offered.
+            let only = tls::only_offer(&self.hello).filter(|protocol| protocol.len() < 200);
+            if let Some(protocol) = only {
+                let len = protocol.len() as u8;
+                let mut choice = [ENCRYPTED_EXTENSIONS_MESSAGE, 0, 0, len + 9, 0, len + 7].to_vec();
+                choice.extend([0, 16, 0, len + 3, 0, len + 1, len]);
+                choice.extend(protocol);
+                if self.held.take(choice.len(), context) {
+                    self.choice = choice;
+                }
+            }
+        }
+        context.unselect();
+        context.forget();
+        if context.remember(&self.hello, 0..0) {
+            context.remember(&self.choice, 0..0);
+        }
+        context.open_streams(DECRYPTED);
+        context.forget();
+        self.forget_hello(context);
     }
 
     /// Goes through the frames of a packet. `place` is where that is in the datagram.
@@ -611,6 +662,9 @@ impl State {
                 Frame::Other | Frame::Crypto { .. } => {}
                 _ if level != Level::Data => {}
                 frame => {
+                    if !self.opened {
+                        self.open(context);
+                    }
                     let is_client = at == self.client;
                     let streams = &mut self.streams;
                     streams.frame(at, is_client, frame, bytes, &place, &mut self.held, context);
@@ -671,7 +725,8 @@ impl State {
                     self.client_hello = true;
                     self.random = random.and_then(|random| random.try_into().ok());
                     context.event_about(CLIENT_HELLO, message, place.clone());
-                    if context.wants(KEYS_MISSING) && !self.missing {
+                    let inside = context.wants(DECRYPTED) && !self.opened;
+                    if inside || context.wants(KEYS_MISSING) && !self.missing {
                         self.held.give_back(self.hello.len(), context);
                         self.hello.clear();
                         if self.held.take(message.len(), context) {
@@ -693,6 +748,10 @@ impl State {
                 }
                 (1, _, ENCRYPTED_EXTENSIONS_MESSAGE) => {
                     context.event_about(ENCRYPTED_EXTENSIONS, message, place.clone());
+                    let inside = context.wants(DECRYPTED) && !self.opened;
+                    if inside && self.choice.is_empty() && self.held.take(len, context) {
+                        self.choice = message.to_vec();
+                    }
                 }
                 (1, _, CERTIFICATES) => context.event_about(CERTIFICATE, message, place.clone()),
                 (1, _, FINISHED) => self.sides[at].finished = true,

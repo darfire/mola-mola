@@ -4,8 +4,8 @@ use std::sync::Arc;
 use crate::hash::FastMap;
 use crate::panics::{CaughtPacket, CaughtStream};
 use crate::{
-    Carries, EventId, FieldId, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Selector,
-    StreamProtocol,
+    Carries, EventId, FieldId, Form, PacketDissector, Probe, ProbeContext, Probes, ProtocolId,
+    Selector, StreamProtocol,
 };
 
 /// The dissectors an engine can use, and how to choose between them.
@@ -293,13 +293,13 @@ impl Registry {
     }
 
     /// The stream protocol that selectors lead to, as an index into
-    /// [`streams`](Self::streams): one that reads datagrams, or one that does not.
-    pub(crate) fn bound_stream(&self, selectors: &[Selector], datagrams: bool) -> Option<usize> {
+    /// [`streams`](Self::streams): one that reads this form.
+    pub(crate) fn bound_stream(&self, selectors: &[Selector], form: Form) -> Option<usize> {
         selectors.iter().find_map(|selector| {
             let protocol = self.bindings.get(selector)?;
             self.streams
                 .iter()
-                .position(|d| d.protocol() == *protocol && d.datagrams() == datagrams)
+                .position(|d| d.protocol() == *protocol && d.form() == form)
         })
     }
 

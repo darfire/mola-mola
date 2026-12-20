@@ -57,6 +57,9 @@ pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
 /// was missed. It has the fields of [`CLIENT_HELLO`], except that [`ALPN`] is the
 /// server's choice, if it made one.
 ///
+/// QUIC has this event too, and its streams are then read together: see
+/// [`quic`](crate::quic).
+///
 /// Its callbacks say how to read what is inside; see
 /// [`Notice::read_as`](mola_core::Notice::read_as):
 ///
@@ -797,6 +800,25 @@ pub(crate) fn chosen_suite(message: &[u8]) -> Option<u16> {
     let mut reader = Reader::new(message, MESSAGE_HEADER + 34);
     reader.part(1)?;
     reader.take(2).map(|range| be16(message, range.start))
+}
+
+/// The application protocol that a client hello offers, if it is only one.
+#[cfg(feature = "decrypt")]
+pub(crate) fn only_offer(message: &[u8]) -> Option<&[u8]> {
+    let mut reader = Reader::new(message, MESSAGE_HEADER + 34);
+    reader.part(1)?;
+    reader.part(2)?;
+    reader.part(1)?;
+    let mut extensions = reader.part(2)?;
+    loop {
+        let kind = extensions.number(2)?;
+        let mut body = extensions.part(2)?;
+        if kind == PROTOCOLS {
+            let mut offers = body.part(2)?;
+            let first = offers.part(1)?.rest();
+            return offers.part(1).is_none().then(|| &message[first]);
+        }
+    }
 }
 
 /// The version that a server hello chooses in its extensions, as TLS 1.3 does.

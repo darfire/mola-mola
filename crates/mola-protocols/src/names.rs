@@ -698,6 +698,31 @@ pub(crate) const HTTP2_ERRORS: Names = Names::new(&[
     (13, "HTTP_1_1_REQUIRED"),
 ]);
 
+/// Kinds of HTTP/3 frames.
+#[cfg(feature = "decrypt")]
+pub(crate) const HTTP3_FRAMES: Names = Names::new(&[
+    (0, "DATA"),
+    (1, "HEADERS"),
+    (3, "CANCEL_PUSH"),
+    (4, "SETTINGS"),
+    (5, "PUSH_PROMISE"),
+    (7, "GOAWAY"),
+    (12, "ORIGIN"),
+    (13, "MAX_PUSH_ID"),
+    (0xf0700, "PRIORITY_UPDATE"),
+    (0xf0701, "PRIORITY_UPDATE"),
+]);
+
+/// HTTP/3 settings.
+#[cfg(feature = "decrypt")]
+pub(crate) const HTTP3_SETTINGS: Names = Names::new(&[
+    (1, "QPACK_MAX_TABLE_CAPACITY"),
+    (6, "MAX_FIELD_SECTION_SIZE"),
+    (7, "QPACK_BLOCKED_STREAMS"),
+    (8, "ENABLE_CONNECT_PROTOCOL"),
+    (0x33, "H3_DATAGRAM"),
+]);
+
 /// Whom a packet is for, as Linux tells.
 pub(crate) const LINUX_PACKET_TYPES: Names = Names::new(&[
     (0, "to this machine"),

@@ -11,8 +11,8 @@ use crate::memory::{ALLOCATION, Memory, Pool};
 use crate::messages::{FOLLOWING, Follower, Message, Protocols, Room};
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
-    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Path, ProtocolId, ReadAs,
-    Signal, Timestamp,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Form, Path, ProtocolId,
+    ReadAs, Signal, Timestamp,
 };
 
 /// How many connections to keep track of. Workers share out the number of
@@ -299,8 +299,8 @@ pub(crate) struct Seen {
     pub idle: Duration,
     /// The stream protocol that its port suggests.
     pub hint: Option<usize>,
-    /// Whether it carries datagrams, not streams.
-    pub datagrams: bool,
+    /// In what form it carries data.
+    pub form: Form,
 }
 
 fn index(direction: Direction) -> usize {
@@ -426,7 +426,7 @@ impl Tracker {
             let choice = Cell::new(None);
             out(Out::Connection(connection, info, &choice));
             if let Some(choice) = choice.get() {
-                flow.follower = Follower::asked(&self.protocols, choice, seen.datagrams);
+                flow.follower = Follower::asked(&self.protocols, choice, seen.form);
             }
         }
         let raw = self.protocols.raw(id.0);
@@ -634,7 +634,7 @@ impl Tracker {
                 ended: false,
                 idle,
                 streams: None,
-                follower: Follower::by_port(seen.hint, seen.datagrams),
+                follower: Follower::by_port(seen.hint, seen.form),
             },
         );
         self.queue(id);

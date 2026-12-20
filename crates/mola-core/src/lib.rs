@@ -34,10 +34,10 @@ pub use capture::{Capture, CaptureRun, CaptureStats, Captured, Packets, Until};
 pub use connection::{Connection, Endpoint};
 pub use connections::{ConnectionLimits, ConnectionStats};
 pub use dissect::{
-    Carries, Connections, Direction, DissectError, FieldList, Fragment, FragmentKey, LayerContext,
-    Layout, Next, NextProtocol, PacketDissector, Probe, ProbeContext, Probes,
+    Carries, Connections, Direction, DissectError, FieldList, Form, Fragment, FragmentKey,
+    LayerContext, Layout, Next, NextProtocol, PacketDissector, Probe, ProbeContext, Probes,
     ReadAs::{self, Guess},
-    Require, Resync, Selector, Signal, StreamContext, StreamDissector, StreamProtocol,
+    Require, Rest, Resync, Selector, Signal, StreamContext, StreamDissector, StreamProtocol,
 };
 pub use event::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, DiscardReason, EndReason, Field, Layer,

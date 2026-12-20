@@ -281,7 +281,7 @@ pub struct Connections {
     pub idle: Duration,
     /// Whether it carries streams of bytes, and reports their
     /// [segments](LayerContext::segment). If not, each payload is a datagram, for
-    /// [protocols that read those](crate::StreamProtocol::datagrams).
+    /// [protocols that read those](crate::Form::Datagrams).
     pub streams: bool,
 }
 
@@ -509,6 +509,45 @@ impl From<ProtocolId> for ReadAs {
     }
 }
 
+impl Connections {
+    /// In what form it carries data.
+    pub(crate) fn form(&self) -> Form {
+        match self.streams {
+            true => Form::Stream,
+            false => Form::Datagrams,
+        }
+    }
+}
+
+/// In what form a protocol gets what it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Form {
+    /// One stream of bytes each way, such as TCP's.
+    Stream,
+    /// Datagrams that belong together, such as UDP's. Each payload goes to
+    /// [`data`](StreamDissector::data) by itself, in the order it was captured. Whatever
+    /// that leaves unread is dropped, not kept for later. Offsets count what each side sent
+    /// before, as if it was a stream.
+    ///
+    /// Some can be missing without notice, or come twice.
+    Datagrams,
+    /// All the streams of a connection together, such as QUIC's, for a protocol that spreads
+    /// what belongs together over several. See [`StreamDissector::piece`].
+    Streams,
+}
+
+/// What follows after a piece of a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rest {
+    /// More can come.
+    Open,
+    /// Nothing: the stream is complete.
+    Ended,
+    /// Something that will never be known.
+    Lost,
+}
+
 /// What a stream dissector wants after data went missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Resync {
@@ -519,7 +558,7 @@ pub enum Resync {
 }
 
 /// A protocol carried over a stream of bytes, such as TCP's, or in
-/// [datagrams](Self::datagrams) that belong together.
+/// [another form](Self::form).
 ///
 /// Connections get one by their port, if it is [bound](crate::Registry::bind) to
 /// one, or else by [probing](Self::probe). If the first bytes are clearly another
@@ -551,14 +590,9 @@ pub trait StreamProtocol: Send + Sync {
         Probe::No
     }
 
-    /// Whether it comes in datagrams, such as UDP's, rather than in a stream. Each payload
-    /// then goes to [`data`](StreamDissector::data) by itself, in the order it was
-    /// captured. Whatever that leaves unread is dropped, not kept for later. Offsets
-    /// count what each side sent before, as if it was a stream.
-    ///
-    /// Some can be missing without notice, or come twice.
-    fn datagrams(&self) -> bool {
-        false
+    /// In what form it gets what it reads.
+    fn form(&self) -> Form {
+        Form::Stream
     }
 
     /// Whether it can [open an inner stream](StreamContext::open_inner). If the
@@ -574,6 +608,9 @@ pub trait StreamProtocol: Send + Sync {
     /// The same for a stream that another protocol opened inside its own, such as one of
     /// HTTP/2, if this one wants to know about it. `opening` is the event that
     /// the application chose this protocol in. `None`, as by default, uses [`open`](Self::open).
+    ///
+    /// For one that reads [several streams together](Form::Streams), `None` also means that this
+    /// does not look like it, if the application wants a [guess](ReadAs::Guess).
     ///
     /// A stream can stay open for long, so keep no more than needed.
     fn open_inside(&self, _opening: &Layer<'_>) -> Option<Box<dyn StreamDissector>> {
@@ -602,6 +639,23 @@ pub trait StreamDissector: Send {
     /// On an error, the connection is not followed any further.
     fn data(&mut self, data: &[u8], context: &mut StreamContext<'_>)
     -> Result<usize, DissectError>;
+
+    /// The same for a protocol that reads [several streams together](Form::Streams), which gets
+    /// this instead: the next bytes of one side of one of them, perhaps none. `rest` says what
+    /// comes after them. Bytes of the same stream are in order, but those of different ones
+    /// come as they were sent. What is needed later has to be copied.
+    ///
+    /// A stream that the application never hears of again may just stop. The offset counts
+    /// what that side sent before in all of them.
+    fn piece(
+        &mut self,
+        _stream: u64,
+        _bytes: &[u8],
+        _rest: Rest,
+        _context: &mut StreamContext<'_>,
+    ) -> Result<(), DissectError> {
+        Err(DissectError::Invalid("not read from several streams"))
+    }
 
     /// Reports that bytes went missing. The next data comes `len` bytes after the
     /// last message that was read: an incomplete one after it is lost too, as is
@@ -936,11 +990,37 @@ impl<'a> StreamContext<'a> {
         self.wants(event) || self.protocols.wants_inner(self.index)
     }
 
+    /// Has another protocol read all the streams of this one [together](Form::Streams),
+    /// besides whoever reads a single one. Reports `event`, about everything that was
+    /// [remembered](Self::remember), whose callbacks can say [which
+    /// one](crate::Notice::read_as). From then on, whatever is added to a
+    /// [selected](Self::select) stream goes there too, open or not.
+    ///
+    /// The protocol has to [declare](StreamProtocol::has_inner) that it has streams.
+    pub fn open_streams(&mut self, event: EventId) {
+        debug_assert!(self.protocols.get(self.index).has_inner());
+        if let Some(choice) = self.ask(event, true) {
+            self.start_together(event, choice);
+        }
+    }
+
+    /// Whether another protocol reads [all streams together](Self::open_streams).
+    pub fn wants_streams(&self) -> bool {
+        self.inner.together.is_some()
+    }
+
+    /// Ends what reads [all streams together](Self::open_streams), without notice.
+    pub fn close_streams(&mut self) {
+        self.pass_on_made(true);
+        self.inner.close_together(self.room);
+    }
+
     /// Whether anybody reads what this side sends in the inner stream. If not, there is
     /// no need to decode it. That does not change back.
     pub fn wants_inner(&self) -> bool {
         let inner = self.inner.get(self.selected);
         inner.is_some_and(|inner| inner.wants(self.direction))
+            || self.selected.is_some() && self.wants_streams()
     }
 
     /// Where to add the next bytes of this side's inner stream. They are passed on when
@@ -968,11 +1048,13 @@ impl<'a> StreamContext<'a> {
         self.pass_on_made(true);
         self.inner
             .lose_side(self.selected, self.direction, self.room);
+        self.pass_on_together(&[], Rest::Lost);
     }
 
     /// Says that the inner stream was cut off, on both sides. What was just added is
     /// still passed on. Whoever reads it is not told that it ended, so that nothing
-    /// incomplete looks complete.
+    /// incomplete looks complete. Those who read [all of them](Self::open_streams) are not
+    /// told anything.
     pub fn reset_inner(&mut self) {
         self.pass_on_made(true);
         self.inner.remove(self.selected, self.room);

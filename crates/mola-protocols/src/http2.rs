@@ -28,6 +28,7 @@ use mola_core::{
     StreamContext, StreamDissector, StreamProtocol, Value, decode, fields,
 };
 
+use crate::headers::{Headers, MAX_HEADERS, header_fields, message_fields};
 use crate::hpack::Decoder;
 use crate::{http, names};
 
@@ -175,63 +176,12 @@ impl StreamProtocol for Http2 {
                 list.add(DEBUG_DATA, 8..data.len());
             }
         } else if event == STREAM_START {
-            // Names can start with a colon here.
-            let mut at = 0;
-            while let Some((name, value, next)) = header_line(data, at) {
-                if list.is_done() {
-                    break;
-                }
-                list.add(http::HEADER_NAME, name);
-                list.add(http::HEADER_VALUE, value);
-                at = next;
-            }
+            header_fields(data, list);
         } else if event != http::BODY {
             message_fields(event, data, list);
         }
     }
 }
-
-/// The header in the line that starts at `at`, as [`Headers`] writes them, and where the
-/// next one starts.
-fn header_line(data: &[u8], at: usize) -> Option<(Range<usize>, Range<usize>, usize)> {
-    let len = data.get(at..)?.iter().position(|byte| *byte == b'\r')?;
-    let end = at + len;
-    let colon = data.get(at + 1..end)?.iter().position(|b| *b == b':')? + at + 1;
-    Some((at..colon, colon + 2..end, end + 2))
-}
-
-/// The fields of a message, written by [`Headers::message`].
-fn message_fields(event: EventId, data: &[u8], list: &mut FieldList<'_>) {
-    let mut from = 0;
-    if event != http::END {
-        let Some(end) = data.iter().position(|byte| *byte == b'\r') else {
-            return;
-        };
-        let line = &data[..end];
-        let first = line.iter().position(|byte| *byte == b' ').unwrap_or(end);
-        if event == http::REQUEST {
-            let last = line.iter().rposition(|byte| *byte == b' ');
-            let last = last.unwrap_or(end).max(first);
-            list.add(http::METHOD, 0..first);
-            list.add(http::TARGET, (first + 1).min(last)..last);
-            list.add(http::VERSION, last + 1 + VERSION_AT..end);
-        } else {
-            list.add(http::VERSION, VERSION_AT..first);
-            list.add(http::STATUS, first + 1..end);
-        }
-        from = end + 2;
-    }
-    for (name, value) in (http::Headers { data, at: from }) {
-        if list.is_done() {
-            break;
-        }
-        list.add(http::HEADER_NAME, name);
-        list.add(http::HEADER_VALUE, value);
-    }
-}
-
-/// Where the number is in `HTTP/2`.
-const VERSION_AT: usize = 5;
 
 /// What a client sends first. Its first line is chosen so that other servers do not
 /// take it for a request.
@@ -249,10 +199,6 @@ const SETTING_LEN: usize = 6;
 /// The longest frame that is waited for, if it is not of headers. Those that matter are
 /// short.
 const MAX_WAIT: usize = 16 << 10;
-
-/// How much the headers of one message can count for, with 32 bytes more for each. Others
-/// are left out.
-const MAX_HEADERS: usize = 60_000;
 
 /// How many streams of one connection are kept track of.
 const MAX_STREAMS: usize = 10_000;
@@ -419,88 +365,6 @@ fn index(direction: Direction) -> usize {
     match direction {
         Direction::FromInitiator => 0,
         Direction::FromResponder => 1,
-    }
-}
-
-/// The headers of one message, as lines.
-#[derive(Debug, Default)]
-struct Headers {
-    /// Each as a name, a colon, a space, a value, and the end of the line.
-    lines: Vec<u8>,
-    /// Where the values are that say what the message is.
-    method: Option<Range<usize>>,
-    path: Option<Range<usize>>,
-    authority: Option<Range<usize>>,
-    status: Option<Range<usize>>,
-    /// Whether some were not allowed.
-    malformed: bool,
-}
-
-impl Headers {
-    /// Adds a header. They can have anything in them, but must not look like several.
-    fn add(&mut self, name: &[u8], value: &[u8]) {
-        let plain = name.strip_prefix(b":").unwrap_or(name);
-        if plain.is_empty() || !plain.iter().all(|byte| http::is_token(*byte)) {
-            self.malformed = true;
-            return;
-        }
-        self.lines.extend_from_slice(name);
-        self.lines.extend_from_slice(b": ");
-        let start = self.lines.len();
-        self.lines.extend_from_slice(value);
-        for byte in &mut self.lines[start..] {
-            if matches!(byte, b'\r' | b'\n' | 0) {
-                *byte = b' ';
-                self.malformed = true;
-            }
-        }
-        let place = start..self.lines.len();
-        self.lines.extend_from_slice(b"\r\n");
-        match name {
-            b":method" => self.method = Some(place),
-            b":path" => self.path = Some(place),
-            b":authority" => self.authority = Some(place),
-            b":status" => self.status = Some(place),
-            _ => {}
-        }
-    }
-
-    fn get(&self, place: &Option<Range<usize>>) -> &[u8] {
-        place.clone().map_or(&[], |place| &self.lines[place])
-    }
-
-    /// The message as HTTP/1.1 would have it, without its first line if it has none.
-    fn message(&self) -> Vec<u8> {
-        let mut message = Vec::with_capacity(self.lines.len() + 32);
-        let authority = self.get(&self.authority);
-        if self.method.is_some() {
-            // Without a path, it asks for a tunnel.
-            let target = match &self.path {
-                Some(_) => self.get(&self.path),
-                None => authority,
-            };
-            for part in [self.get(&self.method), b" ", target, b" HTTP/2\r\n"] {
-                message.extend_from_slice(part);
-            }
-            if !authority.is_empty() {
-                message.extend_from_slice(b"host: ");
-                message.extend_from_slice(authority);
-                message.extend_from_slice(b"\r\n");
-            }
-        } else if self.status.is_some() {
-            message.extend_from_slice(b"HTTP/2 ");
-            message.extend_from_slice(self.get(&self.status));
-            message.extend_from_slice(b"\r\n");
-        }
-        for line in self.lines.split_inclusive(|byte| *byte == b'\n') {
-            let repeated = line.strip_prefix(b"host: ").map(<[u8]>::trim_ascii_end);
-            let repeated = repeated.is_some_and(|host| host == authority);
-            if line[0] != b':' && !repeated {
-                message.extend_from_slice(line);
-            }
-        }
-        message.extend_from_slice(b"\r\n");
-        message
     }
 }
 
@@ -834,7 +698,7 @@ impl Conversation {
             (None, None) => None,
         };
         if let Some(event) = event.filter(|event| context.wants(*event)) {
-            context.event_about(event, &headers.message(), range.clone());
+            context.event_about(event, &headers.message(b"HTTP/2"), range.clone());
         }
         // Another answer follows those.
         let interim = headers.status.is_some() && headers.get(&headers.status).starts_with(b"1");
@@ -842,7 +706,7 @@ impl Conversation {
             if event.is_some() {
                 context.event(http::END, end..end);
             } else if context.wants(http::END) {
-                context.event_about(http::END, &headers.message(), range);
+                context.event_about(http::END, &headers.message(b"HTTP/2"), range);
             }
         }
         if block.last {

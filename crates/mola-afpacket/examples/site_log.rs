@@ -189,9 +189,6 @@ mod linux {
             .on(tls::DECRYPTED, |log, event| {
                 no_certificate(log, event, "resumed");
             })
-            .on(quic::STREAM_START, |log, event| {
-                no_certificate(log, event, "resumed");
-            })
             .on(tls::KEYS_MISSING, |log, event| {
                 no_certificate(log, event, "no key");
             })

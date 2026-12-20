@@ -44,6 +44,8 @@ struct Half {
     /// How long it is, once that is known.
     len: Option<u64>,
     over: bool,
+    /// Whether the rest is left out.
+    lost: bool,
     /// Whether the other side asked for it to stop.
     stopped: bool,
 }
@@ -177,6 +179,7 @@ impl Streams {
         }
         self.unseen.clear();
         context.unselect();
+        context.close_streams();
     }
 }
 
@@ -193,7 +196,7 @@ impl Half {
         if end {
             self.len = Some(offset.saturating_add(piece.len() as u64));
         }
-        if !context.wants_inner() {
+        if self.lost || !context.wants_inner() {
             self.lose(held, context);
             self.over = self.len.is_some();
             return true;
@@ -210,6 +213,7 @@ impl Half {
             // What is missing may never have been seen.
             context.lose_inner();
             self.lose(held, context);
+            self.lost = true;
             self.over = self.len.is_some();
             return false;
         }

@@ -8,13 +8,13 @@ use mola_core::DissectError;
 const DEFAULT_TABLE: usize = 4096;
 
 /// How much of a table is kept, whatever its sender says. Browsers use this much.
-const MAX_TABLE: usize = 64 << 10;
+pub(crate) const MAX_TABLE: usize = 64 << 10;
 
 /// The largest buffers to keep for the next block.
-const MAX_SPARE: usize = 4096;
+pub(crate) const MAX_SPARE: usize = 4096;
 
 /// What each entry counts for besides its name and value.
-const OVERHEAD: usize = 32;
+pub(crate) const OVERHEAD: usize = 32;
 
 /// A header, as it was sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,19 +39,26 @@ pub(crate) struct Decoder {
 }
 
 #[derive(Debug)]
-struct Entry {
+pub(crate) struct Entry {
     /// The name, then the value.
     bytes: Box<[u8]>,
     name: usize,
 }
 
 impl Entry {
-    fn header(&self) -> Header<'_> {
+    pub fn new(name: &[u8], value: &[u8]) -> Self {
+        Self {
+            bytes: [name, value].concat().into(),
+            name: name.len(),
+        }
+    }
+
+    pub fn header(&self) -> Header<'_> {
         let (name, value) = self.bytes.split_at(self.name);
         Header { name, value }
     }
 
-    fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.bytes.len() + OVERHEAD
     }
 }
@@ -112,18 +119,15 @@ impl Decoder {
             let keep = first & 0x40 != 0;
             let index = integer(&mut rest, if keep { 6 } else { 4 })?;
             let name = match index {
-                0 => string(&mut rest, &mut self.name)?,
+                0 => string(&mut rest, 7, &mut self.name)?,
                 _ => lookup(&self.entries, index)?.name,
             };
-            let value = string(&mut rest, &mut self.value)?;
+            let value = string(&mut rest, 7, &mut self.value)?;
             pass_on(Header { name, value });
             if keep {
                 let size = name.len() + value.len() + OVERHEAD;
                 // Copied first, as the name can be from an entry that has to go.
-                let entry = (size <= self.limit.min(MAX_TABLE)).then(|| Entry {
-                    bytes: [name, value].concat().into(),
-                    name: name.len(),
-                });
+                let entry = (size <= self.limit.min(MAX_TABLE)).then(|| Entry::new(name, value));
                 self.evict(size);
                 if let Some(entry) = entry {
                     self.size += size;
@@ -167,7 +171,7 @@ fn lookup(entries: &VecDeque<Entry>, index: usize) -> Result<Header<'_>, Dissect
 }
 
 /// Reads a number that starts in the last `bits` of a byte.
-fn integer(rest: &mut &[u8], bits: u32) -> Result<usize, DissectError> {
+pub(crate) fn integer(rest: &mut &[u8], bits: u32) -> Result<usize, DissectError> {
     let mut next = || {
         let (first, after) = rest.split_first().ok_or(DissectError::Truncated)?;
         *rest = after;
@@ -188,13 +192,15 @@ fn integer(rest: &mut &[u8], bits: u32) -> Result<usize, DissectError> {
     Err(DissectError::Invalid("number too large"))
 }
 
-/// Reads a string, which is put into `buffer` if it was compressed.
-fn string<'a, 'b: 'a>(
+/// Reads a string, whose length is in the last `bits` of a byte, after a bit that says
+/// whether it was compressed. If so, it is put into `buffer`.
+pub(crate) fn string<'a, 'b: 'a>(
     rest: &mut &'b [u8],
+    bits: u32,
     buffer: &'a mut Vec<u8>,
 ) -> Result<&'a [u8], DissectError> {
-    let compressed = rest.first().is_some_and(|first| first & 0x80 != 0);
-    let len = integer(rest, 7)?;
+    let compressed = rest.first().is_some_and(|first| first & (1 << bits) != 0);
+    let len = integer(rest, bits)?;
     let (bytes, after) = rest.split_at_checked(len).ok_or(DissectError::Truncated)?;
     *rest = after;
     if !compressed {

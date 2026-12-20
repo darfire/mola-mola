@@ -18,12 +18,12 @@ use crate::reassembly::{Arrival, Reassembler};
 use crate::registry::Entry;
 use crate::streams::StreamOut;
 use crate::{
-    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Direction, Discard, DissectError,
-    EventId, EventType, Field, Filter, FlowKey, Fragment, Keys, Layer, LayerContext, Next, Notice,
-    Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId, ReassemblyLimits,
-    ReassemblyStats, Registry, Segment, Selector, Signal, Stats, StreamConflict, StreamData,
-    StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, Undissected,
-    UndissectedReason,
+    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction, Discard,
+    DissectError, EventId, EventType, Field, Filter, FlowKey, Fragment, Keys, Layer, LayerContext,
+    Next, Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId,
+    ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal, Stats, StreamConflict,
+    StreamData, StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp,
+    Undissected, UndissectedReason,
 };
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
@@ -784,7 +784,8 @@ impl<S> Walk<'_, S> {
             let carries_datagrams = entry.connection.is_some_and(|c| !c.streams);
             let hint = match parsed.next {
                 Ok(Next::Payload(_)) if self.setup.stream_protocols.any() => {
-                    registry.bound_stream(&self.live.selectors, carries_datagrams)
+                    let form = entry.connection.as_ref().map(Connections::form);
+                    form.and_then(|form| registry.bound_stream(&self.live.selectors, form))
                 }
                 _ => None,
             };
@@ -1260,7 +1261,7 @@ fn follow<S>(
         signal: track.signal,
         idle: connections.idle,
         hint: track.hint,
-        datagrams: !connections.streams,
+        form: connections.form(),
     };
     let segment = track.segment.as_ref();
     let segment =

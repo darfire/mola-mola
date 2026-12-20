@@ -11,8 +11,8 @@ use crate::memory::{ALLOCATION, Pool};
 use crate::path::{Before, Node};
 use crate::streams::StreamOut;
 use crate::{
-    Direction, EventId, FieldId, Layer, MAX_LAYERS, Path, Probe, ProtocolId, ReadAs, Resync,
-    StreamContext, StreamDissector, StreamProtocol,
+    Direction, EventId, FieldId, Form, Layer, MAX_LAYERS, Path, Probe, ProtocolId, ReadAs, Rest,
+    Resync, StreamContext, StreamDissector, StreamProtocol,
 };
 
 /// A stream protocol, and the events that are wanted from it.
@@ -181,8 +181,8 @@ pub(crate) enum Follower {
 #[derive(Debug)]
 pub(crate) struct Start {
     how: How,
-    /// Whether it comes in datagrams.
-    datagrams: bool,
+    /// In what form it comes.
+    form: Form,
     /// How many protocols came before in this connection.
     depth: u8,
     /// Those that this same stream had.
@@ -255,14 +255,14 @@ enum How {
 }
 
 impl How {
-    fn asked(protocols: &Protocols, choice: ReadAs, datagrams: bool) -> Self {
+    fn asked(protocols: &Protocols, choice: ReadAs, form: Form) -> Self {
         let ReadAs::Protocol(id) = choice else {
             return Self::Guess;
         };
         match protocols
             .list
             .iter()
-            .position(|p| p.protocol.protocol() == id && p.protocol.datagrams() == datagrams)
+            .position(|p| p.protocol.protocol() == id && p.protocol.form() == form)
         {
             Some(index) => Self::Known(index as u32),
             None => Self::Missing,
@@ -329,15 +329,20 @@ const INNER: usize = size_of::<Inner>() + 2 * ALLOCATION + 4 * size_of::<(Option
 ///
 /// Numbers mostly grow, so that new ones go to the end.
 #[derive(Default)]
-pub(crate) struct InnerStreams(Vec<(Option<u64>, Box<Inner>)>);
+pub(crate) struct InnerStreams {
+    list: Vec<(Option<u64>, Box<Inner>)>,
+    /// Who follows all of them together.
+    pub together: Option<Box<Inner>>,
+}
 
 impl InnerStreams {
     fn find(&self, number: Option<u64>) -> Result<usize, usize> {
-        self.0.binary_search_by_key(&number, |(number, _)| *number)
+        self.list
+            .binary_search_by_key(&number, |(number, _)| *number)
     }
 
     pub fn get(&self, number: Option<u64>) -> Option<&Inner> {
-        self.find(number).ok().map(|at| &*self.0[at].1)
+        self.find(number).ok().map(|at| &*self.list[at].1)
     }
 
     /// Gives one the next bytes of one side, and perhaps its end.
@@ -354,7 +359,7 @@ impl InnerStreams {
         out: &mut dyn FnMut(Message<'_>),
     ) {
         if let Ok(at) = self.find(number) {
-            let inner = &mut self.0[at].1;
+            let inner = &mut self.list[at].1;
             inner.take(number, protocols, within, direction, bytes, end, room, out);
             if inner.over == [true; 2] {
                 self.remove(number, room);
@@ -365,7 +370,7 @@ impl InnerStreams {
     /// Forgets one, and gives back its memory.
     pub fn remove(&mut self, number: Option<u64>, room: &mut Room) {
         if let Ok(at) = self.find(number) {
-            self.0.remove(at).1.finish(room);
+            self.list.remove(at).1.finish(room);
         }
     }
 
@@ -378,7 +383,7 @@ impl InnerStreams {
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
     ) {
-        for (number, inner) in &mut self.0 {
+        for (number, inner) in &mut self.list {
             inner.take(*number, protocols, within, direction, &[], true, room, out);
         }
         self.clean(room);
@@ -386,7 +391,7 @@ impl InnerStreams {
 
     /// Gives up on one side of all of them.
     fn lose(&mut self, direction: Direction, room: &mut Room) {
-        for (_, inner) in &mut self.0 {
+        for (_, inner) in &mut self.list {
             inner.over[index(direction)] = true;
             inner.follower.lose(direction, room);
         }
@@ -396,7 +401,7 @@ impl InnerStreams {
     /// Gives up on one side of one.
     pub fn lose_side(&mut self, number: Option<u64>, direction: Direction, room: &mut Room) {
         if let Ok(at) = self.find(number) {
-            let inner = &mut self.0[at].1;
+            let inner = &mut self.list[at].1;
             inner.over[index(direction)] = true;
             inner.follower.lose(direction, room);
             if inner.over == [true; 2] {
@@ -407,7 +412,7 @@ impl InnerStreams {
 
     /// Forgets those that are over.
     fn clean(&mut self, room: &mut Room) {
-        self.0.retain_mut(|(_, inner)| {
+        self.list.retain_mut(|(_, inner)| {
             let over = inner.over == [true; 2];
             if over {
                 inner.finish(room);
@@ -417,7 +422,15 @@ impl InnerStreams {
     }
 
     fn finish(&mut self, room: &mut Room) {
-        for (_, mut inner) in std::mem::take(&mut self.0) {
+        for (_, mut inner) in std::mem::take(&mut self.list) {
+            inner.finish(room);
+        }
+        self.close_together(room);
+    }
+
+    /// Ends who follows all of them together.
+    pub fn close_together(&mut self, room: &mut Room) {
+        if let Some(mut inner) = self.together.take() {
             inner.finish(room);
         }
     }
@@ -499,14 +512,14 @@ impl StreamContext<'_> {
             return;
         }
         let counted = INNER + if choice.is_some() { FOLLOWING } else { 0 };
-        if self.inner.0.len() >= self.room.inner_streams || !self.room.pool.fits(counted) {
+        if self.inner.list.len() >= self.room.inner_streams || !self.room.pool.fits(counted) {
             self.room.inner_refused += 1;
             return;
         }
         self.room.pool.add(counted);
         let start = |ready, how| Start {
             how,
-            datagrams: false,
+            form: Form::Stream,
             depth: self.depth + 1,
             before: None,
             done: [false; 2],
@@ -517,14 +530,57 @@ impl StreamContext<'_> {
             protocol: self.protocols.get(self.index).protocol(),
             wanted,
             follower: choice.map_or(Follower::Done, |choice| {
-                let how = How::asked(self.protocols, choice, false);
+                let how = How::asked(self.protocols, choice, Form::Stream);
                 Follower::Undecided(start(self.opened(event, how), how))
             }),
             at: [0; 2],
             over: [false; 2],
             counted,
         });
-        self.inner.0.insert(at, (self.selected, inner));
+        self.inner.list.insert(at, (self.selected, inner));
+    }
+
+    /// Has a protocol follow all streams together.
+    pub(crate) fn start_together(&mut self, event: EventId, choice: ReadAs) {
+        if self.inner.together.is_some() || usize::from(self.depth) + 1 >= MAX_LAYERS {
+            return;
+        }
+        let counted = INNER + FOLLOWING;
+        if !self.room.pool.fits(counted) {
+            self.room.inner_refused += 1;
+            return;
+        }
+        let mut how = How::asked(self.protocols, choice, Form::Streams);
+        let mut ready = self.opened(event, how);
+        if matches!(how, How::Guess) {
+            // The first that thinks so. There is no telling by the first bytes, as any stream
+            // can be first.
+            how = How::Missing;
+            for (index, wanted) in self.protocols.list.iter().enumerate() {
+                let known = How::Known(index as u32);
+                if wanted.protocol.form() == Form::Streams && ready.is_none() {
+                    ready = self.opened(event, known);
+                    how = if ready.is_some() { known } else { how };
+                }
+            }
+        }
+        self.room.pool.add(counted);
+        self.inner.together = Some(Box::new(Inner {
+            protocol: self.protocols.get(self.index).protocol(),
+            wanted: false,
+            follower: Follower::Undecided(Start {
+                how,
+                form: Form::Streams,
+                depth: self.depth + 1,
+                before: None,
+                done: [false; 2],
+                waiting: None,
+                ready,
+            }),
+            at: [0; 2],
+            over: [false; 2],
+            counted,
+        }));
     }
 
     /// The state of a protocol for a stream that this event opened, if it wants to know
@@ -574,11 +630,52 @@ impl StreamContext<'_> {
                 room,
                 self.out,
             );
+            let rest = if end { Rest::Ended } else { Rest::Open };
+            self.pass_on_together(&made, rest);
         }
         made.clear();
         made.shrink_to(MAX_MADE);
         self.room.made = made;
     }
+}
+
+impl StreamContext<'_> {
+    /// Passes on the next bytes of the selected stream to who follows all of them.
+    pub(crate) fn pass_on_together(&mut self, bytes: &[u8], rest: Rest) {
+        let (Some(stream), Some(inner)) = (self.selected, &mut self.inner.together) else {
+            return;
+        };
+        let node = Node {
+            protocol: inner.protocol,
+            stream: None,
+            within: self.within,
+        };
+        let piece = Piece {
+            direction: self.direction,
+            stream,
+            bytes,
+            rest,
+        };
+        let follower = &mut inner.follower;
+        follower.piece(
+            self.protocols,
+            Path::node(&node),
+            piece,
+            self.room,
+            self.out,
+        );
+        if matches!(follower, Follower::Done) {
+            self.inner.close_together(self.room);
+        }
+    }
+}
+
+/// The next bytes of one of several streams that are read together.
+struct Piece<'a> {
+    direction: Direction,
+    stream: u64,
+    bytes: &'a [u8],
+    rest: Rest,
 }
 
 impl fmt::Debug for Conversation {
@@ -630,10 +727,10 @@ const DIRECTIONS: [Direction; 2] = [Direction::FromInitiator, Direction::FromRes
 impl Follower {
     /// For a new connection. Its port may suggest a protocol, by its place in the
     /// list.
-    pub fn by_port(hint: Option<usize>, datagrams: bool) -> Self {
+    pub fn by_port(hint: Option<usize>, form: Form) -> Self {
         Self::Undecided(Start {
             how: hint.map_or(How::Probe, |index| How::Hint(index as u32)),
-            datagrams,
+            form,
             depth: 0,
             before: None,
             done: [false; 2],
@@ -643,10 +740,10 @@ impl Follower {
     }
 
     /// For a new connection that the application wants read like this.
-    pub fn asked(protocols: &Protocols, choice: ReadAs, datagrams: bool) -> Self {
+    pub fn asked(protocols: &Protocols, choice: ReadAs, form: Form) -> Self {
         Self::Undecided(Start {
-            how: How::asked(protocols, choice, datagrams),
-            datagrams,
+            how: How::asked(protocols, choice, form),
+            form,
             depth: 0,
             before: None,
             done: [false; 2],
@@ -753,7 +850,7 @@ impl Follower {
                     }
                 }
                 let protocol = protocols.get(conversation.index);
-                let (protocol, datagrams) = (protocol.protocol(), protocol.datagrams());
+                let (protocol, form) = (protocol.protocol(), protocol.form());
                 let mut before = conversation.before.take();
                 self.finish(room);
                 if usize::from(depth) >= MAX_LAYERS || !room.pool.fits(BEFORE) {
@@ -762,8 +859,8 @@ impl Follower {
                     room.pool.add(BEFORE);
                     let before = Some(Box::new(Before { protocol, before }));
                     *self = Self::Undecided(Start {
-                        how: How::asked(protocols, choice, datagrams),
-                        datagrams,
+                        how: How::asked(protocols, choice, form),
+                        form,
                         depth,
                         before,
                         done,
@@ -833,7 +930,9 @@ impl Follower {
         if !waits {
             chosen = choose(protocols, start, bytes);
             // The rest is not in the next datagram.
-            short = is_short(chosen) && !start.datagrams && start.wait(at, offset, bytes, room);
+            short = is_short(chosen)
+                && start.form == Form::Stream
+                && start.wait(at, offset, bytes, room);
         } else if start.wait(at, offset, bytes, room) {
             let all = start.waiting.as_deref().map_or(&[][..], |w| &w[at].1);
             chosen = choose(protocols, start, all);
@@ -882,31 +981,72 @@ impl Follower {
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
     ) -> Option<ReadAs> {
-        if let (
-            Self::Undecided(start),
-            StreamOut::Data {
-                direction,
-                offset,
-                bytes,
-            },
-        ) = (&mut *self, found)
+        if let StreamOut::Data {
+            direction,
+            offset,
+            bytes,
+        } = *found
         {
+            self.begin(protocols, within, direction, offset, bytes, room, out);
+        }
+        let Self::Following(conversation) = self else {
+            return None;
+        };
+        match conversation.take(protocols, within, *found, room, out) {
+            Then::GoOn => None,
+            Then::Stop => {
+                self.finish(room);
+                None
+            }
+            Then::Turn(choice) => Some(choice),
+        }
+    }
+
+    /// Takes in a piece of one of several streams that are read together.
+    fn piece(
+        &mut self,
+        protocols: &Protocols,
+        within: Path<'_>,
+        piece: Piece<'_>,
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) {
+        let (direction, bytes) = (piece.direction, piece.bytes);
+        self.begin(protocols, &within, direction, 0, bytes, room, out);
+        if let Self::Following(conversation) = self {
+            if !conversation.piece(protocols, &within, piece, room, out) {
+                self.finish(room);
+            }
+        }
+    }
+
+    /// Opens the protocol that was chosen, if it is not open yet, now that its first bytes are
+    /// there.
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        &mut self,
+        protocols: &Protocols,
+        within: &Path<'_>,
+        direction: Direction,
+        offset: u64,
+        bytes: &[u8],
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) {
+        if let Self::Undecided(start) = self {
             let chosen = match start.how {
                 How::Known(index) | How::Hint(index) => Some(index as usize),
                 _ => None,
             };
             // Most datagrams are no mystery: what they carry has its own layer. So this is only
             // of interest to whom asked.
-            let silent = start.datagrams && matches!(start.how, How::Probe);
+            let silent = start.form == Form::Datagrams && matches!(start.how, How::Probe);
             if chosen.is_none() && !silent {
                 out(Message {
-                    direction: *direction,
+                    direction,
                     path: Path::after(start.before.as_deref(), within),
                     inner: within.is_inner(),
-                    what: Told::Unrecognized {
-                        offset: *offset,
-                        bytes,
-                    },
+                    what: Told::Unrecognized { offset, bytes },
                 });
             }
             // Perhaps nobody wants its events.
@@ -933,17 +1073,6 @@ impl Follower {
                 }
                 None => self.finish(room),
             }
-        }
-        let Self::Following(conversation) = self else {
-            return None;
-        };
-        match conversation.take(protocols, within, *found, room, out) {
-            Then::GoOn => None,
-            Then::Stop => {
-                self.finish(room);
-                None
-            }
-            Then::Turn(choice) => Some(choice),
         }
     }
 
@@ -979,9 +1108,7 @@ fn choose(protocols: &Protocols, start: &Start, bytes: &[u8]) -> Option<(Probe, 
     let mut best = None;
     let mut sure = Probe::No;
     for index in 0..protocols.list.len() {
-        if !all && !protocols.list[index].follow
-            || protocols.get(index).datagrams() != start.datagrams
-        {
+        if !all && !protocols.list[index].follow || protocols.get(index).form() != start.form {
             continue;
         }
         let probe = protocols.get(index).probe(bytes);
@@ -1024,7 +1151,7 @@ impl Conversation {
             return Then::GoOn;
         }
         let go_on = |yes| if yes { Then::GoOn } else { Then::Stop };
-        let datagrams = protocols.get(self.index).datagrams();
+        let datagrams = protocols.get(self.index).form() == Form::Datagrams;
         let (mut stopped, mut turned) = (false, None);
         let choice = Cell::new(None);
         let (offset, bytes) = match found {
@@ -1120,6 +1247,58 @@ impl Conversation {
             Some(choice) if alive => Then::Turn(choice),
             _ => go_on(alive && !stopped),
         }
+    }
+}
+
+impl Conversation {
+    /// Takes in a piece of one of several streams. Returns whether it wants more.
+    fn piece(
+        &mut self,
+        protocols: &Protocols,
+        within: &Path<'_>,
+        piece: Piece<'_>,
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) -> bool {
+        let side = &mut self.sides[index(piece.direction)];
+        if side.done {
+            return true;
+        }
+        let offset = side.end;
+        side.end += piece.bytes.len() as u64;
+        let (mut stopped, mut turned) = (false, None);
+        let mut context = StreamContext {
+            protocols,
+            direction: piece.direction,
+            offset,
+            data: piece.bytes,
+            kept: &mut side.kept,
+            noted: &mut self.noted,
+            room,
+            out,
+            inner: &mut self.inner,
+            reserved: &mut self.reserved,
+            selected: None,
+            within: Path::after(self.before.as_deref(), within),
+            depth: self.depth,
+            index: self.index,
+            stopped: &mut stopped,
+            choice: &Cell::new(None),
+            turned: &mut turned,
+            known: None,
+        };
+        let Piece {
+            stream,
+            bytes,
+            rest,
+            ..
+        } = piece;
+        let read = self.dissector.piece(stream, bytes, rest, &mut context);
+        context.pass_on_made(read.is_ok());
+        if read.is_err() {
+            context.room.count_error(self.index);
+        }
+        read.is_ok() && !stopped
     }
 }
 

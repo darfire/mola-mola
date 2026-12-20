@@ -9,9 +9,12 @@ pub mod dhcpv6;
 pub mod dns;
 pub mod ethernet;
 pub mod grpc;
+mod headers;
 mod hpack;
 pub mod http;
 pub mod http2;
+#[cfg(feature = "decrypt")]
+pub mod http3;
 pub mod icmp;
 pub mod icmpv6;
 pub mod ip;
@@ -24,6 +27,8 @@ pub mod loopback;
 mod messages;
 mod names;
 pub mod protobuf;
+#[cfg(feature = "decrypt")]
+mod qpack;
 pub mod quic;
 mod sha256;
 pub mod sll;
@@ -155,6 +160,8 @@ pub fn registry() -> Registry {
         .register_stream(http2::Http2)
         .register_stream(websocket::WebSocket)
         .register_stream(grpc::Grpc);
+    #[cfg(feature = "decrypt")]
+    registry.register_stream(http3::Http3);
     registry
 }
 

@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    Carries, Connections, Direction, DissectError, EventId, FieldId, FieldList, Layer,
-    LayerContext, Layout, Next, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Resync,
-    StreamContext, StreamDissector, StreamProtocol,
+    Carries, Connections, Direction, DissectError, EventId, FieldId, FieldList, Form, Layer,
+    LayerContext, Layout, Next, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Rest,
+    Resync, StreamContext, StreamDissector, StreamProtocol,
 };
 
 /// A panic that did not end the run. See [`PANICKED`](crate::PANICKED).
@@ -169,8 +169,8 @@ impl StreamProtocol for CaughtStream {
         self.0.shared_events()
     }
 
-    fn datagrams(&self) -> bool {
-        self.0.datagrams()
+    fn form(&self) -> Form {
+        self.0.form()
     }
 
     fn has_inner(&self) -> bool {
@@ -228,6 +228,17 @@ impl StreamDissector for CaughtReader {
         context: &mut StreamContext<'_>,
     ) -> Result<usize, DissectError> {
         self.run(|reader| reader.data(data, context))
+            .unwrap_or(Err(DissectError::Panicked))
+    }
+
+    fn piece(
+        &mut self,
+        stream: u64,
+        bytes: &[u8],
+        rest: Rest,
+        context: &mut StreamContext<'_>,
+    ) -> Result<(), DissectError> {
+        self.run(|reader| reader.piece(stream, bytes, rest, context))
             .unwrap_or(Err(DissectError::Panicked))
     }
 

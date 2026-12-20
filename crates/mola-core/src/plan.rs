@@ -7,7 +7,7 @@ use std::ops::Range;
 use crate::dissect::reports;
 use crate::parallel::big_endian;
 use crate::registry::Registry;
-use crate::{EventId, FieldId, Filter, Keys, NextProtocol, Probes, ProtocolId, Value};
+use crate::{EventId, FieldId, Filter, Form, Keys, NextProtocol, Probes, ProtocolId, Value};
 
 /// Why a [`Builder`](crate::Builder) could not make a [`Mola`](crate::Mola).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,18 +131,18 @@ impl Plan {
         let connections = needs.connections;
         // Events of protocols in streams take the streams.
         let in_streams = |event: &EventId| registry.streams().iter().any(|d| reports(&**d, *event));
-        let followed = |datagrams: bool| {
+        let followed = |form: Form| {
             let mut protocols = registry.streams().iter();
             protocols.any(|d| {
-                d.datagrams() == datagrams
+                d.form() == form
                     && (needs.inner.contains(&d.protocol())
                         || needs.events.iter().any(|event| reports(&**d, *event)))
             })
         };
-        let inside = needs.unrecognized || followed(false);
+        let inside = needs.unrecognized || followed(Form::Stream);
         // Those that cannot be read are reported only if the application said how to read
         // them, which it can do once it knows of the connection.
-        let datagrams = followed(true) || needs.unrecognized && connections;
+        let datagrams = followed(Form::Datagrams) || needs.unrecognized && connections;
         let streams = inside || !needs.streams.is_empty();
         // Some of those also come in packets of their own. They have a connection
         // either way.
