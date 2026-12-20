@@ -5,7 +5,7 @@ use mola_protocols::{http, registry};
 
 #[path = "common/veil.rs"]
 mod veil;
-use veil::{OPENED, PORT, VEIL, hide};
+use veil::{OPENED, PORT, VEIL, hide, numbered_message as about};
 
 const ACK: u8 = 0x10;
 const FIN: u8 = 0x01;
@@ -270,4 +270,200 @@ fn in_a_tunnel() {
     let builder = guessing().on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess));
     let found = run_on(80, builder, &parts, 1400).0;
     assert_eq!(found[4..], ["<0:26 opened", "<1:0 request", "<1:18 end"]);
+}
+
+/// With the number of the stream.
+fn log_numbered(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+    let id = event.stream_id();
+    let place = place(&event.origin);
+    log.push(format!("{id:?} {place} {}", event.id.name()));
+}
+
+fn log_numbered_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
+    let text = String::from_utf8_lossy(&data.bytes);
+    log.push(format!(
+        "{:?} {} {text}",
+        data.stream_id(),
+        place(&data.origin)
+    ));
+}
+
+fn numbered() -> Builder<Log> {
+    new()
+        .on(OPENED, log_numbered)
+        .on(http::REQUEST, log_numbered)
+        .on(http::RESPONSE, log_numbered)
+        .on(http::END, log_numbered)
+}
+
+#[test]
+fn many_at_once() {
+    let (first, second) = GET.split_at(5);
+    let both = [OK, OK].concat();
+    let client = [
+        about(b'O', 7, b""),
+        about(b'O', 3, b""),
+        about(b'D', 7, first),
+        about(b'D', 3, first),
+        about(b'D', 7, second),
+        about(b'D', 3, second),
+    ]
+    .concat();
+    let server = [about(b'D', 3, OK), about(b'D', 7, OK)].concat();
+    let parts = [Client(&client), Server(&server)];
+    let expected = [
+        "Some(7) <0:0 opened",
+        "Some(3) <0:4 opened",
+        "Some(7) <1:0 request",
+        "Some(7) <1:18 end",
+        "Some(3) <1:0 request",
+        "Some(3) <1:18 end",
+        "Some(3) >1:0 response",
+        "Some(3) >1:38 end",
+        "Some(7) >1:0 response",
+        "Some(7) >1:38 end",
+    ];
+    let reading = || numbered().on(OPENED, |_, opened| opened.read_as(Guess));
+    for size in [1400, 1] {
+        assert_eq!(run_on(PORT, reading(), &parts, size).0, expected);
+    }
+    // One message can have something for several.
+    let client = [
+        about(b'O', 3, b""),
+        about(b'O', 4, b""),
+        about(b'B', 3, &both),
+    ]
+    .concat();
+    let found = run(new().on(INNER_DATA, log_numbered_data), &[Client(&client)]);
+    let ok = String::from_utf8_lossy(OK);
+    let expected = [3, 4].map(|n| format!("Some({n}) <1:0 {ok}"));
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn each_is_read_as_asked() {
+    let client: Vec<u8> = (0..4)
+        .flat_map(|n| [about(b'O', n, b""), about(b'D', n, GET)].concat())
+        .collect();
+    let builder = numbered().on(OPENED, |_, opened| {
+        if opened.stream_id() == Some(2) {
+            opened.read_as(http::HTTP);
+        }
+    });
+    let found = run(builder, &[Client(&client)]);
+    let read: Vec<_> = found.iter().filter(|l| !l.ends_with("opened")).collect();
+    assert_eq!(read, ["Some(2) <1:0 request", "Some(2) <1:18 end"]);
+}
+
+#[test]
+fn each_ends_on_its_own() {
+    // Without a length, a body goes on until the end.
+    let answer = b"HTTP/1.1 200 OK\r\n\r\nbody";
+    let open: Vec<u8> = (1..=3).flat_map(|n| about(b'O', n, b"")).collect();
+    let server = [
+        about(b'D', 1, answer),
+        about(b'D', 2, answer),
+        about(b'D', 3, answer),
+        about(b'E', 1, b""),
+        // Looks like it ended, but was cut off.
+        about(b'R', 2, b""),
+        about(b'D', 1, b"more"),
+        about(b'D', 2, b"more"),
+    ]
+    .concat();
+    let reading = || numbered().on(OPENED, |_, opened| opened.read_as(Guess));
+    let ends = |parts: &[Part<'_>]| {
+        let (found, stats) = run_on(PORT, reading(), parts, 1400);
+        assert_eq!(stats.errors, []);
+        found
+            .into_iter()
+            .filter(|line| line.ends_with(" end"))
+            .collect::<Vec<_>>()
+    };
+    let parts = [Client(&open), Server(&server)];
+    assert_eq!(ends(&parts), ["Some(1) >1:23 end"]);
+    let parts = [Client(&open), Server(&server), Close];
+    assert_eq!(ends(&parts), ["Some(1) >1:23 end", "Some(3) >1:23 end"]);
+}
+
+#[test]
+fn what_a_reset_comes_with_is_passed_on() {
+    let client = [about(b'O', 1, b""), about(b'R', 1, b"last words")].concat();
+    let found = run(new().on(INNER_DATA, log_numbered_data), &[Client(&client)]);
+    assert_eq!(found, ["Some(1) <1:0 last words"]);
+}
+
+#[test]
+fn the_innermost_number_counts() {
+    let inside = [about(b'O', 5, b""), about(b'D', 5, GET)].concat();
+    let plain = [OPEN, &hide(GET)].concat();
+    let reading = || {
+        numbered().on(OPENED, |_, opened| match opened.bytes {
+            b"http" => opened.read_as(http::HTTP),
+            _ => opened.read_as(VEIL),
+        })
+    };
+    let around = |data: &[u8]| [about(b'O', 9, b""), about(b'D', 9, data)].concat();
+    let found = run(reading(), &[Client(&around(&inside))]);
+    assert_eq!(found, ["Some(9) <0:0 opened", "Some(5) <1:0 opened"]);
+    // Without one of its own, it is that of the stream around it.
+    let found = run(reading(), &[Client(&around(&plain))]);
+    assert_eq!(found, ["Some(9) <0:0 opened", "Some(9) <1:2 opened"]);
+    // And the other way around.
+    let found = run(reading(), &[Client(&[OPEN, &hide(&inside)].concat())]);
+    assert_eq!(found, ["None <0:2 opened", "Some(5) <1:0 opened"]);
+}
+
+#[test]
+fn only_so_many_are_open() {
+    let limits = ConnectionLimits {
+        inner_streams: 2,
+        ..ConnectionLimits::default()
+    };
+    let messages = [
+        about(b'O', 1, b""),
+        about(b'O', 2, b""),
+        about(b'O', 3, b""),
+        about(b'D', 3, b"left out"),
+        about(b'R', 1, b""),
+        about(b'O', 4, b""),
+        about(b'D', 4, b"there is room again"),
+    ]
+    .concat();
+    let builder = new().on(INNER_DATA, log_numbered_data);
+    let builder = builder.connection_limits(limits);
+    let (found, stats) = run_on(PORT, builder, &[Client(&messages)], 1400);
+    assert_eq!(found, ["Some(4) <1:0 there is room again"]);
+    assert_eq!(stats.connections.inner_refused, 1);
+    // Ending both sides makes room, too.
+    let (open, end) = (about(b'O', 1, b""), about(b'E', 1, b""));
+    let more = [about(b'O', 2, b""), about(b'O', 3, b"")].concat();
+    for (close, refused) in [(Server(&end), 0), (Client(&end), 1)] {
+        let parts = [Client(&open), Client(&end), close, Client(&more)];
+        let builder = new().on(INNER_DATA, log_numbered_data);
+        let builder = builder.connection_limits(limits);
+        let (_, stats) = run_on(PORT, builder, &parts, 1400);
+        assert_eq!(stats.connections.inner_refused, refused);
+    }
+}
+
+#[test]
+fn lost_bytes_end_that_side_of_all() {
+    let open = [about(b'O', 1, b""), about(b'O', 2, b"")].concat();
+    let data = [about(b'D', 1, b"a"), about(b'D', 2, b"b")].concat();
+    let parts = [
+        Client(&open),
+        Client(&data),
+        Lost(&data),
+        Client(&data),
+        Server(&data),
+    ];
+    let found = run(new().on(INNER_DATA, log_numbered_data), &parts);
+    let expected = [
+        "Some(1) <1:0 a",
+        "Some(2) <1:0 b",
+        "Some(1) >1:0 a",
+        "Some(2) >1:0 b",
+    ];
+    assert_eq!(found, expected);
 }

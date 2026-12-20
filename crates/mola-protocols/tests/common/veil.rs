@@ -5,6 +5,9 @@ use mola_protocols::tcp;
 
 /// Each message is the length of its contents, a letter that says what to do with
 /// them, and the contents, every bit of them flipped.
+///
+/// With a capital letter, it is about one of many streams: the contents start with its
+/// number, in two bytes that are not flipped.
 pub const VEIL: ProtocolId = ProtocolId::new("veil");
 
 /// What follows is hidden. Has the name that one side sent.
@@ -57,6 +60,13 @@ impl StreamDissector for Reader {
         let Some(contents) = rest.get(..usize::from(len)) else {
             return Ok(0);
         };
+        if kind.is_ascii_uppercase() {
+            let Some((number, contents)) = contents.split_first_chunk() else {
+                return Err(DissectError::Invalid("no number"));
+            };
+            numbered(kind, u16::from_be_bytes(*number), contents, context);
+            return Ok(2 + usize::from(len));
+        }
         match kind {
             b'o' => {
                 assert!(context.remember(contents, 2..2 + contents.len()));
@@ -81,6 +91,49 @@ impl StreamDissector for Reader {
     fn gap(&mut self, _direction: Direction, _len: u64) -> Resync {
         Resync::Continue
     }
+}
+
+fn numbered(kind: u8, number: u16, contents: &[u8], context: &mut StreamContext<'_>) {
+    context.select(number.into());
+    let add = |context: &mut StreamContext<'_>, contents: &[u8]| {
+        if context.wants_inner() {
+            context.inner().extend(contents.iter().map(|byte| !byte));
+        }
+    };
+    match kind {
+        b'O' => {
+            assert!(context.remember(contents, 4..4 + contents.len()));
+            context.open_inner(OPENED);
+            context.forget();
+        }
+        b'D' => add(context, contents),
+        // The second half is for the stream after it.
+        b'B' => {
+            let (first, second) = contents.split_at(contents.len() / 2);
+            add(context, first);
+            context.select(u64::from(number) + 1);
+            add(context, second);
+        }
+        b'E' => context.end_inner(),
+        // Says something, and is cut off.
+        b'R' => {
+            add(context, contents);
+            context.reset_inner();
+        }
+        _ => {}
+    }
+}
+
+/// A message about one of many streams.
+#[allow(dead_code)]
+pub fn numbered_message(kind: u8, number: u16, data: &[u8]) -> Vec<u8> {
+    let mut message = vec![data.len() as u8 + 2, kind];
+    message.extend(number.to_be_bytes());
+    match kind {
+        b'O' => message.extend(data),
+        _ => message.extend(data.iter().map(|byte| !byte)),
+    }
+    message
 }
 
 /// Messages that hide `data`, in pieces of at most 200 bytes.

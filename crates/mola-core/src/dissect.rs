@@ -3,7 +3,7 @@ use std::fmt;
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::messages::{Inner, Kept, Message, Noted, Protocols, Room, Told};
+use crate::messages::{InnerStreams, Kept, Message, Noted, Protocols, Room, Told};
 use crate::{EventId, Field, FieldId, Keys, LinkType, ProtocolId, Timestamp, Value};
 
 /// A key that leads to the protocol of a payload.
@@ -585,8 +585,10 @@ pub struct StreamContext<'a> {
     pub(crate) noted: &'a mut Noted,
     pub(crate) room: &'a mut Room,
     pub(crate) out: &'a mut (dyn FnMut(Message<'_>) + 'a),
-    /// The stream that it made, if any.
-    pub(crate) inner: &'a mut Option<Box<Inner>>,
+    /// The streams that it made.
+    pub(crate) inner: &'a mut InnerStreams,
+    /// Which of them this is about.
+    pub(crate) selected: Option<u64>,
     /// Memory that was counted for the dissector.
     pub(crate) reserved: &'a mut usize,
     /// How many protocols came before in this connection.
@@ -632,6 +634,7 @@ impl StreamContext<'_> {
         (self.out)(Message {
             direction: self.direction,
             inside: None,
+            number: self.selected,
             what: Told::Event {
                 protocol: self.protocols.get(self.index),
                 event,
@@ -671,6 +674,7 @@ impl StreamContext<'_> {
         (self.out)(Message {
             direction: from.unwrap_or(self.direction),
             inside: None,
+            number: self.selected,
             what: Told::Event {
                 protocol: self.protocols.get(self.index),
                 event,
@@ -796,18 +800,37 @@ impl StreamContext<'_> {
         *self.turned = self.ask(event, true);
     }
 
+    /// Says which of the streams that the protocol carries the rest of this message is
+    /// about, if it carries several. From then on, everything about inner streams is
+    /// about that one, and events have its [number](crate::Notice::stream_id), even if
+    /// it is not open. The next message starts without one.
+    ///
+    /// What was [made](Self::inner) for another one before is passed on right away,
+    /// whether or not the message turns out to be good.
+    pub fn select(&mut self, stream: u64) {
+        if self.selected != Some(stream) {
+            self.pass_on_made(true);
+            self.selected = Some(stream);
+        }
+    }
+
     /// Opens a stream inside this one, for what this protocol carries in a form of its
     /// own, such as encrypted. Both sides get one, which starts empty. Reports `event`,
     /// about everything that was [remembered](Self::remember), whose callbacks can
     /// then say [how to read it](crate::Notice::read_as).
     ///
-    /// Only the first call does anything. After bytes went missing from a side, its
-    /// inner stream ends without notice, as nobody knows how much was in them.
+    /// Does nothing if the stream is already open. One whose sides both ended is not.
+    /// After bytes went missing from a side, its inner streams end without notice, as
+    /// nobody knows how much was in them.
+    ///
+    /// A protocol with several streams [selects](Self::select) one first. At most
+    /// [this many](crate::ConnectionLimits::inner_streams) can be open; others are
+    /// [left out](crate::ConnectionStats::inner_refused).
     ///
     /// The protocol has to [declare](StreamProtocol::has_inner) that it does this.
     pub fn open_inner(&mut self, event: EventId) {
         debug_assert!(self.protocols.get(self.index).has_inner());
-        if self.inner.is_none() {
+        if self.inner.get(self.selected).is_none() {
             let choice = self.ask(event, true);
             self.start_inner(choice);
         }
@@ -822,7 +845,7 @@ impl StreamContext<'_> {
     /// Whether anybody reads what this side sends in the inner stream. If not, there is
     /// no need to decode it. That does not change back.
     pub fn wants_inner(&self) -> bool {
-        let inner = self.inner.as_ref();
+        let inner = self.inner.get(self.selected);
         inner.is_some_and(|inner| inner.wants(self.protocols, self.direction))
     }
 
@@ -837,6 +860,14 @@ impl StreamContext<'_> {
     /// ends when the side is done sending.
     pub fn end_inner(&mut self) {
         self.room.made_end = true;
+    }
+
+    /// Says that the inner stream was cut off, on both sides. What was just added is
+    /// still passed on. Whoever reads it is not told that it ended, so that nothing
+    /// incomplete looks complete.
+    pub fn reset_inner(&mut self) {
+        self.pass_on_made(true);
+        self.inner.remove(self.selected, self.room);
     }
 }
 

@@ -74,6 +74,8 @@ pub(crate) struct Message<'a> {
     pub direction: Direction,
     /// Which stream it is in, if not the connection's own.
     pub inside: Option<Inside>,
+    /// The number of the innermost stream that has one and that it is in or about.
+    pub number: Option<u64>,
     pub what: Told<'a>,
 }
 
@@ -110,10 +112,14 @@ pub(crate) struct Room {
     pub per_direction: usize,
     /// How many streams each protocol gave up on, by its place in the list.
     pub errors: Vec<u64>,
-    /// What a dissector just made for its inner stream, and whether that ends. Passed
+    /// What a dissector just made for an inner stream, and whether that ends. Passed
     /// on at once, so one is enough.
     pub made: Vec<u8>,
     pub made_end: bool,
+    /// How many inner streams a connection can have open.
+    pub inner_streams: usize,
+    /// How many were left out, for lack of room.
+    pub inner_refused: u64,
 }
 
 impl Room {
@@ -227,7 +233,7 @@ pub(crate) struct Conversation {
     sides: [Side; 2],
     /// How many protocols came before in this connection.
     depth: u8,
-    inner: Option<Box<Inner>>,
+    inner: InnerStreams,
     noted: Noted,
     /// Memory that was counted for the dissector.
     reserved: usize,
@@ -241,10 +247,96 @@ pub(crate) struct Inner {
     at: [u64; 2],
     /// Sides that nothing more comes from.
     over: [bool; 2],
+    /// Memory that was counted for it.
+    counted: usize,
 }
 
-/// What one takes, if it is followed.
-const INNER: usize = size_of::<Inner>() + ALLOCATION + FOLLOWING;
+/// What one takes, besides following it.
+const INNER: usize = size_of::<Inner>() + 2 * ALLOCATION + 4 * size_of::<(Option<u64>, usize)>();
+
+/// The streams that a dissector has open, by their numbers, if they have any.
+///
+/// Numbers mostly grow, so that new ones go to the end.
+#[derive(Default)]
+pub(crate) struct InnerStreams(Vec<(Option<u64>, Box<Inner>)>);
+
+impl InnerStreams {
+    fn find(&self, number: Option<u64>) -> Result<usize, usize> {
+        self.0.binary_search_by_key(&number, |(number, _)| *number)
+    }
+
+    pub fn get(&self, number: Option<u64>) -> Option<&Inner> {
+        self.find(number).ok().map(|at| &*self.0[at].1)
+    }
+
+    /// Gives one the next bytes of one side, and perhaps its end.
+    #[allow(clippy::too_many_arguments)]
+    fn take(
+        &mut self,
+        number: Option<u64>,
+        protocols: &Protocols,
+        direction: Direction,
+        bytes: &[u8],
+        end: bool,
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) {
+        if let Ok(at) = self.find(number) {
+            let inner = &mut self.0[at].1;
+            inner.take(number, protocols, direction, bytes, end, room, out);
+            if inner.over == [true; 2] {
+                self.remove(number, room);
+            }
+        }
+    }
+
+    /// Forgets one, and gives back its memory.
+    pub fn remove(&mut self, number: Option<u64>, room: &mut Room) {
+        if let Ok(at) = self.find(number) {
+            self.0.remove(at).1.finish(room);
+        }
+    }
+
+    /// Ends one side of all of them.
+    fn end(
+        &mut self,
+        protocols: &Protocols,
+        direction: Direction,
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) {
+        for (number, inner) in &mut self.0 {
+            inner.take(*number, protocols, direction, &[], true, room, out);
+        }
+        self.clean(room);
+    }
+
+    /// Gives up on one side of all of them.
+    fn lose(&mut self, direction: Direction, room: &mut Room) {
+        for (_, inner) in &mut self.0 {
+            inner.over[index(direction)] = true;
+            inner.follower.lose(direction, room);
+        }
+        self.clean(room);
+    }
+
+    /// Forgets those that are over.
+    fn clean(&mut self, room: &mut Room) {
+        self.0.retain_mut(|(_, inner)| {
+            let over = inner.over == [true; 2];
+            if over {
+                inner.finish(room);
+            }
+            !over
+        });
+    }
+
+    fn finish(&mut self, room: &mut Room) {
+        for (_, mut inner) in std::mem::take(&mut self.0) {
+            inner.finish(room);
+        }
+    }
+}
 
 /// The largest buffer that is kept for what dissectors make.
 const MAX_MADE: usize = 32 << 10;
@@ -255,8 +347,10 @@ impl Inner {
     }
 
     /// Takes in the next bytes of one side, and perhaps its end.
+    #[allow(clippy::too_many_arguments)]
     fn take(
         &mut self,
+        number: Option<u64>,
         protocols: &Protocols,
         direction: Direction,
         bytes: &[u8],
@@ -271,6 +365,7 @@ impl Inner {
         let protocol = self.protocol;
         // Comes from the innermost one first, and passes those around it.
         let out = &mut |mut message: Message<'_>| {
+            message.number = message.number.or(number);
             message.inside = Some(match message.inside {
                 None => Inside { protocol, level: 1 },
                 Some(Inside { protocol, level }) => Inside {
@@ -287,6 +382,7 @@ impl Inner {
                 out(Message {
                     direction,
                     inside: None,
+                    number,
                     what: Told::Inner { offset, bytes },
                 });
             }
@@ -307,46 +403,55 @@ impl Inner {
         }
     }
 
-    /// Gives up on one side.
-    fn lose(&mut self, direction: Direction, room: &mut Room) {
-        self.over[index(direction)] = true;
-        self.follower.lose(direction, room);
+    /// Gives back its memory.
+    fn finish(&mut self, room: &mut Room) {
+        self.follower.finish(room);
+        room.pool.remove(std::mem::take(&mut self.counted));
     }
 }
 
 impl StreamContext<'_> {
     pub(crate) fn start_inner(&mut self, choice: Option<ReadAs>) {
-        if choice.is_none() && !self.protocols.inner
-            || usize::from(self.depth) + 1 >= MAX_LAYERS
-            || !self.room.pool.fits(INNER)
-        {
+        let Err(at) = self.inner.find(self.selected) else {
+            return;
+        };
+        if choice.is_none() && !self.protocols.inner || usize::from(self.depth) + 1 >= MAX_LAYERS {
             return;
         }
-        self.room.pool.add(INNER);
+        let counted = INNER + if choice.is_some() { FOLLOWING } else { 0 };
+        if self.inner.0.len() >= self.room.inner_streams || !self.room.pool.fits(counted) {
+            self.room.inner_refused += 1;
+            return;
+        }
+        self.room.pool.add(counted);
         let start = |choice| Start {
             how: How::asked(self.protocols, choice),
             depth: self.depth + 1,
             done: [false; 2],
         };
-        *self.inner = Some(Box::new(Inner {
+        let inner = Box::new(Inner {
             protocol: self.protocols.get(self.index).protocol(),
             follower: choice.map_or(Follower::Done, |choice| Follower::Undecided(start(choice))),
             at: [0; 2],
             over: [false; 2],
-        }));
+            counted,
+        });
+        self.inner.0.insert(at, (self.selected, inner));
     }
 
-    /// Passes on what the dissector made for its inner stream, if that is `good`.
-    fn pass_on_made(&mut self, good: bool) {
+    /// Passes on what the dissector made for the selected stream, if that is `good`.
+    pub(crate) fn pass_on_made(&mut self, good: bool) {
         if self.room.made.is_empty() && !self.room.made_end {
             return;
         }
         // Streams inside use the same place.
         let mut made = std::mem::take(&mut self.room.made);
         let end = std::mem::take(&mut self.room.made_end);
-        if let (Some(inner), true) = (&mut *self.inner, good) {
-            let direction = self.direction;
-            inner.take(self.protocols, direction, &made, end, self.room, self.out);
+        if good {
+            let (number, direction) = (self.selected, self.direction);
+            let (protocols, room) = (self.protocols, &mut *self.room);
+            self.inner
+                .take(number, protocols, direction, &made, end, room, self.out);
         }
         made.clear();
         made.shrink_to(MAX_MADE);
@@ -442,9 +547,7 @@ impl Follower {
                 let side = &mut conversation.sides[index(direction)];
                 side.clear(room);
                 side.done = true;
-                if let Some(inner) = &mut conversation.inner {
-                    inner.lose(direction, room);
-                }
+                conversation.inner.lose(direction, room);
                 if conversation.sides.iter().all(|side| side.done) {
                     self.finish(room);
                 }
@@ -530,6 +633,7 @@ impl Follower {
                 out(Message {
                     direction: *direction,
                     inside: None,
+                    number: None,
                     what: Told::Unrecognized {
                         offset: *offset,
                         bytes,
@@ -547,7 +651,7 @@ impl Follower {
                         ..Side::default()
                     }),
                     depth: start.depth,
-                    inner: None,
+                    inner: InnerStreams::default(),
                     noted: Noted::default(),
                     reserved: 0,
                 })),
@@ -575,10 +679,7 @@ impl Follower {
             }
             conversation.noted.kept.clear(room);
             room.pool.remove(conversation.reserved);
-            if let Some(mut inner) = conversation.inner.take() {
-                inner.follower.finish(room);
-                room.pool.remove(INNER);
-            }
+            conversation.inner.finish(room);
         }
         *self = Self::Done;
     }
@@ -646,9 +747,7 @@ impl Conversation {
                 let lost = side.left.len() as u64 + len - skipped;
                 side.clear(room);
                 side.done = self.dissector.gap(direction, lost) == Resync::GiveUp;
-                if let Some(inner) = &mut self.inner {
-                    inner.lose(direction, room);
-                }
+                self.inner.lose(direction, room);
                 return go_on(self.sides.iter().any(|side| !side.done));
             }
             StreamOut::End { offset, .. } => (offset, &[][..]),
@@ -665,6 +764,7 @@ impl Conversation {
             out: &mut *out,
             inner: &mut self.inner,
             reserved: &mut self.reserved,
+            selected: None,
             depth: self.depth,
             index: self.index,
             stopped: &mut stopped,
@@ -673,8 +773,10 @@ impl Conversation {
         };
         if matches!(found, StreamOut::End { .. }) {
             self.dissector.end(&mut context);
-            context.end_inner();
             context.pass_on_made(true);
+            context
+                .inner
+                .end(protocols, direction, context.room, context.out);
             side.clear(room);
             side.done = true;
             return go_on(!stopped && self.sides.iter().any(|side| !side.done));
@@ -738,6 +840,7 @@ fn read(
             out: &mut *context.out,
             inner: context.inner,
             reserved: context.reserved,
+            selected: None,
             depth: context.depth,
             index: context.index,
             stopped: context.stopped,

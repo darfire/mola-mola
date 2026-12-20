@@ -175,6 +175,20 @@ const FLOODS: &[(&str, Flood)] = &[
         let head = veil::hide(b"GET /a-rather-long-path-that-does-not-end");
         veiled(i, &[b"\x00o", &head[..]].concat())
     }),
+    ("many streams inside", |i| {
+        // Each packet opens 20 streams, whose heads do not end.
+        let (connection, n) = (i / 40, i % 40);
+        let data: Vec<u8> = (n * 20..(n + 1) * 20)
+            .flat_map(|number| {
+                let head = b"GET /a-rather-long-path-that-does-not-end";
+                let message = |kind, data| veil::numbered_message(kind, number as u16, data);
+                [message(b'O', b""), message(b'D', head)].concat()
+            })
+            .collect();
+        let mut packet = segment(connection, 1 + n * data.len() as u64, ACK, &data);
+        packet[22..24].copy_from_slice(&veil::PORT.to_be_bytes());
+        packet
+    }),
     ("heads that grow", |i| {
         let (connection, n) = (i / 40, i % 40);
         match n {

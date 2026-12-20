@@ -37,6 +37,10 @@ pub struct ConnectionLimits {
     /// [stream protocols](crate::StreamProtocol) may take as much again, and
     /// `stream_buffer` each; past either, their connection is no longer looked into.
     pub stream_memory: usize,
+    /// [Inner streams](crate::INNER_DATA) that one connection can have open, such as
+    /// those of a protocol that carries many. 1000 by default; more are
+    /// [not followed](ConnectionStats::inner_refused).
+    pub inner_streams: usize,
 }
 
 impl Default for ConnectionLimits {
@@ -47,6 +51,7 @@ impl Default for ConnectionLimits {
             linger: Duration::from_secs(10),
             stream_buffer: 64 << 10,
             stream_memory: 64 << 20,
+            inner_streams: 1000,
         }
     }
 }
@@ -79,6 +84,9 @@ pub struct ConnectionStats {
     pub gap_bytes: u64,
     /// Early pieces of a stream that disagreed about the same bytes.
     pub conflicts: u64,
+    /// Inner streams that were not followed, as too many were open or there was no
+    /// memory.
+    pub inner_refused: u64,
     /// Early stream data and unfinished messages held now, in bytes.
     pub buffered_bytes: usize,
 }
@@ -98,6 +106,7 @@ impl ConnectionStats {
         self.gaps += other.gaps;
         self.gap_bytes += other.gap_bytes;
         self.conflicts += other.conflicts;
+        self.inner_refused += other.inner_refused;
         self.buffered_bytes += other.buffered_bytes;
     }
 }
@@ -341,6 +350,8 @@ impl Tracker {
                 errors: Vec::new(),
                 made: Vec::new(),
                 made_end: false,
+                inner_streams: limits.inner_streams,
+                inner_refused: 0,
             },
         }
     }
@@ -364,6 +375,7 @@ impl Tracker {
             gaps: counts.gaps,
             gap_bytes: counts.gap_bytes,
             conflicts: counts.conflicts,
+            inner_refused: self.room.inner_refused,
             buffered_bytes: self.buffers.held + self.room.held,
             ..self.stats
         }

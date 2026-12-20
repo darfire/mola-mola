@@ -30,6 +30,7 @@ pub struct Notice<'a, T> {
     /// What happened.
     pub what: T,
     pub(crate) connection: Link<'a>,
+    pub(crate) stream: Option<u64>,
     pub(crate) skip: Option<&'a Cell<bool>>,
     pub(crate) choice: Option<&'a Cell<Option<ReadAs>>>,
 }
@@ -62,6 +63,14 @@ impl<T> Notice<'_, T> {
     /// connection is known, so its own events have none.
     pub fn connection_id(&self) -> Option<ConnectionId> {
         self.connection.id()
+    }
+
+    /// Which of the streams in this connection it is in or about, if a protocol there
+    /// carries several at once and numbers them, as HTTP/2 does. Also for events of
+    /// whatever is inside such a stream. If that numbers streams of its own, this is
+    /// the innermost number. Numbers are only unique within their connection.
+    pub fn stream_id(&self) -> Option<u64> {
+        self.stream
     }
 
     /// Says that the application is done with this connection, which saves the
@@ -402,7 +411,8 @@ pub mod global {
         STREAM_UNRECOGNIZED = OnStreamUnrecognized => Notice<'a, StreamData<'a>>, stream_unrecognized;
         /// Happens for the next bytes of a stream that a protocol made from what it
         /// carries, for example by decrypting it. Their offset counts from the start of
-        /// that stream, and [`Notice::origin`] says which protocol made it. Nothing has
+        /// that stream, and [`Notice::origin`] says which protocol made it, and
+        /// [`Notice::stream_id`] which one it is if that made several. Nothing has
         /// to ask for them with [`Notice::read_as`]. The connection's own bytes are in
         /// [`STREAM_DATA`].
         INNER_DATA = OnInnerData => Notice<'a, StreamData<'a>>, inner_data;
