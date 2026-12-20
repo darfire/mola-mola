@@ -1,0 +1,74 @@
+//! The loopback interface of macOS and the BSDs, which many tunnels there look like too.
+//! Linux has Ethernet headers there instead.
+
+use std::ops::Range;
+
+use mola_core::{
+    Carries, DissectError, FieldId, LayerContext, Next, OnLayer, PacketDissector, ProtocolId,
+    Selector, Value, decode, fields,
+};
+
+use crate::names;
+
+/// The BSD loopback header.
+pub const LOOPBACK: ProtocolId = ProtocolId::new("loopback");
+
+/// Happens for each layer of this protocol.
+pub const LAYER: OnLayer = OnLayer::new(LOOPBACK);
+
+fields! {
+    /// Every field of the loopback header.
+    pub const FIELDS;
+
+    /// Which kind of address the payload has. Each system has its own number for IPv6.
+    pub const FAMILY = FieldId::new(LOOPBACK, "family", family).at(0..4).names(&names::ADDRESS_FAMILIES);
+}
+
+/// Selects a payload by its address family.
+pub fn address_family(number: u32) -> Selector {
+    Selector::Protocol(LOOPBACK, number.into())
+}
+
+/// Reads the family, which is in the byte order of the machine that captured, or
+/// in network byte order. They are all small, so it shows which.
+fn family(data: &[u8], range: Range<usize>) -> Value<'_> {
+    match decode::unsigned(data, range) {
+        Value::Unsigned(number) => u64::from(swapped(number as u32)).into(),
+        other => other,
+    }
+}
+
+fn swapped(number: u32) -> u32 {
+    match number > 0xffff {
+        true => number.swap_bytes(),
+        false => number,
+    }
+}
+
+/// The loopback dissector.
+#[derive(Debug, Clone, Copy)]
+pub struct Loopback;
+
+impl PacketDissector for Loopback {
+    fn protocol(&self) -> ProtocolId {
+        LOOPBACK
+    }
+
+    fn carries(&self) -> Option<&'static [Carries]> {
+        Some(&[Carries::Numbers(LOOPBACK)])
+    }
+
+    fn fields(&self) -> &'static [FieldId] {
+        FIELDS
+    }
+
+    fn parse_frame(
+        &self,
+        data: &[u8],
+        context: &mut LayerContext<'_, '_>,
+    ) -> Result<Next, DissectError> {
+        let number = *data.first_chunk().ok_or(DissectError::Truncated)?;
+        context.select(address_family(swapped(u32::from_be_bytes(number))));
+        Ok(Next::Payload(4..data.len()))
+    }
+}

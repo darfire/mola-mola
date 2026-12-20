@@ -472,6 +472,18 @@ fn udp_datagram_with(src: u16, dst: u16, payload: &[u8]) -> Vec<u8> {
     ports(src, dst, &rest)
 }
 
+/// What Linux cooked captures have in place of an Ethernet header, in both versions.
+fn cooked(frame: &[u8]) -> [(LinkType, Vec<u8>); 2] {
+    let (kind, payload) = (&frame[12..14], &frame[14..]);
+    let first = [&[0, 0, 0, 1, 0, 6, 2, 0, 0, 0, 0, 1, 0, 0], kind, payload];
+    let second = [0, 0, 0, 0, 0, 3, 0, 1, 0, 6, 2, 0, 0, 0, 0, 1, 0, 0];
+    let second = [kind, &second, payload];
+    [
+        (LinkType::LINUX_SLL, first.concat()),
+        (LinkType::LINUX_SLL2, second.concat()),
+    ]
+}
+
 /// Every shape at once: plain, tagged, with options, fragments, raw IPv6, ICMP,
 /// and VXLAN.
 fn shapes() -> Vec<(LinkType, Vec<u8>)> {
@@ -493,6 +505,19 @@ fn shapes() -> Vec<(LinkType, Vec<u8>)> {
     frames
 }
 
+/// In the other link types.
+fn other_links() -> Vec<(LinkType, Vec<u8>)> {
+    let mut frames = Vec::new();
+    for port in [1000u16, 2000, 3000] {
+        let segment = tcp_segment(port, 443);
+        frames.extend(cooked(&shaped(&[], &[], 6, 0x4000, &segment)));
+        frames.extend(cooked(&shaped(&[7], &[], 6, 0x4000, &segment)));
+        let family = [&[30, 0, 0, 0][..], &v6(6, &segment)].concat();
+        frames.push((LinkType::BSD_NULL, family));
+    }
+    frames
+}
+
 fn shaped_packets(frames: &[(LinkType, Vec<u8>)]) -> Vec<Packet<'_>> {
     frames
         .iter()
@@ -510,7 +535,7 @@ fn shaped_packets(frames: &[(LinkType, Vec<u8>)]) -> Vec<Packet<'_>> {
 
 #[test]
 fn fixed_offsets_choose_the_same_workers_as_walking() {
-    let frames = shapes();
+    let frames = [shapes(), other_links()].concat();
     let packets = shaped_packets(&frames);
     let run = |fast| {
         parallel(16)
@@ -519,6 +544,20 @@ fn fixed_offsets_choose_the_same_workers_as_walking() {
             .assignments(packets.iter().copied())
     };
     assert_eq!(run(true), run(false));
+}
+
+/// However it was captured.
+#[test]
+fn a_conversation_has_one_worker_in_every_link_type() {
+    let frame = shaped(&[], &[], 6, 0x4000, &tcp_segment(1000, 443));
+    let mut frames = cooked(&frame).to_vec();
+    frames.push((LinkType::BSD_LOOP, [&[0, 0, 0, 2], &frame[14..]].concat()));
+    frames.push((LinkType::IPV4, frame[14..].to_vec()));
+    frames.push((LinkType::ETHERNET, frame));
+    let packets = shaped_packets(&frames);
+    let assigned = parallel(16).assignments(packets.iter().copied());
+    assert_eq!(assigned.len(), 5);
+    assert!(assigned.iter().all(|worker| *worker == assigned[0]));
 }
 
 #[test]

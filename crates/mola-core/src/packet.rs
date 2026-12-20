@@ -35,14 +35,23 @@ impl fmt::Display for Timestamp {
 pub struct LinkType(pub u16);
 
 impl LinkType {
+    /// The loopback interface of macOS and the BSDs, with the address family in the byte
+    /// order of the machine.
+    pub const BSD_NULL: Self = Self(0);
     /// Ethernet.
     pub const ETHERNET: Self = Self(1);
     /// Raw IPv4 or IPv6, with no link-layer header.
     pub const RAW_IP: Self = Self(101);
+    /// The loopback interface of OpenBSD, with the address family in network byte order.
+    pub const BSD_LOOP: Self = Self(108);
+    /// Linux cooked capture, from every interface at once.
+    pub const LINUX_SLL: Self = Self(113);
     /// Raw IPv4, with no link-layer header.
     pub const IPV4: Self = Self(228);
     /// Raw IPv6, with no link-layer header.
     pub const IPV6: Self = Self(229);
+    /// Linux cooked capture, version 2.
+    pub const LINUX_SLL2: Self = Self(276);
 }
 
 /// One captured packet, borrowing its bytes from the source.

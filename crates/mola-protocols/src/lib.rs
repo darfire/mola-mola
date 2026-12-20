@@ -17,7 +17,9 @@ pub mod ipv6;
 pub mod ipv6_ext;
 #[cfg(feature = "decrypt")]
 pub mod keys;
+pub mod loopback;
 mod names;
+pub mod sll;
 pub mod tcp;
 pub mod tls;
 pub mod udp;
@@ -31,15 +33,17 @@ use mola_core::{FlowKey, LinkType, ProtocolId, Registry, Selector};
 /// protocol, the same in both directions, from the first layer with ports.
 ///
 /// Stacks of Ethernet, an optional VLAN tag, IPv4 or IPv6, then TCP or UDP are
-/// read at fixed offsets; so are raw IP captures. ICMP and other protocols
+/// read at fixed offsets; so are raw IP and Linux cooked captures. ICMP and other protocols
 /// without ports go by their addresses. A walk-based key comes last, for
 /// everything else. UDP tunnels such as VXLAN set their outer source port from
 /// the inner flow, so tunneled traffic spreads too.
 pub fn flow_keys() -> Vec<FlowKey> {
     use ethernet::ETHERNET;
+    use sll::SLL;
+    use sll::v2::SLL2;
     use vlan::VLAN;
     let mut keys = Vec::new();
-    let links: [&[ProtocolId]; 3] = [&[ETHERNET], &[ETHERNET, VLAN], &[]];
+    let links: [&[ProtocolId]; 5] = [&[ETHERNET], &[ETHERNET, VLAN], &[], &[SLL], &[SLL2]];
     for link in links {
         for (ip, src, dst) in [
             (ipv4::IPV4, ipv4::SRC, ipv4::DST),
@@ -80,15 +84,28 @@ pub fn registry() -> Registry {
         .bind(ethernet::ether_type(0x8100), vlan::VLAN)
         .bind(ethernet::ether_type(0x88a8), vlan::VLAN)
         .bind(ethernet::ether_type(0x9100), vlan::VLAN)
+        .register(sll::Sll)
+        .bind(Selector::LinkType(LinkType::LINUX_SLL), sll::SLL)
+        .register(sll::v2::Sll2)
+        .bind(Selector::LinkType(LinkType::LINUX_SLL2), sll::v2::SLL2)
+        .register(loopback::Loopback)
+        .bind(Selector::LinkType(LinkType::BSD_NULL), loopback::LOOPBACK)
+        .bind(Selector::LinkType(LinkType::BSD_LOOP), loopback::LOOPBACK)
         .register(arp::Arp)
         .bind(ethernet::ether_type(0x0806), arp::ARP)
         .register(ipv4::Ipv4)
         .bind(Selector::LinkType(LinkType::IPV4), ipv4::IPV4)
         .bind(ethernet::ether_type(0x0800), ipv4::IPV4)
+        .bind(loopback::address_family(2), ipv4::IPV4)
         .bind(ip::protocol(4), ipv4::IPV4)
         .register(ipv6::Ipv6)
         .bind(Selector::LinkType(LinkType::IPV6), ipv6::IPV6)
         .bind(ethernet::ether_type(0x86dd), ipv6::IPV6)
+        // Windows, NetBSD and OpenBSD, FreeBSD, macOS.
+        .bind(loopback::address_family(23), ipv6::IPV6)
+        .bind(loopback::address_family(24), ipv6::IPV6)
+        .bind(loopback::address_family(28), ipv6::IPV6)
+        .bind(loopback::address_family(30), ipv6::IPV6)
         .bind(ip::protocol(41), ipv6::IPV6)
         .register(ipv6_ext::Ipv6Options)
         .bind(ip::protocol(0), ipv6_ext::IPV6_OPTIONS)

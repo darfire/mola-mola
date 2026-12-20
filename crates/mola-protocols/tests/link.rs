@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use mola_core::*;
-use mola_protocols::{arp, ethernet, vlan};
+use mola_protocols::{arp, ethernet, ipv4, loopback, sll, vlan};
 
 const DST: [u8; 6] = [0xff; 6];
 const SRC: [u8; 6] = [0, 0x0b, 0x82, 1, 0xfc, 0x42];
@@ -185,4 +185,114 @@ fn every_cut_point_is_reported_and_never_panics() {
         }
     }
     torture(LinkType::ETHERNET, &data);
+}
+
+/// Linux cooked headers with an address of this length, both versions.
+fn cooked(address_length: u8, kind: u16, payload: &[u8]) -> [(LinkType, Vec<u8>); 2] {
+    let kind = kind.to_be_bytes();
+    let address = [SRC[0], SRC[1], SRC[2], SRC[3], SRC[4], SRC[5], 0, 0];
+    let first = [
+        &[0, 4, 0, 1, 0, address_length],
+        &address[..],
+        &kind,
+        payload,
+    ];
+    let second = [0, 0, 0, 0, 0, 3, 0, 1, 4, address_length];
+    let second = [&kind, &second[..], &address, payload];
+    [
+        (LinkType::LINUX_SLL, first.concat()),
+        (LinkType::LINUX_SLL2, second.concat()),
+    ]
+}
+
+#[test]
+fn linux_cooked_headers() {
+    let [(link, first), (link2, second)] = cooked(6, 0x0806, ARP_REQUEST);
+    let events = run_on(link, &first);
+    assert_eq!(names(&events), ["sll", "arp"]);
+    let expected = [
+        ("packet_type", 4u8.into()),
+        ("hardware_type", 1u8.into()),
+        ("address_length", 6u8.into()),
+        ("src", SRC.into()),
+        ("type", 0x0806u16.into()),
+    ];
+    assert_eq!(fields(layers(&events)[0]), expected);
+    let events = run_on(link2, &second);
+    assert_eq!(names(&events), ["sll2", "arp"]);
+    let expected = [
+        ("type", 0x0806u16.into()),
+        ("interface", 3u8.into()),
+        ("hardware_type", 1u8.into()),
+        ("packet_type", 4u8.into()),
+        ("address_length", 6u8.into()),
+        ("src", SRC.into()),
+    ];
+    assert_eq!(fields(layers(&events)[0]), expected);
+    torture(link, &first);
+    torture(link2, &second);
+}
+
+#[test]
+fn filters_look_into_the_new_link_types() {
+    let mut packet = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 200, 0, 0];
+    packet.extend([10, 0, 0, 1, 10, 0, 0, 2]);
+    let mut captured = cooked(6, 0x0800, &packet).to_vec();
+    captured.push((LinkType::BSD_NULL, [&[2, 0, 0, 0], &packet[..]].concat()));
+    let source = |last| Filter::Field(ipv4::SRC, std::net::IpAddr::from([10, 0, 0, last]).into());
+    for (link, data) in captured {
+        assert!(passes(source(1), link, &data));
+        assert!(!passes(source(2), link, &data));
+    }
+}
+
+#[test]
+fn linux_cooked_addresses_have_any_length() {
+    // Tunnels have none, and some have more than there is room for.
+    for (length, expected) in [(0, None), (4, Some(4)), (8, Some(8)), (20, Some(8))] {
+        for (link, data) in cooked(length, 0x0806, ARP_REQUEST) {
+            let events = run_on(link, &data);
+            let layer = layers(&events)[0];
+            let address = layer.value(sll::SRC).or(layer.value(sll::v2::SRC));
+            let found = address.map(|address| match address {
+                Value::Bytes(bytes) => bytes.len(),
+                other => panic!("{other:?}"),
+            });
+            assert_eq!(found, expected, "{link:?}");
+            assert_eq!(names(&events).last(), Some(&"arp"));
+        }
+    }
+    // Linux's own number for frames without an Ethernet type.
+    for (link, data) in cooked(6, 4, b"llc") {
+        let events = run_on(link, &data);
+        assert!(matches!(events[1], EventKind::Undissected { len: 3, .. }));
+    }
+}
+
+#[test]
+fn loopback_in_either_byte_order() {
+    let mut packet = vec![0x45, 0, 0, 20, 0, 0, 0, 0, 64, 200, 0, 0];
+    packet.extend([127, 0, 0, 1, 127, 0, 0, 1]);
+    let mut v6 = vec![0x60, 0, 0, 0, 0, 0, 59, 1];
+    v6.extend([0; 32]);
+    let families = [(2u32, "ipv4", &packet), (24, "ipv6", &v6)];
+    let families = families
+        .into_iter()
+        .chain([(28, "ipv6", &v6), (30, "ipv6", &v6)]);
+    for (family, expected, payload) in families {
+        for bytes in [family.to_le_bytes(), family.to_be_bytes()] {
+            for link in [LinkType::BSD_NULL, LinkType::BSD_LOOP] {
+                let data = [&bytes, &payload[..]].concat();
+                let events = run_on(link, &data);
+                assert_eq!(names(&events), ["loopback", expected]);
+                let found = layers(&events)[0].value(loopback::FAMILY);
+                assert_eq!(found, Some(family.into()));
+                torture(link, &data);
+            }
+        }
+    }
+    let events = run_on(LinkType::BSD_NULL, &[7, 0, 0, 0, 1, 2]);
+    assert!(matches!(events[1], EventKind::Undissected { len: 2, .. }));
+    let events = run_on(LinkType::BSD_NULL, &[2, 0, 0]);
+    assert_eq!(layers(&events)[0].error, Some(DissectError::Truncated));
 }

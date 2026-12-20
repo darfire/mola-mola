@@ -697,3 +697,39 @@ pub(crate) const HTTP2_ERRORS: Names = Names::new(&[
     (12, "INADEQUATE_SECURITY"),
     (13, "HTTP_1_1_REQUIRED"),
 ]);
+
+/// Whom a packet is for, as Linux tells.
+pub(crate) const LINUX_PACKET_TYPES: Names = Names::new(&[
+    (0, "to this machine"),
+    (1, "broadcast"),
+    (2, "multicast"),
+    (3, "to another machine"),
+    (4, "from this machine"),
+]);
+
+/// Kinds of interfaces, as Linux numbers them.
+pub(crate) const LINUX_HARDWARE: Names = Names::new(&[
+    (1, "Ethernet"),
+    (32, "InfiniBand"),
+    (280, "CAN"),
+    (512, "PPP"),
+    (768, "IPv4 tunnel"),
+    (769, "IPv6 tunnel"),
+    (772, "loopback"),
+    (776, "IPv6 in IPv4 tunnel"),
+    (778, "GRE"),
+    (801, "Wi-Fi"),
+    (803, "Wi-Fi with radio information"),
+    (823, "GRE over IPv6"),
+    (824, "Netlink"),
+    (65534, "none"),
+]);
+
+/// Address families, of which each system has its own for IPv6.
+pub(crate) const ADDRESS_FAMILIES: Names = Names::new(&[
+    (2, "IPv4"),
+    (23, "IPv6"),
+    (24, "IPv6"),
+    (28, "IPv6"),
+    (30, "IPv6"),
+]);
