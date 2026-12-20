@@ -19,10 +19,11 @@ use std::process::ExitCode;
 
 use mola_core::{
     BuildError, CONNECTION_START, Field, Mola, Notice, Origin, PACKET, PacketEvent, ProtocolEvent,
-    UNDISSECTED, UndissectedReason, Value,
+    STREAM_CONFLICT, STREAM_GAP, STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, UNDISSECTED,
+    UndissectedReason, Value,
 };
 use mola_io::CaptureReader;
-use mola_protocols::{registry, tls};
+use mola_protocols::{registry, tcp, tls};
 
 /// Values of more bytes than this are cut short.
 const MAX_BYTES: usize = 24;
@@ -90,6 +91,27 @@ fn analyzer(only: Option<u64>) -> Result<Mola<Tree>, BuildError> {
                 "first packet of a {} connection",
                 start.connection.protocol
             ));
+        })
+        .on(STREAM_RETRANSMISSION, |tree, found| {
+            tree.note(format_args!("warning: {} bytes sent again", found.len));
+        })
+        .on(STREAM_OUT_OF_ORDER, |tree, found| {
+            tree.note(format_args!("warning: {} bytes too early", found.ahead));
+        })
+        .on(STREAM_CONFLICT, |tree, found| {
+            let len = found.dropped.len();
+            tree.note(format_args!(
+                "warning: {len} bytes sent again with other contents"
+            ));
+        })
+        .on(STREAM_GAP, |tree, gap| {
+            tree.note(format_args!(
+                "warning: {} bytes before this were never seen",
+                gap.len
+            ));
+        })
+        .on(tcp::ZERO_WINDOW, |tree, _| {
+            tree.note(format_args!("warning: no room for more data"));
         })
         .on(tls::RECORD, message)
         .on(tls::CLIENT_HELLO, message)

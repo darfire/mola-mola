@@ -65,7 +65,8 @@ pub struct ConnectionStats {
     pub evicted: u64,
     /// Stream segments that arrived ahead of a hole.
     pub out_of_order: u64,
-    /// Stream bytes that arrived again after being passed on.
+    /// Stream bytes that arrived again. See
+    /// [`STREAM_RETRANSMISSION`](crate::STREAM_RETRANSMISSION).
     pub retransmitted_bytes: u64,
     /// Connections that the application chose to skip.
     pub skipped: u64,

@@ -10,7 +10,8 @@ use std::ops::{Deref, Range};
 use crate::connection::{Connection, Link};
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, Field, FieldId, Layer, Origin,
-    PacketEvent, ProtocolId, StreamData, StreamEnd, StreamGap, Timestamp, UndissectedReason, Value,
+    PacketEvent, ProtocolId, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
+    StreamRetransmission, Timestamp, UndissectedReason, Value,
 };
 
 /// Something that happened, and where.
@@ -159,6 +160,9 @@ pub struct Callbacks<S> {
     pub(crate) stream_data: Vec<Callback<S, global::OnStreamData>>,
     pub(crate) stream_gap: Vec<Callback<S, global::OnStreamGap>>,
     pub(crate) stream_end: Vec<Callback<S, global::OnStreamEnd>>,
+    pub(crate) stream_retransmission: Vec<Callback<S, global::OnStreamRetransmission>>,
+    pub(crate) stream_out_of_order: Vec<Callback<S, global::OnStreamOutOfOrder>>,
+    pub(crate) stream_conflict: Vec<Callback<S, global::OnStreamConflict>>,
 }
 
 impl<S> Default for Callbacks<S> {
@@ -175,6 +179,9 @@ impl<S> Default for Callbacks<S> {
             stream_data: Vec::new(),
             stream_gap: Vec::new(),
             stream_end: Vec::new(),
+            stream_retransmission: Vec::new(),
+            stream_out_of_order: Vec::new(),
+            stream_conflict: Vec::new(),
         }
     }
 }
@@ -272,10 +279,23 @@ pub mod global {
         STREAM_GAP = OnStreamGap => Notice<'a, StreamGap>, stream_gap;
         /// Happens when one direction of a stream is closed.
         STREAM_END = OnStreamEnd => Notice<'a, StreamEnd>, stream_end;
+        /// Happens when stream data arrives again: usually a retransmission, because
+        /// it or its acknowledgment was lost on the way. A keep-alive that repeats one
+        /// byte counts too, and so does data that comes after its
+        /// [gap](STREAM_GAP) was reported.
+        STREAM_RETRANSMISSION = OnStreamRetransmission => Notice<'a, StreamRetransmission>, stream_retransmission;
+        /// Happens when a segment arrives before the data that goes before it, which
+        /// was lost or took longer. Its data waits, and is part of the stream later.
+        STREAM_OUT_OF_ORDER = OnStreamOutOfOrder => Notice<'a, StreamOutOfOrder>, stream_out_of_order;
+        /// Happens when stream data arrives again with other contents, which no
+        /// proper sender does. It can be an attempt to show an analyzer something
+        /// else than the receiver. Noticed only while the first version waits for
+        /// data before it, since nothing is kept once it was passed on.
+        STREAM_CONFLICT = OnStreamConflict => Notice<'a, StreamConflict<'a>>, stream_conflict;
     }
 }
 
 pub use global::{
-    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, PACKET, STREAM_DATA,
-    STREAM_END, STREAM_GAP, UNDISSECTED,
+    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, PACKET, STREAM_CONFLICT,
+    STREAM_DATA, STREAM_END, STREAM_GAP, STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, UNDISSECTED,
 };

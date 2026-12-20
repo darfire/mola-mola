@@ -90,6 +90,50 @@ pub struct StreamEnd {
     pub offset: u64,
 }
 
+/// Stream data that was seen before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamRetransmission {
+    /// The connection.
+    pub connection: ConnectionId,
+    /// Which side sent it again.
+    pub direction: crate::Direction,
+    /// Where it starts in that side's stream.
+    pub offset: u64,
+    /// How many bytes came again.
+    pub len: u64,
+}
+
+/// A segment that arrived before the data that goes before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamOutOfOrder {
+    /// The connection.
+    pub connection: ConnectionId,
+    /// Which side sent it.
+    pub direction: crate::Direction,
+    /// Where it starts in that side's stream.
+    pub offset: u64,
+    /// How many bytes it has.
+    pub len: u64,
+    /// How many bytes there are between the end of what was passed on and this
+    /// segment. Some of them may be waiting already.
+    pub ahead: u64,
+}
+
+/// Two versions of the same stream bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamConflict<'a> {
+    /// The connection.
+    pub connection: ConnectionId,
+    /// Which side sent them.
+    pub direction: crate::Direction,
+    /// Where they start in that side's stream.
+    pub offset: u64,
+    /// The version that arrived first, which the stream has.
+    pub kept: Cow<'a, [u8]>,
+    /// The version that arrived now, as long as the other one.
+    pub dropped: Cow<'a, [u8]>,
+}
+
 /// Tells connections apart, within one run, also across workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ConnectionId(pub u64);

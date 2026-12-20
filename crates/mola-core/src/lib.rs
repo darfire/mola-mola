@@ -34,12 +34,13 @@ pub use dissect::{
 };
 pub use event::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, DiscardReason, EndReason, Field, Layer,
-    Origin, Piece, StreamData, StreamEnd, StreamGap, UndissectedReason, Value,
+    Origin, Piece, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
+    StreamRetransmission, UndissectedReason, Value,
 };
 pub use events::{
     CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, DISCARDED, EventType,
-    Notice, OnLayer, PACKET, ProtocolEvent, STREAM_DATA, STREAM_END, STREAM_GAP, UNDISSECTED,
-    Undissected, global,
+    Notice, OnLayer, PACKET, ProtocolEvent, STREAM_CONFLICT, STREAM_DATA, STREAM_END, STREAM_GAP,
+    STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, UNDISSECTED, Undissected, global,
 };
 pub use filter::Filter;
 pub use id::{EventId, FieldId, ProtocolId};

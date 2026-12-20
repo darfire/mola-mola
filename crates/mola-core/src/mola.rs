@@ -19,8 +19,8 @@ use crate::{
     BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Discard, DissectError, EventId,
     EventType, Field, Filter, FlowKey, Fragment, Keys, Layer, LayerContext, Next, Notice, Origin,
     Packet, Parallel, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry,
-    Segment, Selector, Signal, StreamData, StreamEnd, StreamGap, Timestamp, Undissected,
-    UndissectedReason,
+    Segment, Selector, Signal, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
+    StreamRetransmission, Timestamp, Undissected, UndissectedReason,
 };
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
@@ -194,6 +194,9 @@ impl<S> Builder<S> {
         let callbacks = self.callbacks;
         let streams = !callbacks.stream_data.is_empty()
             || !callbacks.stream_gap.is_empty()
+            || !callbacks.stream_retransmission.is_empty()
+            || !callbacks.stream_out_of_order.is_empty()
+            || !callbacks.stream_conflict.is_empty()
             || !callbacks.stream_end.is_empty();
         let needs = Needs {
             layers: callbacks.layer.iter().map(|(p, _)| *p).collect(),
@@ -1174,6 +1177,64 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 callback(state, &mut at.notice(of, what));
             }
         }
+        Out::Stream(
+            of,
+            StreamOut::Repeated {
+                direction,
+                offset,
+                len,
+            },
+        ) => {
+            for callback in &callbacks.stream_retransmission {
+                let what = StreamRetransmission {
+                    connection: of.id(),
+                    direction,
+                    offset,
+                    len,
+                };
+                callback(state, &mut at.notice(of, what));
+            }
+        }
+        Out::Stream(
+            of,
+            StreamOut::Early {
+                direction,
+                offset,
+                len,
+                ahead,
+            },
+        ) => {
+            for callback in &callbacks.stream_out_of_order {
+                let what = StreamOutOfOrder {
+                    connection: of.id(),
+                    direction,
+                    offset,
+                    len,
+                    ahead,
+                };
+                callback(state, &mut at.notice(of, what));
+            }
+        }
+        Out::Stream(
+            of,
+            StreamOut::Conflict {
+                direction,
+                offset,
+                kept,
+                dropped,
+            },
+        ) => {
+            for callback in &callbacks.stream_conflict {
+                let what = StreamConflict {
+                    connection: of.id(),
+                    direction,
+                    offset,
+                    kept: Cow::Borrowed(kept),
+                    dropped: Cow::Borrowed(dropped),
+                };
+                callback(state, &mut at.notice(of, what));
+            }
+        }
         Out::Message(of, message) => {
             let Message {
                 protocol,
@@ -1226,8 +1287,6 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                 callback(state, &mut at.notice(of, what));
             }
         }
-        // What else was noticed is only counted.
-        Out::Stream(..) => {}
     }
 }
 

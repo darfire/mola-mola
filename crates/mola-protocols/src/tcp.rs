@@ -4,9 +4,9 @@ use std::ops::Range;
 use std::time::Duration;
 
 use mola_core::{
-    Carries, Connections, DissectError, FieldId, FieldList, Filter, LayerContext, Layout, Next,
-    NextProtocol, OnLayer, PacketDissector, ProtocolId, Require, Segment, Selector, Signal, Value,
-    decode, fields,
+    Carries, Connections, DissectError, EventId, FieldId, FieldList, Filter, LayerContext, Layout,
+    Next, NextProtocol, OnLayer, PacketDissector, ProtocolId, Require, Segment, Selector, Signal,
+    Value, decode, fields,
 };
 
 use crate::be16;
@@ -16,6 +16,10 @@ pub const TCP: ProtocolId = ProtocolId::new("tcp");
 
 /// Happens for each layer of this protocol.
 pub const LAYER: OnLayer = OnLayer::new(TCP);
+
+/// The receiver has no room: its window is zero, so the other side must wait. Happens
+/// for each such segment, except when it opens, closes or aborts the connection.
+pub const ZERO_WINDOW: EventId = EventId::new(TCP, "zero_window");
 
 fields! {
     /// Every field of TCP.
@@ -119,6 +123,10 @@ impl PacketDissector for Tcp {
         &[SRC_PORT, DST_PORT]
     }
 
+    fn events(&self) -> &'static [EventId] {
+        &[ZERO_WINDOW]
+    }
+
     fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
         &[(SRC_PORT, DST_PORT)]
     }
@@ -177,6 +185,9 @@ impl PacketDissector for Tcp {
         };
         if let Some(signal) = signal {
             context.signal(signal);
+        }
+        if signal.is_none() && be16(data, 14) == 0 {
+            context.event(ZERO_WINDOW, 14..16);
         }
         // Where its data belongs in the stream.
         context.segment(Segment {
