@@ -24,6 +24,10 @@ name = "mola-core"
 version = "0.1.0"
 
 [[package]]
+name = "mola-decrypt"
+version = "0.1.0"
+
+[[package]]
 name = "mola-io"
 version = "0.1.0"
 dependencies = [
