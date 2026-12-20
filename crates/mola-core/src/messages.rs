@@ -5,6 +5,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::memory::{ALLOCATION, Pool};
 use crate::streams::StreamOut;
 use crate::{Direction, EventId, Probe, Resync, StreamContext, StreamDissector, StreamProtocol};
 
@@ -56,17 +57,12 @@ pub(crate) struct Message<'a> {
 /// Memory for unfinished messages, shared by every connection of a worker.
 #[derive(Debug)]
 pub(crate) struct Room {
-    /// Emptied buffers, kept to avoid allocating.
-    pub spare: Vec<Vec<u8>>,
+    pub pool: Pool,
     pub held: usize,
     pub per_direction: usize,
-    pub total: usize,
     /// How many streams each protocol gave up on, by its place in the list.
     pub errors: Vec<u64>,
 }
-
-/// Most emptied buffers kept for reuse.
-const MAX_SPARE: usize = 256;
 
 impl Room {
     pub fn count_error(&mut self, index: usize) {
@@ -81,14 +77,17 @@ impl Room {
         if bytes.is_empty() {
             return true;
         }
-        if buffer.len() + bytes.len() > self.per_direction || self.held + bytes.len() > self.total {
+        let len = buffer.len() + bytes.len();
+        // A buffer that is too small doubles.
+        let more = match len > buffer.capacity() {
+            true => len.max(2 * buffer.capacity()) - buffer.capacity() + ALLOCATION,
+            false => 0,
+        };
+        if len > self.per_direction || !self.pool.fits(more) {
             return false;
         }
-        if buffer.capacity() == 0 {
-            *buffer = self.spare.pop().unwrap_or_default();
-        }
         self.held += bytes.len();
-        buffer.extend_from_slice(bytes);
+        self.pool.extend(buffer, bytes);
         true
     }
 
@@ -102,12 +101,9 @@ impl Room {
         }
     }
 
-    fn give_back(&mut self, mut buffer: Vec<u8>) {
+    fn give_back(&mut self, buffer: Vec<u8>) {
         self.held -= buffer.len();
-        if buffer.capacity() > 0 && self.spare.len() < MAX_SPARE {
-            buffer.clear();
-            self.spare.push(buffer);
-        }
+        self.pool.give_back(buffer);
     }
 }
 
@@ -121,6 +117,10 @@ pub(crate) enum Follower {
     /// Nothing more is wanted.
     Done,
 }
+
+/// What following a connection takes besides its unfinished messages, if the
+/// dissector's own state is not unusually large.
+pub(crate) const FOLLOWING: usize = size_of::<Conversation>() + 512 + 2 * ALLOCATION;
 
 pub(crate) struct Conversation {
     /// Its protocol's place in the list.

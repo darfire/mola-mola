@@ -217,7 +217,7 @@ const MAX_METHOD: usize = 40;
 const MAX_SIZE_LINE: usize = 4096;
 
 /// Most requests whose answer is still to come, for each connection.
-const MAX_WAITING: usize = 1000;
+const MAX_WAITING: usize = 256;
 
 /// The line that starts at `at`, without its end, and where the next one starts.
 /// `None` if it is not all there.

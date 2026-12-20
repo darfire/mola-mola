@@ -17,6 +17,7 @@ mod filter;
 mod hash;
 mod id;
 mod keys;
+mod memory;
 mod messages;
 mod mola;
 mod packet;

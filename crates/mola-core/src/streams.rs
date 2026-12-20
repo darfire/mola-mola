@@ -7,6 +7,7 @@
 //! still waiting are.
 
 use crate::Direction;
+use crate::memory::{ALLOCATION, Memory, Pool};
 
 /// Where a segment of a stream belongs, as its protocol says. See
 /// [`LayerContext::segment`](crate::LayerContext::segment).
@@ -75,42 +76,45 @@ pub(crate) struct StreamCounts {
 /// Memory for early data, shared by every stream of a worker.
 #[derive(Debug)]
 pub(crate) struct Buffers {
-    /// Emptied buffers, kept to avoid allocating.
-    spare: Vec<Vec<u8>>,
+    pool: Pool,
     /// Bytes held for early data now.
     pub held: usize,
     pub per_direction: usize,
-    pub total: usize,
     pub counts: StreamCounts,
 }
 
-/// Most emptied buffers kept for reuse.
-const MAX_SPARE: usize = 256;
+/// What a piece of early data takes besides its bytes: its place in a list that has
+/// up to twice the room it needs.
+const PIECE: usize = 2 * size_of::<Early>() + ALLOCATION;
 
 impl Buffers {
-    pub fn new(per_direction: usize, total: usize) -> Self {
+    pub fn new(per_direction: usize, memory: Memory) -> Self {
         Self {
-            spare: Vec::new(),
+            pool: Pool::new(memory),
             held: 0,
             per_direction,
-            total,
             counts: StreamCounts::default(),
         }
     }
 
+    /// Whether one direction that holds these pieces can hold another.
+    fn has_room(&mut self, pieces: usize, len: usize) -> bool {
+        // Tiny pieces would take much more than their bytes, and long to go through.
+        pieces < self.per_direction / 64 + 8 && self.pool.fits(len + PIECE + ALLOCATION)
+    }
+
     fn copy(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut buffer = self.spare.pop().unwrap_or_default();
-        buffer.extend_from_slice(bytes);
+        let mut buffer = Vec::new();
+        self.pool.extend(&mut buffer, bytes);
+        self.pool.add(PIECE);
         self.held += bytes.len();
         buffer
     }
 
-    fn give_back(&mut self, mut buffer: Vec<u8>) {
+    fn give_back(&mut self, buffer: Vec<u8>) {
         self.held -= buffer.len();
-        if self.spare.len() < MAX_SPARE {
-            buffer.clear();
-            self.spare.push(buffer);
-        }
+        self.pool.remove(PIECE);
+        self.pool.give_back(buffer);
     }
 }
 
@@ -196,9 +200,11 @@ impl Stream {
                 });
             }
             let too_far = ahead > buffers.per_direction as i64;
-            let too_much = self.buffered + len > buffers.per_direction
-                || buffers.held + payload.len() > buffers.total;
-            if ahead > 0 && !too_far && !too_much {
+            let fits = ahead > 0
+                && !too_far
+                && self.buffered + len <= buffers.per_direction
+                && buffers.has_room(self.pending.len(), payload.len());
+            if fits {
                 self.hold(at, payload, missing, buffers);
             } else {
                 if ahead > 0 {
@@ -229,7 +235,7 @@ impl Stream {
 
     /// Gives back what is still held, without passing it on.
     pub fn release(&mut self, buffers: &mut Buffers) {
-        for early in self.pending.drain(..) {
+        for early in std::mem::take(&mut self.pending) {
             buffers.give_back(early.bytes);
         }
         self.buffered = 0;
@@ -367,7 +373,7 @@ impl Stream {
                 let place = self.pending.partition_point(|early| early.at <= end);
                 let early = Early {
                     at: end,
-                    bytes: Vec::new(),
+                    bytes: buffers.copy(&[]),
                     missing,
                 };
                 self.buffered += missing;
@@ -385,6 +391,11 @@ impl Stream {
     ) {
         while self.first_early().is_some_and(|at| at <= self.offset) {
             let early = self.pending.remove(0);
+            let (len, room) = (self.pending.len(), self.pending.capacity());
+            if len == 0 || room > 8 && len < room / 4 {
+                // Connections may stay for long, and there may be many.
+                self.pending.shrink_to(len * 2);
+            }
             self.buffered -= early.bytes.len() + early.missing;
             self.cut(early.end() + early.missing as u64, early.missing);
             let seen = (self.offset - early.at) as usize;
@@ -493,7 +504,7 @@ mod tests {
     /// `_` at the end of a segment's data stands for a byte not captured.
     fn run(segments: &[(u32, bool, bool, &str)], per_direction: usize) -> (String, StreamCounts) {
         let mut stream = Stream::default();
-        let mut buffers = Buffers::new(per_direction, 1 << 20);
+        let mut buffers = Buffers::new(per_direction, Memory::new(1 << 20));
         let mut text = String::new();
         let mut expected = 0;
         for &(seq, syn, fin, data) in segments {
@@ -635,7 +646,7 @@ mod tests {
     /// The findings of each segment, as text.
     fn findings(segments: &[(u32, &str)]) -> Vec<Vec<String>> {
         let mut stream = Stream::default();
-        let mut buffers = Buffers::new(1024, 1024);
+        let mut buffers = Buffers::new(1024, Memory::new(2048));
         let text = |bytes: &[u8]| std::str::from_utf8(bytes).unwrap().to_owned();
         let each = segments.iter().map(|&(seq, data)| {
             let (syn, fin) = (false, false);
@@ -709,7 +720,7 @@ mod tests {
         };
         for _ in 0..2000 {
             let mut stream = Stream::default();
-            let mut buffers = Buffers::new(1024, 1024);
+            let mut buffers = Buffers::new(1024, Memory::new(1 << 20));
             let mut first: [Option<u8>; 64] = [None; 64];
             let (mut passed, mut again, mut conflicts) = (Vec::new(), 0, false);
             // The first one says where the stream starts.
@@ -765,6 +776,7 @@ mod tests {
             assert_eq!(buffers.counts.retransmitted_bytes, again);
             assert_eq!(buffers.counts.conflicts > 0, conflicts);
             assert_eq!(buffers.held, 0);
+            assert!(buffers.pool.fits(1 << 20), "all was given back");
         }
     }
 

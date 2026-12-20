@@ -3,13 +3,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
+use crate::memory::{ALLOCATION, Memory};
 use crate::{Discard, DiscardReason, FragmentKey, Piece, ProtocolId, Timestamp};
 
 /// How much may be held while putting fragmented payloads back together, and
 /// for how long. Workers share it out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReassemblyLimits {
-    /// Bytes held for incomplete payloads, in all. 4 MiB by default.
+    /// Bytes held for incomplete payloads, in all, with what it takes to keep track of
+    /// them. 4 MiB by default.
     pub memory: usize,
     /// Incomplete payloads at once. 1024 by default.
     pub payloads: usize,
@@ -87,6 +89,10 @@ pub(crate) struct Reassembler {
     /// one out and taking it back moves a pointer rather than the whole thing.
     #[allow(clippy::vec_box)]
     spare: Vec<Box<Assembly>>,
+    /// What payloads take, spare ones included.
+    memory: Memory,
+    spare_bytes: usize,
+    /// Their bytes.
     held: usize,
     serial: u64,
     /// The latest capture time seen.
@@ -106,6 +112,32 @@ pub(crate) struct Assembly {
     /// The length, once the last piece arrived.
     total: Option<usize>,
     pub(crate) pieces: Vec<Piece>,
+    /// What was counted for it.
+    size: usize,
+}
+
+/// What a payload takes besides its lists: itself, and its places in the table and
+/// in a queue.
+const PAYLOAD: usize = size_of::<Assembly>() + 6 * size_of::<(Id, u64)>() + 4 * ALLOCATION;
+
+/// What a list takes once it has so many more items.
+fn grown<T>(list: &Vec<T>, len: usize) -> usize {
+    let room = match len > list.capacity() {
+        true => len.max(2 * list.capacity()).max(4),
+        false => list.capacity(),
+    };
+    room * size_of::<T>()
+}
+
+impl Assembly {
+    /// What it takes, or would with data up to `end` and another piece.
+    fn size(&self, more: Option<usize>) -> usize {
+        let another = usize::from(more.is_some());
+        PAYLOAD
+            + grown(&self.data, more.unwrap_or(0))
+            + grown(&self.have, self.have.len() + another)
+            + grown(&self.pieces, self.pieces.len() + another)
+    }
 }
 
 /// A piece that just arrived.
@@ -128,9 +160,12 @@ pub(crate) struct Arrival<'a> {
 const MAX_SPARE: usize = 64;
 
 impl Reassembler {
-    pub fn new(limits: ReassemblyLimits) -> Self {
+    /// `memory` is the limit for bytes, not the one in `limits`.
+    pub fn new(limits: ReassemblyLimits, memory: Memory) -> Self {
         Self {
             limits,
+            memory,
+            spare_bytes: 0,
             open: HashMap::new(),
             order: Vec::new(),
             spare: Vec::new(),
@@ -195,7 +230,7 @@ impl Reassembler {
         let id = (arrival.protocol, arrival.key);
         let (offset, bytes) = (arrival.offset, arrival.bytes);
         let end = offset.saturating_add(bytes.len());
-        if end > self.limits.max_payload || end > self.limits.memory {
+        if end > self.limits.max_payload || end > self.memory.limit() {
             if self.open.contains_key(&id) {
                 self.give_up(&id, DiscardReason::TooLarge, discard);
             } else {
@@ -234,9 +269,11 @@ impl Reassembler {
         }
 
         let grow = end.saturating_sub(assembly.data.len());
-        while self.held + grow > self.limits.memory {
+        let more = assembly.size(Some(end)) - assembly.size;
+        while !self.fits(more) {
             if !self.evict_oldest(&id, discard) {
-                break;
+                self.give_up(&id, DiscardReason::Evicted, discard);
+                return None;
             }
         }
         let assembly = self.open.get_mut(&id).expect("just checked");
@@ -255,6 +292,10 @@ impl Reassembler {
             start: offset,
             len: bytes.len(),
         });
+        let size = assembly.size(None);
+        self.memory.add(size.saturating_sub(assembly.size));
+        self.memory.remove(assembly.size.saturating_sub(size));
+        assembly.size = size;
         let complete = match assembly.total {
             Some(0) => true,
             Some(total) => assembly.have == [(0, total)],
@@ -272,7 +313,11 @@ impl Reassembler {
 
     /// Takes back a payload that was handed out, to reuse its memory.
     pub fn recycle(&mut self, mut assembly: Box<Assembly>) {
-        if self.spare.len() < MAX_SPARE {
+        let room = self.spare_bytes + assembly.size <= self.memory.limit() / 4;
+        if !room || self.spare.len() == MAX_SPARE {
+            self.memory.remove(assembly.size);
+        } else {
+            self.spare_bytes += assembly.size;
             assembly.data.clear();
             assembly.have.clear();
             assembly.pieces.clear();
@@ -281,9 +326,26 @@ impl Reassembler {
         }
     }
 
+    /// Whether there is room for so much more. Gives up spare payloads for it.
+    fn fits(&mut self, more: usize) -> bool {
+        if self.memory.fits(more) {
+            return true;
+        }
+        self.memory.remove(self.spare_bytes);
+        self.spare_bytes = 0;
+        self.spare.clear();
+        self.memory.fits(more)
+    }
+
     fn start(&mut self, id: Id, arrival: &Arrival<'_>) {
         self.serial += 1;
         let mut assembly = self.spare.pop().unwrap_or_default();
+        // A spare one is counted already. Whether a new one fits is seen next.
+        self.spare_bytes -= assembly.size;
+        if assembly.size == 0 {
+            assembly.size = assembly.size(None);
+            self.memory.add(assembly.size);
+        }
         assembly.serial = self.serial;
         assembly.first_seen = arrival.timestamp;
         assembly.first_packet = arrival.packet;
@@ -407,11 +469,15 @@ mod tests {
 
     fn limits() -> ReassemblyLimits {
         ReassemblyLimits {
-            memory: 100,
+            memory: 0,
             payloads: 2,
             timeout: Some(Duration::from_secs(5)),
             max_payload: 60,
         }
+    }
+
+    fn small(limits: ReassemblyLimits) -> Reassembler {
+        Reassembler::new(limits, Memory::new(10 * PAYLOAD))
     }
 
     /// Adds pieces and returns what completed, and why anything was given up.
@@ -448,7 +514,7 @@ mod tests {
             &[0, 0, 2, 1],
             &[1, 0, 1, 2],
         ] {
-            let mut reassembler = Reassembler::new(limits());
+            let mut reassembler = small(limits());
             let chosen: Vec<_> = order.iter().map(|&i| pieces[i]).collect();
             let (done, discarded) = feed(&mut reassembler, &chosen);
             assert_eq!(done, [b"abcdefg".to_vec()], "{order:?}");
@@ -457,7 +523,7 @@ mod tests {
             assert_eq!(reassembler.stats().bytes_held, 0);
         }
         // A copy arriving after the payload is complete starts a new one.
-        let mut reassembler = Reassembler::new(limits());
+        let mut reassembler = small(limits());
         assert_eq!(
             feed(
                 &mut reassembler,
@@ -472,7 +538,7 @@ mod tests {
 
     #[test]
     fn overlaps_must_agree() {
-        let mut reassembler = Reassembler::new(limits());
+        let mut reassembler = small(limits());
         let agree = [
             arrival(1, 0, true, b"abcd", 1),
             arrival(1, 2, false, b"cdef", 1),
@@ -503,7 +569,7 @@ mod tests {
 
     #[test]
     fn missing_pieces_time_out_on_capture_time() {
-        let mut reassembler = Reassembler::new(ReassemblyLimits {
+        let mut reassembler = small(ReassemblyLimits {
             payloads: 10,
             ..limits()
         });
@@ -523,7 +589,7 @@ mod tests {
 
     #[test]
     fn each_protocol_waits_as_long_as_it_says() {
-        let mut reassembler = Reassembler::new(ReassemblyLimits {
+        let mut reassembler = small(ReassemblyLimits {
             timeout: None,
             payloads: 10,
             ..limits()
@@ -544,7 +610,7 @@ mod tests {
 
     #[test]
     fn limits_evict_the_oldest() {
-        let mut reassembler = Reassembler::new(limits());
+        let mut reassembler = small(limits());
         let too_many = [
             arrival(1, 0, true, b"a", 1),
             arrival(2, 0, true, b"b", 1),
@@ -556,21 +622,30 @@ mod tests {
         );
         assert_eq!(reassembler.stats().open, 2);
 
-        let mut reassembler = Reassembler::new(limits());
-        let big = [0; 50];
+        let limits = ReassemblyLimits {
+            max_payload: 60_000,
+            ..limits()
+        };
+        let mut reassembler = Reassembler::new(limits, Memory::new(2 * PAYLOAD + 8000));
+        let big = [0; 5000];
         let too_much = [
             arrival(1, 0, true, &big, 1),
-            arrival(2, 0, true, &big[..10], 1),
+            arrival(2, 0, true, &big[..1000], 1),
         ];
         assert!(feed(&mut reassembler, &too_much).1.is_empty());
-        let more = [arrival(2, 10, true, &big, 1)];
+        let more = [arrival(2, 1000, true, &big, 1)];
         assert_eq!(feed(&mut reassembler, &more).1, [DiscardReason::Evicted]);
-        assert_eq!(reassembler.stats().bytes_held, 60);
+        assert_eq!(reassembler.stats().bytes_held, 6000);
+        // One that does not fit alone is given up too.
+        let alone = [arrival(2, 6000, true, &big[..3000], 1)];
+        assert_eq!(feed(&mut reassembler, &alone).1, [DiscardReason::Evicted]);
+        assert_eq!(reassembler.stats().bytes_held, 0);
+        assert!(reassembler.fits(2 * PAYLOAD + 8000), "nothing is left");
     }
 
     #[test]
     fn oversized_payloads_are_refused() {
-        let mut reassembler = Reassembler::new(limits());
+        let mut reassembler = small(limits());
         let pieces = [
             arrival(1, 0, true, b"ab", 1),
             arrival(1, 59, true, b"cd", 1),

@@ -10,6 +10,7 @@ use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::event::FieldSource;
 use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent};
+use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols};
 use crate::panics;
 use crate::plan::{Ahead, Needs, Plan};
@@ -68,6 +69,8 @@ pub(crate) struct Setup<S> {
     pub catches: bool,
     pub fragment_limits: ReassemblyLimits,
     connection_limits: ConnectionLimits,
+    /// The limit for everything, if there is one.
+    memory: Option<usize>,
 }
 
 /// What changes with each packet. Each worker has its own.
@@ -99,6 +102,7 @@ pub struct Builder<S> {
     defragment: bool,
     fragment_limits: ReassemblyLimits,
     connection_limits: ConnectionLimits,
+    memory: Option<usize>,
 }
 
 impl<S> Mola<S> {
@@ -113,6 +117,7 @@ impl<S> Mola<S> {
             defragment: false,
             fragment_limits: ReassemblyLimits::default(),
             connection_limits: ConnectionLimits::default(),
+            memory: None,
         }
     }
 }
@@ -168,6 +173,27 @@ impl<S> Builder<S> {
     /// their streams.
     pub fn connection_limits(mut self, limits: ConnectionLimits) -> Self {
         self.connection_limits = limits;
+        self
+    }
+
+    /// Sets one limit, in bytes, for everything that is held for later: connections,
+    /// early stream data, unfinished messages, and fragments. Workers get equal
+    /// shares.
+    ///
+    /// Takes the place of [`ConnectionLimits::connections`],
+    /// [`ConnectionLimits::stream_memory`] and [`ReassemblyLimits::memory`]. The
+    /// other limits still apply, such as how much one direction of a stream may
+    /// hold. Connections get up to half of it, and whatever needs room first gets
+    /// the rest. When it is full, the oldest connections or fragments go, and holes
+    /// in streams are given up, all of which events and
+    /// [metrics](crate::Metrics) tell.
+    ///
+    /// Not included: the application's own state, packets on their way to workers,
+    /// what a [`Capture`](crate::Capture) holds, and whatever a [stream
+    /// dissector](crate::StreamDissector) keeps for itself beyond half a kilobyte.
+    /// Less than a megabyte for each worker makes little sense.
+    pub fn memory(mut self, bytes: usize) -> Self {
+        self.memory = Some(bytes);
         self
     }
 
@@ -263,6 +289,7 @@ impl<S> Builder<S> {
             catches,
             fragment_limits: self.fragment_limits,
             connection_limits: self.connection_limits,
+            memory: self.memory,
         })
     }
 }
@@ -318,6 +345,16 @@ impl<S> Mola<S> {
     }
 }
 
+impl<S> Setup<S> {
+    /// How the limit for everything is shared out, if there is one.
+    pub fn shares(&self, workers: usize) -> Option<Shares> {
+        let mut entries = 0..self.registry.entries().len();
+        let tracks = entries.any(|i| self.plan.track[i]);
+        let cost: Option<fn(usize) -> usize> = tracks.then_some(Tracker::cost);
+        Some(Shares::new(self.memory?, workers, cost))
+    }
+}
+
 impl<S> Live<S> {
     /// The state, once nothing else is needed.
     pub fn into_state(self) -> S {
@@ -330,22 +367,37 @@ impl<S> Live<S> {
         // A limit of nothing stays that.
         let share = |n: usize| (n / workers).max(n.min(1));
         let (fragments, connections) = (setup.fragment_limits, setup.connection_limits);
-        let mut tracker = Tracker::new(
-            ConnectionLimits {
-                connections: share(connections.connections),
-                stream_memory: share(connections.stream_memory),
-                ..connections
-            },
-            setup.stream_protocols.clone(),
-        );
+        let shares = setup.shares(workers);
+        let memory = |limit| Memory::new(share(limit));
+        let (held, streams) = match shares {
+            Some(shares) => {
+                let all = Memory::new(shares.held);
+                (all.clone(), [all.clone(), all])
+            }
+            None => (
+                memory(fragments.memory),
+                [(); 2].map(|()| memory(connections.stream_memory)),
+            ),
+        };
+        let most = shares.map(|shares| shares.connections);
+        let limits = ConnectionLimits {
+            connections: most.unwrap_or(share(connections.connections)),
+            ..connections
+        };
+        let mut tracker = Tracker::new(limits, streams, setup.stream_protocols.clone());
+        if most.is_some() {
+            tracker.reserve();
+        }
         tracker.number_from(worker as u64, workers as u64);
         Self {
             state,
-            reassembler: Reassembler::new(ReassemblyLimits {
-                memory: share(fragments.memory),
-                payloads: share(fragments.payloads),
-                ..fragments
-            }),
+            reassembler: Reassembler::new(
+                ReassemblyLimits {
+                    payloads: share(fragments.payloads),
+                    ..fragments
+                },
+                held,
+            ),
             tracker,
             steps: Vec::new(),
             events: Vec::new(),

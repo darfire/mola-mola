@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use crate::connection::{Connection, Facts, Pairs};
 use crate::hash::Seeded;
-use crate::messages::{Follower, Message, Protocols, Room};
+use crate::memory::{ALLOCATION, Memory, Pool};
+use crate::messages::{FOLLOWING, Follower, Message, Protocols, Room};
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, ProtocolId, Signal,
@@ -30,7 +31,8 @@ pub struct ConnectionLimits {
     /// Early stream data held per direction while waiting for a hole to fill.
     /// 64 KiB by default; past it, the hole is reported as a gap.
     pub stream_buffer: usize,
-    /// Early stream data held in all. 64 MiB by default. Unfinished messages of
+    /// Early stream data held in all, with what it takes to keep track of it. 64 MiB
+    /// by default. Unfinished messages of
     /// [stream protocols](crate::StreamProtocol) may take as much again, and
     /// `stream_buffer` each; past either, their connection is no longer looked into.
     pub stream_memory: usize,
@@ -296,7 +298,28 @@ fn index(direction: Direction) -> usize {
 }
 
 impl Tracker {
-    pub fn new(limits: ConnectionLimits, protocols: Protocols) -> Self {
+    /// What so many connections take at most, if room for them is
+    /// [reserved](Self::reserve) and their streams are followed.
+    pub fn cost(connections: usize) -> usize {
+        // Sizes of tables are powers of two, of which 7/8 can be used.
+        let table = (2 * connections * 8).div_ceil(7).next_power_of_two();
+        // A connection can have two places in the queues, which can have up to twice
+        // the room that they need, and for a moment take half of that again.
+        let queues = 5 * connections * size_of::<(Id, u64)>();
+        let streams = size_of::<[Stream; 2]>() + ALLOCATION;
+        table * (size_of::<(Id, Flow)>() + 1) + queues + connections * (streams + FOLLOWING)
+    }
+
+    /// Makes room for as many connections as there can be, so that it never takes
+    /// more for a moment while a full table moves to a larger one.
+    pub fn reserve(&mut self) {
+        self.table.reserve(2 * self.limits.connections);
+    }
+
+    /// Early data and unfinished messages are held in `memory`, each up to its
+    /// limit.
+    pub fn new(limits: ConnectionLimits, memory: [Memory; 2], protocols: Protocols) -> Self {
+        let [early, messages] = memory;
         Self {
             limits,
             table: HashMap::with_hasher(Seeded::random()),
@@ -307,13 +330,12 @@ impl Tracker {
             now: None,
             next_check: i64::MIN,
             stats: ConnectionStats::default(),
-            buffers: Buffers::new(limits.stream_buffer, limits.stream_memory),
+            buffers: Buffers::new(limits.stream_buffer, early),
             protocols,
             room: Room {
-                spare: Vec::new(),
+                pool: Pool::new(messages),
                 held: 0,
                 per_direction: limits.stream_buffer,
-                total: limits.stream_memory,
                 errors: Vec::new(),
             },
         }
@@ -602,6 +624,7 @@ impl Tracker {
             let table = &self.table;
             for (_, queue) in &mut self.queues {
                 queue.retain(|(id, serial)| table.get(id).is_some_and(|f| f.serial == *serial));
+                queue.shrink_to(2 * queue.len() + 16);
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Analysis on several threads. One thread distributes packets by flow, and
 //! each worker analyzes its share.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::ops::Range;
@@ -673,6 +673,17 @@ const TICK_EVERY: u64 = 1 << 16;
 const TICK_AFTER: i64 = 1_000_000_000;
 /// Most fragments held while waiting for the first piece of their payload.
 const MAX_HELD: usize = 4096;
+/// Most bytes of them that are copied, without a limit for everything.
+const MAX_HELD_BYTES: usize = 8 << 20;
+/// Most fragmented payloads whose worker is remembered, without a limit for
+/// everything.
+const MAX_STEERED: usize = 1 << 16;
+/// What remembering one takes: places in a table and in a queue, which can have twice
+/// the room that they need, and for a moment take half of that again.
+const STEERED: usize =
+    4 * size_of::<(Id, (Option<usize>, Option<Timestamp>))>() + 3 * size_of::<Id>();
+/// What a fragment that is held takes besides its bytes.
+const HELD: usize = 512;
 /// How long to remember where a fragmented payload went, without limits that
 /// say: the longest wait of IPv4 and IPv6.
 const STEERING_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1309,10 +1320,16 @@ struct Distributor<'r, H> {
     custom: Vec<(KeyBuilder, bool)>,
     /// Where the pieces of fragmented payloads go, if anywhere, and since when.
     steering: HashMap<Id, (Option<usize>, Option<Timestamp>)>,
+    /// The same payloads, oldest first.
+    steered: VecDeque<Id>,
+    max_steered: usize,
     /// Later pieces whose first piece has not arrived: where they go if it
-    /// never does, since when, and the pieces.
-    held: HashMap<Id, (usize, Option<Timestamp>, Vec<H>)>,
+    /// never does, since when, what they take, and the pieces.
+    held: HashMap<Id, (usize, Option<Timestamp>, usize, Vec<H>)>,
     held_count: usize,
+    /// What they take, and the most that they may.
+    held_bytes: usize,
+    max_held_bytes: usize,
     next: usize,
     now: Option<Timestamp>,
     timeout: Duration,
@@ -1339,6 +1356,9 @@ impl<'r, H> Distributor<'r, H> {
             .keys
             .iter()
             .any(|key| key.stack.is_none() && (key.custom.is_some() || key.stop_after.is_empty()));
+        // Half for each of its two lists.
+        let memory = parallel.setup.shares(parallel.workers);
+        let memory = memory.map(|shares| shares.distributor / 2);
         Self {
             registry: &parallel.setup.registry,
             keys: &parallel.keys,
@@ -1354,8 +1374,12 @@ impl<'r, H> Distributor<'r, H> {
             selectors: Vec::new(),
             custom: Vec::new(),
             steering: HashMap::new(),
+            steered: VecDeque::new(),
+            max_steered: memory.map_or(MAX_STEERED, |bytes| (bytes / STEERED).max(1)),
             held: HashMap::new(),
             held_count: 0,
+            held_bytes: 0,
+            max_held_bytes: memory.unwrap_or(MAX_HELD_BYTES),
             next: 0,
             now: None,
             timeout,
@@ -1400,10 +1424,8 @@ impl<'r, H> Distributor<'r, H> {
         let (seen, builder) = self.walk(packet);
         let Some(builder) = builder else {
             if let Seen::First(id) = seen {
-                self.steering.insert(id, (None, packet.timestamp));
-                if let Some((_, _, pieces)) = self.held.remove(&id) {
-                    self.held_count -= pieces.len();
-                }
+                self.steer(id, None, packet.timestamp);
+                self.unhold(&id);
             }
             return To::Nowhere;
         };
@@ -1411,9 +1433,8 @@ impl<'r, H> Distributor<'r, H> {
         match seen {
             Seen::None => To::Worker(worker),
             Seen::First(id) => {
-                self.steering.insert(id, (Some(worker), packet.timestamp));
-                if let Some((_, _, pieces)) = self.held.remove(&id) {
-                    self.held_count -= pieces.len();
+                self.steer(id, Some(worker), packet.timestamp);
+                if let Some((_, pieces)) = self.unhold(&id) {
                     ready.extend(pieces.into_iter().map(|piece| (worker, piece)));
                 }
                 To::Worker(worker)
@@ -1425,16 +1446,40 @@ impl<'r, H> Distributor<'r, H> {
                     let entry =
                         self.held
                             .entry(id)
-                            .or_insert((worker, packet.timestamp, Vec::new()));
-                    entry.2.push(hold());
+                            .or_insert((worker, packet.timestamp, 0, Vec::new()));
+                    let size = packet.data.len() + HELD;
+                    entry.2 += size;
+                    entry.3.push(hold());
                     self.held_count += 1;
-                    if self.held_count > MAX_HELD {
+                    self.held_bytes += size;
+                    if self.held_count > MAX_HELD || self.held_bytes > self.max_held_bytes {
                         self.release_all(ready);
                     }
                     To::Wait
                 }
             },
         }
+    }
+
+    /// Remembers where the pieces of a payload go. Forgets the oldest if that is too
+    /// many: pieces that still come then go where their addresses say.
+    fn steer(&mut self, id: Id, worker: Option<usize>, since: Option<Timestamp>) {
+        if self.steering.insert(id, (worker, since)).is_none() {
+            self.steered.push_back(id);
+        }
+        while self.steered.len() > self.max_steered {
+            if let Some(oldest) = self.steered.pop_front() {
+                self.steering.remove(&oldest);
+            }
+        }
+    }
+
+    /// Takes out the held pieces of a payload, and where their addresses say they go.
+    fn unhold(&mut self, id: &Id) -> Option<(usize, Vec<H>)> {
+        let (worker, _, size, pieces) = self.held.remove(id)?;
+        self.held_count -= pieces.len();
+        self.held_bytes -= size;
+        Some((worker, pieces))
     }
 
     /// Forgets payloads whose pieces have stopped coming, and lets go of
@@ -1451,12 +1496,11 @@ impl<'r, H> Distributor<'r, H> {
         let stale: Vec<Id> = self
             .held
             .iter()
-            .filter(|(_, (_, since, _))| old(since))
+            .filter(|(_, (_, since, ..))| old(since))
             .map(|(id, _)| *id)
             .collect();
         for id in stale {
-            if let Some((worker, _, pieces)) = self.held.remove(&id) {
-                self.held_count -= pieces.len();
+            if let Some((worker, pieces)) = self.unhold(&id) {
                 ready.extend(pieces.into_iter().map(|piece| (worker, piece)));
             }
         }
@@ -1464,10 +1508,11 @@ impl<'r, H> Distributor<'r, H> {
 
     /// Lets go of every held piece, to where its addresses say.
     fn release_all(&mut self, ready: &mut Vec<(usize, H)>) {
-        for (_, (worker, _, pieces)) in self.held.drain() {
+        for (_, (worker, _, _, pieces)) in self.held.drain() {
             ready.extend(pieces.into_iter().map(|piece| (worker, piece)));
         }
         self.held_count = 0;
+        self.held_bytes = 0;
     }
 
     fn choose(&mut self, builder: &KeyBuilder) -> usize {
