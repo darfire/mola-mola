@@ -1,18 +1,25 @@
 //! The Internet Protocol, version 4.
 
 use mola_core::{
-    Carries, DissectError, FieldId, FieldList, FragmentKey, LayerContext, Layout, LinkType, Next,
-    NextProtocol, OnLayer, PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Require,
-    decode, fields,
+    Carries, DissectError, EventId, FieldId, FieldList, FragmentKey, LayerContext, Layout,
+    LinkType, Next, NextProtocol, OnLayer, PacketDissector, Probe, ProbeContext, Probes,
+    ProtocolId, Require, decode, fields,
 };
 
-use crate::{be16, ip, names};
+use crate::{be16, checksum, ip, names};
 
 /// IPv4.
 pub const IPV4: ProtocolId = ProtocolId::new("ipv4");
 
 /// Happens for each layer of this protocol.
 pub const LAYER: OnLayer = OnLayer::new(IPV4);
+
+/// The checksum of the header is wrong, so routers and the receiver ignore the packet. Any
+/// layers inside are still analyzed.
+///
+/// Does not happen if there is only zero, unless the source knows better: some systems leave
+/// it to the network card. The event's bytes are the checksum.
+pub const BAD_CHECKSUM: EventId = EventId::new(IPV4, "bad_checksum");
 
 fields! {
     /// Every field of IPv4.
@@ -41,7 +48,7 @@ fields! {
     pub const TTL = FieldId::new(IPV4, "ttl", decode::unsigned).at(8..9);
     /// Protocol of the payload.
     pub const PROTOCOL = FieldId::new(IPV4, "protocol", decode::unsigned).at(9..10).names(&names::IP_PROTOCOLS);
-    /// Checksum of the header. Not verified.
+    /// Checksum of the header. See [`BAD_CHECKSUM`].
     pub const CHECKSUM = FieldId::new(IPV4, "checksum", decode::unsigned).at(10..12).detail();
     /// Source address.
     pub const SRC = FieldId::new(IPV4, "src", decode::ip).at(12..16);
@@ -68,6 +75,10 @@ impl PacketDissector for Ipv4 {
 
     fn fields(&self) -> &'static [FieldId] {
         FIELDS
+    }
+
+    fn events(&self) -> &'static [EventId] {
+        &[BAD_CHECKSUM]
     }
 
     fn keys(&self) -> &'static [FieldId] {
@@ -130,6 +141,12 @@ impl PacketDissector for Ipv4 {
         if header < MIN_HEADER {
             return Err(DissectError::Invalid("header length is too small"));
         }
+        if let Some(header) = data.get(..header) {
+            checksum::check_header(BAD_CHECKSUM, header, context);
+            if is_on_a_detour(&header[MIN_HEADER..]) {
+                context.not_verifiable();
+            }
+        }
         // Past the end are link-layer padding, or bytes that were not captured.
         let end = match usize::from(be16(data, 2)) {
             0 => data.len(),
@@ -147,8 +164,10 @@ impl PacketDissector for Ipv4 {
         // Tells padding from bytes that were not captured. A length of zero says
         // nothing, as when the capturing machine sends large segments.
         let total = usize::from(be16(data, 2));
-        if total != 0 {
-            context.missing(total - end.min(total));
+        match total {
+            // Padding may follow the payload.
+            0 => context.not_verifiable(),
+            _ => context.missing(total - end.min(total)),
         }
         if offset == 0 && !more {
             return Ok(ip::payload(data[9], None, header..end, context));
@@ -168,6 +187,23 @@ impl PacketDissector for Ipv4 {
             list.add(OPTIONS, MIN_HEADER..header);
         }
     }
+}
+
+/// Whether the destination is only the next stop: the sender chose the way, and it is not
+/// done. Checksums inside are for the last one.
+fn is_on_a_detour(mut options: &[u8]) -> bool {
+    while let [kind, rest @ ..] = options {
+        match (kind, rest) {
+            (0, _) => return false,
+            (1, _) => options = rest,
+            (131 | 137, [len, next, ..]) => return next <= len,
+            (_, [len, ..]) if *len >= 2 => {
+                options = options.get(usize::from(*len)..).unwrap_or(&[]);
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The length that the header claims for itself.

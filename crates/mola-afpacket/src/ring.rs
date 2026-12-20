@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use mola_core::{LinkType, Packet, PacketBlock, Timestamp};
+use mola_core::{Checksums, LinkType, Packet, PacketBlock, Timestamp};
 
 use crate::sys::{self, LinkAddress};
 
@@ -44,6 +44,10 @@ const OURS: u32 = 1;
 /// Set in a packet's status if the kernel took out a VLAN tag.
 const HAS_VLAN: u32 = 1 << 4;
 const HAS_VLAN_TYPE: u32 = 1 << 6;
+/// Set in a packet's status if the network card is to fill in a checksum.
+const UNFINISHED: u32 = 1 << 3;
+/// Set in a packet's status if the network card or the kernel checked it.
+const VERIFIED: u32 = 1 << 7;
 const VLAN_LEN: usize = 4;
 
 /// Space that the kernel leaves before each packet, to put a VLAN tag back.
@@ -167,6 +171,7 @@ struct Info {
     link_type: LinkType,
     interface: u32,
     original_len: u32,
+    checksums: Checksums,
     start: usize,
     len: usize,
 }
@@ -257,6 +262,11 @@ impl Block {
             link_type,
             interface: address.interface as u32,
             original_len,
+            checksums: match header.status {
+                status if status & UNFINISHED != 0 => Checksums::Unfinished,
+                status if status & VERIFIED != 0 => Checksums::Verified,
+                _ => Checksums::Final,
+            },
             start,
             len,
         })
@@ -277,6 +287,7 @@ impl PacketBlock for Block {
             link_type: info.link_type,
             interface: info.interface,
             original_len: info.original_len,
+            checksums: info.checksums,
             // SAFETY: checked to be in the block. Neither the kernel nor anybody
             // else writes to it until the block is dropped, which this borrows.
             data: unsafe { std::slice::from_raw_parts(start.add(info.start).as_ptr(), info.len) },

@@ -134,6 +134,7 @@ fn services_are_found_by_port() {
             link_type: V4,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data: &data,
         };
         let mut mola = Mola::new(registry)

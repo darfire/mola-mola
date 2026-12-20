@@ -69,6 +69,7 @@ fn run<S>(mola: &mut Mola<S>, datas: &[Vec<u8>]) {
             link_type: LinkType::ETHERNET,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         });
     }

@@ -51,7 +51,8 @@ impl Default for Settings {
 /// Sees what this machine sends as well as what it receives, each packet once. VLAN
 /// tags that the network card took out are put back. The network card, or the kernel,
 /// may have joined TCP segments, or not have split them yet: packets can then be
-/// larger than any on the wire, with checksums that are not filled in.
+/// larger than any on the wire. [`Packet::checksums`](mola_core::Packet::checksums) says
+/// if theirs are not filled in.
 ///
 /// If workers cannot keep up, the ring fills up and the kernel drops packets, which
 /// [`stats`](Capture::stats) tells. If the interface goes down, the capture ends with

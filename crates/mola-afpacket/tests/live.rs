@@ -15,8 +15,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mola_afpacket::{AfPacket, Block, Settings};
 use mola_core::{
-    CONNECTION_END, Capture, Captured, ConnectionLimits, EndReason, LinkType, Mola, PacketBlock,
-    Until,
+    CONNECTION_END, Capture, Captured, Checksums, ConnectionLimits, EndReason, LinkType, Mola,
+    PacketBlock, Until,
 };
 use mola_protocols::{tcp, udp};
 
@@ -300,6 +300,56 @@ fn fragments_are_put_together() {
     }
     // 1,480 bytes of it fit in each packet.
     assert_eq!(mola.finish(), [(45, 65_515)]);
+}
+
+#[test]
+fn the_kernel_says_which_checksums_are_unfinished() {
+    if !own_network() {
+        return;
+    }
+    let mut capture = AfPacket::open("lo").unwrap();
+    let to = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // Nothing goes over a wire, so the kernel does not fill this one in.
+    from.send_to(b"hello", to.local_addr().unwrap()).unwrap();
+    let sent = block(&mut capture);
+    let packet = sent.packet(0);
+    assert_eq!(packet.checksums, Checksums::Unfinished);
+
+    // The same again as a frame made by hand, which nobody vouches for.
+    // SAFETY: takes no pointers.
+    let raw = unsafe { socket(17, 3, 0) };
+    assert!(raw >= 0);
+    let mut address = [0u8; 20];
+    address[..2].copy_from_slice(&17u16.to_ne_bytes());
+    address[4..8].copy_from_slice(&1i32.to_ne_bytes());
+    // SAFETY: both are valid for reads of their length.
+    let result = unsafe {
+        let to = address.as_ptr().cast();
+        sendto(
+            raw,
+            packet.data.as_ptr().cast(),
+            packet.data.len(),
+            0,
+            to,
+            20,
+        )
+    };
+    assert_eq!(result, packet.data.len() as isize);
+    let again = block(&mut capture);
+    assert_eq!(again.packet(0).data, packet.data);
+    assert_eq!(again.packet(0).checksums, Checksums::Final);
+    // SAFETY: opened above, and not used again.
+    unsafe { close(raw) };
+
+    let mut mola = Mola::new(mola_protocols::registry())
+        .on(udp::BAD_CHECKSUM, |found: &mut usize, _| *found += 1)
+        .build(0)
+        .unwrap();
+    mola.process(&packet);
+    assert_eq!(*mola.state(), 0);
+    mola.process(&again.packet(0));
+    assert_eq!(mola.finish(), 1);
 }
 
 #[test]

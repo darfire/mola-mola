@@ -3,17 +3,24 @@
 use std::time::Duration;
 
 use mola_core::{
-    Carries, Connections, DissectError, FieldId, Filter, LayerContext, Layout, Next, NextProtocol,
-    OnLayer, PacketDissector, ProtocolId, Selector, decode, fields,
+    Carries, Connections, DissectError, EventId, FieldId, Filter, LayerContext, Layout, Next,
+    NextProtocol, OnLayer, PacketDissector, ProtocolId, Selector, decode, fields,
 };
 
-use crate::be16;
+use crate::{be16, checksum};
 
 /// UDP.
 pub const UDP: ProtocolId = ProtocolId::new("udp");
 
 /// Happens for each layer of this protocol.
 pub const LAYER: OnLayer = OnLayer::new(UDP);
+
+/// The checksum is wrong, so the receiver ignores the datagram.
+///
+/// Never happens if that is not certain: if there is no checksum, if bytes are missing, or
+/// if the capturing machine sent the packet before its network card filled it in. Takes
+/// reading the whole datagram. The event's bytes are the checksum.
+pub const BAD_CHECKSUM: EventId = EventId::new(UDP, "bad_checksum");
 
 fields! {
     /// Every field of UDP.
@@ -26,7 +33,7 @@ fields! {
     /// Length of the datagram in bytes, header included. Zero if it is too large
     /// for this field, or if the capturing machine left it to its network card.
     pub const LENGTH = FieldId::new(UDP, "length", decode::unsigned).at(4..6);
-    /// Checksum. Not verified.
+    /// Checksum, or zero if there is none. See [`BAD_CHECKSUM`].
     pub const CHECKSUM = FieldId::new(UDP, "checksum", decode::unsigned).at(6..8).detail();
 }
 
@@ -61,6 +68,10 @@ impl PacketDissector for Udp {
 
     fn fields(&self) -> &'static [FieldId] {
         FIELDS
+    }
+
+    fn events(&self) -> &'static [EventId] {
+        &[BAD_CHECKSUM]
     }
 
     fn keys(&self) -> &'static [FieldId] {
@@ -104,6 +115,10 @@ impl PacketDissector for Udp {
             }
             length => length.min(data.len()),
         };
+        // A length past the end means that the rest is missing.
+        if be16(data, 6) != 0 && usize::from(be16(data, 4)) <= end {
+            checksum::check_transport(BAD_CHECKSUM, &data[..end], 6, 17, context);
+        }
         let (src, dst) = (be16(data, 0), be16(data, 2));
         context.select(service(src.min(dst)));
         context.select(service(src.max(dst)));

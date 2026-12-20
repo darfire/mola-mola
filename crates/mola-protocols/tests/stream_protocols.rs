@@ -149,6 +149,7 @@ fn packets(datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
                 link_type: LinkType::IPV4,
                 interface: 0,
                 original_len,
+                checksums: Checksums::Unknown,
                 data,
             }
         })

@@ -32,7 +32,7 @@ use mola_core::{
     PacketDissector, ProtocolId, Value, decode, fields,
 };
 
-use crate::{be16, dns, icmp, ip, names};
+use crate::{be16, checksum, dns, icmp, ip, names};
 
 /// ICMP for IPv6.
 pub const ICMPV6: ProtocolId = ProtocolId::new("icmpv6");
@@ -72,7 +72,12 @@ pub const NEIGHBOR_ADVERTISEMENT: EventId = EventId::new(ICMPV6, "neighbor_adver
 /// A router knows a better way to [`DESTINATION`].
 pub const REDIRECT: EventId = EventId::new(ICMPV6, "redirect");
 
+/// The checksum is wrong, so the receiver ignores the message. Does not happen if bytes are
+/// missing, as then nobody can tell. The event's bytes are the checksum.
+pub const BAD_CHECKSUM: EventId = EventId::new(ICMPV6, "bad_checksum");
+
 const EVENTS: &[EventId] = &[
+    BAD_CHECKSUM,
     UNREACHABLE,
     PACKET_TOO_BIG,
     TIME_EXCEEDED,
@@ -97,7 +102,7 @@ fields! {
     pub const TYPE = FieldId::new(ICMPV6, "type", decode::unsigned).at(0..1).names(&names::ICMPV6_TYPES);
     /// Finer distinction within the type.
     pub const CODE = FieldId::new(ICMPV6, "code", decode::unsigned).at(1..2);
-    /// Checksum. Not verified.
+    /// Checksum. See [`BAD_CHECKSUM`].
     pub const CHECKSUM = FieldId::new(ICMPV6, "checksum", decode::unsigned).at(2..4).detail();
     /// What the code of an error means, such as `port unreachable`.
     pub const REASON = FieldId::new(ICMPV6, "reason", reason);
@@ -293,6 +298,7 @@ impl PacketDissector for Icmpv6 {
         if data.len() < HEADER {
             return Err(DissectError::Truncated);
         }
+        checksum::check_transport(BAD_CHECKSUM, data, 2, 58, context);
         let event = match data[0] {
             kind::UNREACHABLE => Some(UNREACHABLE),
             kind::PACKET_TOO_BIG => Some(PACKET_TOO_BIG),

@@ -141,6 +141,7 @@ fn run_with<S>(builder: Builder<S>, state: S, data: &[u8]) -> S {
         link_type: LinkType::ETHERNET,
         interface: 0,
         original_len: data.len() as u32,
+        checksums: Checksums::Unknown,
         data,
     });
     mola.finish()

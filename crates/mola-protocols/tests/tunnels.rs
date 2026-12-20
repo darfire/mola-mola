@@ -66,6 +66,7 @@ fn run(builder: Builder<Log>, port: u16, parts: &[Part<'_>], size: usize) -> (Lo
             link_type: LinkType::IPV4,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         });
     }

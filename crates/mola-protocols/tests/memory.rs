@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use mola_core::{
-    Builder, CONNECTION_PACKET, Capture, CaptureStats, Captured, LinkType, Mola, Packet,
+    Builder, CONNECTION_PACKET, Capture, CaptureStats, Captured, Checksums, LinkType, Mola, Packet,
     PacketBlock, Stats, Timestamp,
 };
 use mola_protocols::{flow_keys, http, http2, registry, tcp};
@@ -259,6 +259,7 @@ fn packet(number: u64, data: &[u8]) -> Packet<'_> {
         link_type: LinkType::IPV4,
         interface: 0,
         original_len: data.len() as u32,
+        checksums: Checksums::Unknown,
         data,
     }
 }

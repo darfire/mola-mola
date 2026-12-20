@@ -109,6 +109,20 @@ fn parse_frame(data: &[u8], context: &mut LayerContext<'_, '_>) -> Result<Next, 
 #[derive(Debug, Clone, Copy)]
 pub struct Ipv6Options;
 
+/// Whether the options give the sender's home address, which checksums inside cover in place
+/// of the source.
+fn is_away_from_home(mut options: &[u8]) -> bool {
+    while let [kind, rest @ ..] = options {
+        options = match (kind, rest) {
+            (0, _) => rest,
+            (201, _) => return true,
+            (_, [len, rest @ ..]) => rest.get(usize::from(*len)..).unwrap_or(&[]),
+            _ => &[],
+        };
+    }
+    false
+}
+
 impl PacketDissector for Ipv6Options {
     fn protocol(&self) -> ProtocolId {
         IPV6_OPTIONS
@@ -127,6 +141,10 @@ impl PacketDissector for Ipv6Options {
         data: &[u8],
         context: &mut LayerContext<'_, '_>,
     ) -> Result<Next, DissectError> {
+        let options = header_bytes(data).and_then(|end| data.get(2..end));
+        if options.is_some_and(is_away_from_home) {
+            context.not_verifiable();
+        }
         parse_frame(data, context)
     }
 
@@ -159,6 +177,10 @@ impl PacketDissector for Ipv6Routing {
         data: &[u8],
         context: &mut LayerContext<'_, '_>,
     ) -> Result<Next, DissectError> {
+        // The destination is only the next stop. Checksums inside are for the last one.
+        if data.get(3).is_some_and(|left| *left != 0) {
+            context.not_verifiable();
+        }
         parse_frame(data, context)
     }
 

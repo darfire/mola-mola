@@ -66,6 +66,7 @@ fn events(link_type: LinkType, packet: &[u8]) -> Vec<String> {
         link_type,
         interface: 0,
         original_len: packet.len() as u32,
+        checksums: Checksums::Unknown,
         data: packet,
     });
     mola.finish()

@@ -102,6 +102,7 @@ fn packet(link_type: LinkType, data: &[u8]) -> Packet<'_> {
         link_type,
         interface: 0,
         original_len: data.len() as u32,
+        checksums: Checksums::Unknown,
         data,
     }
 }

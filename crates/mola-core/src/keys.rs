@@ -18,6 +18,11 @@ impl<'a> Keys<'a> {
         self.0.push(field);
     }
 
+    /// Every field, outermost layer first.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Field<'a>> {
+        self.0.iter()
+    }
+
     /// The innermost value of a field.
     pub fn get(&self, id: FieldId) -> Option<Value<'_>> {
         self.0.iter().rev().find(|f| f.id() == id).map(Field::value)

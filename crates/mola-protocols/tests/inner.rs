@@ -115,6 +115,7 @@ fn run_on(port: u16, builder: Builder<Log>, parts: &[Part<'_>], size: usize) -> 
             link_type: LinkType::IPV4,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         });
     }
@@ -602,6 +603,7 @@ fn earlier_protocols_do_not_use_up_memory() {
                 link_type: LinkType::IPV4,
                 interface: 0,
                 original_len: data.len() as u32,
+                checksums: Checksums::Unknown,
                 data: &data,
             });
         }

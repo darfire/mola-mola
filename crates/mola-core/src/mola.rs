@@ -507,6 +507,7 @@ impl<S> Live<S> {
         let matched = !setup.plan.has_filter();
         self.steps.clear();
         self.events.clear();
+        /// CLARIFY we do this initialization for all packets? is everything static?
         let mut walk = Walk {
             setup,
             live: self,
@@ -525,6 +526,7 @@ impl<S> Live<S> {
             pieces: None,
             outer: None,
             depth: 0,
+            verifiable: true,
         };
         if matched && !setup.plan.wants_layers() {
             walk.end(&whole, false);
@@ -616,6 +618,8 @@ struct Buffer<'a> {
     pieces: Option<&'a [Piece]>,
     outer: Option<&'a Buffer<'a>>,
     depth: usize,
+    /// Whether the layers around it allow checking checksums.
+    verifiable: bool,
 }
 
 impl<'a> Buffer<'a> {
@@ -710,6 +714,7 @@ impl<S> Walk<'_, S> {
             None => (self.packet.original_len as usize).saturating_sub(data.len()),
             Some(_) => 0,
         };
+        let mut verifiable = buffer.verifiable;
         // Inside a copy of another packet, which must not change any state.
         let mut quoted = false;
         loop {
@@ -765,10 +770,10 @@ impl<S> Walk<'_, S> {
                 entry,
                 layer_data,
                 offset,
-                self.packet.timestamp,
+                self.packet,
                 keys,
                 &mut live.selectors,
-                &mut missing,
+                (&mut missing, &mut verifiable),
                 (wanted, &mut live.events),
             );
             let events = events..live.events.len();
@@ -834,10 +839,15 @@ impl<S> Walk<'_, S> {
                 if quoted || missing > 0 {
                     fragment.key = None;
                 }
-                match self.fragment(buffer, range.clone(), index, fragment, keys) {
+                let around = Buffer {
+                    verifiable,
+                    ..*buffer
+                };
+                match self.fragment(&around, range.clone(), index, fragment, keys) {
                     Some(false) => return,
                     Some(true) => break,
-                    None => {}
+                    // The rest of the payload is elsewhere.
+                    None => verifiable = false,
                 }
             }
             if self.enough(plan.wants(None, Some(index))) {
@@ -923,6 +933,7 @@ impl<S> Walk<'_, S> {
             pieces: Some(&assembly.pieces),
             outer: Some(buffer),
             depth: buffer.depth + 1,
+            verifiable: buffer.verifiable,
         };
         // Nobody can find these layers again later.
         self.all |= !self.setup.callbacks.packet.is_empty();
@@ -1130,10 +1141,10 @@ fn parse<'d>(
     entry: &Entry,
     data: &'d [u8],
     offset: usize,
-    timestamp: Option<Timestamp>,
+    packet: &Packet<'_>,
     keys: &mut Keys<'d>,
     selectors: &mut Vec<Selector>,
-    missing: &mut usize,
+    (missing, verifiable): (&mut usize, &mut bool),
     (wanted, events): (&[EventId], &mut Vec<(EventId, Range<usize>)>),
 ) -> Parsed {
     // The dissector reports the others.
@@ -1147,7 +1158,7 @@ fn parse<'d>(
     let mut context = LayerContext {
         data,
         offset,
-        timestamp,
+        timestamp: packet.timestamp,
         declared: entry.keys,
         keys,
         selectors,
@@ -1155,6 +1166,8 @@ fn parse<'d>(
         signal: &mut signal,
         segment: &mut segment,
         missing,
+        checksums: packet.checksums,
+        verifiable,
         declared_events: entry.events,
         wanted,
         events,
@@ -1745,9 +1758,17 @@ impl<'a> Layers<'a> {
                 };
                 let entry = &registry.entries()[index];
                 let offset = range.start;
-                let time = packet.timestamp;
                 let none: (&[EventId], _) = (&[], &mut Vec::new());
-                let parsed = parse(entry, data, offset, time, keys, selectors, &mut 0, none);
+                let parsed = parse(
+                    entry,
+                    data,
+                    offset,
+                    packet,
+                    keys,
+                    selectors,
+                    (&mut 0, &mut true),
+                    none,
+                );
                 *parent = Some(entry.protocol);
                 let place = Place {
                     depth: 0,
@@ -1771,6 +1792,7 @@ impl<'a> Layers<'a> {
                     pieces: None,
                     outer: None,
                     depth: 0,
+                    verifiable: true,
                 };
                 Some(layer(entry, &whole, place, error, packet))
             }

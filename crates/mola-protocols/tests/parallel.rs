@@ -96,6 +96,7 @@ fn packets(frames: &[Vec<u8>]) -> Vec<Packet<'_>> {
             link_type: LinkType::ETHERNET,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         })
         .collect()
@@ -242,6 +243,7 @@ impl PacketBlock for Block {
             link_type: LinkType::ETHERNET,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         }
     }
@@ -528,6 +530,7 @@ fn shaped_packets(frames: &[(LinkType, Vec<u8>)]) -> Vec<Packet<'_>> {
             link_type: *link_type,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         })
         .collect()

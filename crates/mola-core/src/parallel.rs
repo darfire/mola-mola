@@ -1596,6 +1596,8 @@ impl<'r, H> Distributor<'r, H> {
                 signal: &mut signal,
                 segment: &mut segment,
                 missing: &mut missing,
+                checksums: packet.checksums,
+                verifiable: &mut true,
                 declared_events: entry.events,
                 wanted: &[],
                 events: &mut Vec::new(),

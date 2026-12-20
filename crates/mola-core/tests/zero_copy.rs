@@ -124,6 +124,7 @@ fn run_with(builder: Builder<usize>) -> usize {
             link_type: LinkType::ETHERNET,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data: &data,
         };
         let before = ALLOCATIONS.get();

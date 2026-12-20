@@ -106,6 +106,7 @@ fn run_with(builder: Builder<Log>, datas: &[Vec<u8>]) -> (Log, Stats) {
             link_type: LinkType::IPV4,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         });
     }
@@ -291,6 +292,7 @@ fn headers_can_be_looked_up() {
             link_type: LinkType::IPV4,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         });
     }

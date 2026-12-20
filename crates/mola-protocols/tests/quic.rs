@@ -54,6 +54,7 @@ fn send<'a>(
             link_type: LinkType::IPV4,
             interface: 0,
             original_len: packet.len() as u32,
+            checksums: Checksums::Unknown,
             data: &packet,
         });
     }
@@ -331,6 +332,7 @@ mod streams {
                 link_type: LinkType::IPV4,
                 interface: 0,
                 original_len: 28 + data.len() as u32,
+                checksums: Checksums::Unknown,
                 data: &packet((40000, 443), *reply, data),
             });
         }

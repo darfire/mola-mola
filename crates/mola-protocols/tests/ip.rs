@@ -140,6 +140,7 @@ fn a_packet_alone_shows_what_its_first_fragment_starts_with() {
             link_type: LinkType::IPV4,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data: &data,
         });
         mola.finish()

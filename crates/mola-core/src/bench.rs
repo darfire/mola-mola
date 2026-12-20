@@ -2,7 +2,7 @@
 //!
 //! ```
 //! use mola_core::bench::Benchmark;
-//! use mola_core::{LinkType, Mola, PACKET, Packet, Registry};
+//! use mola_core::{Checksums, LinkType, Mola, PACKET, Packet, Registry};
 //!
 //! let packets = [Packet {
 //!     number: 1,
@@ -10,6 +10,7 @@
 //!     link_type: LinkType::ETHERNET,
 //!     interface: 0,
 //!     original_len: 3,
+//!     checksums: Checksums::Unknown,
 //!     data: b"abc",
 //! }];
 //! let mut mola = Mola::new(Registry::new())
@@ -172,7 +173,7 @@ pub struct Spread {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LinkType;
+    use crate::{Checksums, LinkType};
 
     #[test]
     fn rates_follow_from_the_samples() {
@@ -207,6 +208,7 @@ mod tests {
             link_type: LinkType::ETHERNET,
             interface: 0,
             original_len: 3,
+            checksums: Checksums::Unknown,
             data: b"abc",
         };
         let mut passes = 0;

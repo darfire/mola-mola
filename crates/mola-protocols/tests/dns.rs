@@ -124,6 +124,7 @@ fn analyze(events: &[EventId], packets: &[Vec<u8>]) -> Seen {
             link_type: LinkType::IPV4,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         });
     }

@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
-use mola_core::{Capture, CaptureStats, Captured, LinkType, Packet, PacketBlock, Timestamp};
+use mola_core::{
+    Capture, CaptureStats, Captured, Checksums, LinkType, Packet, PacketBlock, Timestamp,
+};
 
 use crate::ReadError;
 use crate::reader::Parser;
@@ -210,6 +212,7 @@ impl PacketBlock for Chunk {
             link_type: info.link_type,
             interface: info.interface,
             original_len: info.original_len,
+            checksums: Checksums::Unknown,
             data: &self.data[info.data.clone()],
         }
     }

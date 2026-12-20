@@ -345,6 +345,10 @@ macro_rules! of_protocol {
     )*};
 }
 
+// Kinds of events that several protocols can have, so none of them is about TCP alone: each
+// makes constants of its own from them, such as `tcp::STREAM_DATA` and `http2::STREAM_DATA`.
+// They are here since the engine is what reports them. It puts streams in order for any
+// protocol whose connections carry them, though TCP is the only built-in one so far.
 of_protocol! {
     /// Happens for each layer of one protocol. Protocols declare one each, such as
     /// `arp::LAYER`.

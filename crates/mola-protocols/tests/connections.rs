@@ -78,6 +78,7 @@ fn packets(datas: &[(i64, Vec<u8>)]) -> Vec<Packet<'_>> {
             link_type: LinkType::IPV4,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         })
         .collect()
@@ -463,6 +464,7 @@ fn endpoints_of_either_family() {
         link_type: LinkType::IPV6,
         interface: 0,
         original_len: data.len() as u32,
+        checksums: Checksums::Unknown,
         data: &data,
     });
     assert_eq!(mola.finish(), 1);

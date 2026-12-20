@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
-use mola_core::{Capture, CaptureStats, Captured, LinkType, Packet, Timestamp};
+use mola_core::{Capture, CaptureStats, Captured, Checksums, LinkType, Packet, Timestamp};
 
 use crate::source::{Slice, Source, Stream, array};
 use crate::{ReadError, pcap, pcapng};
@@ -195,6 +195,7 @@ impl Record {
             link_type: self.link_type,
             interface: self.interface,
             original_len: self.original_len,
+            checksums: Checksums::Unknown,
             data: &block[self.data],
         }
     }

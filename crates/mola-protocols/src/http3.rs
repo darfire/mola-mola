@@ -118,7 +118,7 @@ impl StreamProtocol for Http3 {
     }
 
     fn form(&self) -> Form {
-        Form::Streams
+        Form::MultiStream
     }
 
     fn has_inner(&self) -> bool {

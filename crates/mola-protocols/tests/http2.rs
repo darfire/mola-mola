@@ -106,6 +106,7 @@ fn process_on<S>(port: u16, mola: &mut Mola<S>, parts: &[Part], size: usize) {
                     link_type: LinkType::IPV4,
                     interface: 0,
                     original_len: packet.len() as u32,
+                    checksums: Checksums::Unknown,
                     data: &packet,
                 });
             }

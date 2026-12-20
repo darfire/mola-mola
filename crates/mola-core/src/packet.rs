@@ -54,6 +54,24 @@ impl LinkType {
     pub const LINUX_SLL2: Self = Self(276);
 }
 
+/// What is known about the TCP and UDP checksums in a packet, before looking at them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Checksums {
+    /// Nothing, as in files. Some can be unfinished, if the capturing machine sent the
+    /// packet. Dissectors have to tell by what is in their place.
+    #[default]
+    Unknown,
+    /// They were as they are when the packet was on the wire.
+    Final,
+    /// The sender left them to its network card, which fills them in after the capture.
+    /// They mean nothing.
+    Unfinished,
+    /// The network card, or the kernel, has found the outermost one to be right. It may
+    /// have changed the packet since, such as by joining several.
+    Verified,
+}
+
 /// One captured packet, borrowing its bytes from the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packet<'a> {
@@ -68,6 +86,8 @@ pub struct Packet<'a> {
     /// Length on the wire, as recorded. More than `data.len()` if the capture
     /// cut the packet short.
     pub original_len: u32,
+    /// What the source knows about checksums.
+    pub checksums: Checksums,
     /// The captured bytes.
     pub data: &'a [u8],
 }

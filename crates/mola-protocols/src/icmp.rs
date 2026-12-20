@@ -24,7 +24,7 @@ use mola_core::{
     PacketDissector, ProtocolId, Value, decode, fields,
 };
 
-use crate::{ip, names};
+use crate::{checksum, ip, names};
 
 /// ICMP for IPv4.
 pub const ICMP: ProtocolId = ProtocolId::new("icmp");
@@ -47,7 +47,12 @@ pub const TIME_EXCEEDED: EventId = EventId::new(ICMP, "time_exceeded");
 /// A packet was malformed: see [`POINTER`].
 pub const PARAMETER_PROBLEM: EventId = EventId::new(ICMP, "parameter_problem");
 
+/// The checksum is wrong, so the receiver ignores the message. Does not happen if bytes are
+/// missing, as then nobody can tell. The event's bytes are the checksum.
+pub const BAD_CHECKSUM: EventId = EventId::new(ICMP, "bad_checksum");
+
 const EVENTS: &[EventId] = &[
+    BAD_CHECKSUM,
     ECHO_REQUEST,
     ECHO_REPLY,
     UNREACHABLE,
@@ -64,7 +69,7 @@ fields! {
     pub const TYPE = FieldId::new(ICMP, "type", decode::unsigned).at(0..1).names(&names::ICMP_TYPES);
     /// Finer distinction within the type.
     pub const CODE = FieldId::new(ICMP, "code", decode::unsigned).at(1..2);
-    /// Checksum. Not verified.
+    /// Checksum. See [`BAD_CHECKSUM`].
     pub const CHECKSUM = FieldId::new(ICMP, "checksum", decode::unsigned).at(2..4).detail();
     /// What the code of an error or redirect means, such as `port unreachable`.
     pub const REASON = FieldId::new(ICMP, "reason", reason);
@@ -186,6 +191,7 @@ impl PacketDissector for Icmp {
         if data.len() < HEADER {
             return Err(DissectError::Truncated);
         }
+        checksum::check_message(BAD_CHECKSUM, data, context);
         let event = match data[0] {
             kind::ECHO_REQUEST => Some(ECHO_REQUEST),
             kind::ECHO_REPLY => Some(ECHO_REPLY),

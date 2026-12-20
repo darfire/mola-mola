@@ -54,7 +54,7 @@ pub use filter::Filter;
 pub use id::{EventId, FieldId, Names, ProtocolId};
 pub use keys::Keys;
 pub use mola::{Builder, Layers, MAX_LAYERS, Mola, PacketEvent};
-pub use packet::{LinkType, Packet, Timestamp};
+pub use packet::{Checksums, LinkType, Packet, Timestamp};
 pub use panics::Panicked;
 pub use parallel::{FlowKey, KeyBuilder, PacketBlock, Parallel, StackKey, Walk, WorkerPanicked};
 pub use path::{Path, PathEntry};

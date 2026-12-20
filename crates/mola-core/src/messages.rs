@@ -550,7 +550,7 @@ impl StreamContext<'_> {
             self.room.inner_refused += 1;
             return;
         }
-        let mut how = How::asked(self.protocols, choice, Form::Streams);
+        let mut how = How::asked(self.protocols, choice, Form::MultiStream);
         let mut ready = self.opened(event, how);
         if matches!(how, How::Guess) {
             // The first that thinks so. There is no telling by the first bytes, as any stream
@@ -558,7 +558,7 @@ impl StreamContext<'_> {
             how = How::Missing;
             for (index, wanted) in self.protocols.list.iter().enumerate() {
                 let known = How::Known(index as u32);
-                if wanted.protocol.form() == Form::Streams && ready.is_none() {
+                if wanted.protocol.form() == Form::MultiStream && ready.is_none() {
                     ready = self.opened(event, known);
                     how = if ready.is_some() { known } else { how };
                 }
@@ -570,7 +570,7 @@ impl StreamContext<'_> {
             wanted: false,
             follower: Follower::Undecided(Start {
                 how,
-                form: Form::Streams,
+                form: Form::MultiStream,
                 depth: self.depth + 1,
                 before: None,
                 done: [false; 2],

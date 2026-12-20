@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use crate::messages::{InnerStreams, Kept, Message, Noted, Protocols, Room, Told};
 use crate::path::Node;
-use crate::{EventId, Field, FieldId, Keys, Layer, LinkType, Path, ProtocolId, Timestamp, Value};
+use crate::{
+    Checksums, EventId, Field, FieldId, Keys, Layer, LinkType, Path, ProtocolId, Timestamp, Value,
+};
 
 /// A key that leads to the protocol of a payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -287,6 +289,13 @@ pub struct Connections {
 
 /// What a packet does to its connection, as a dissector sees it. See
 /// [`LayerContext::signal`].
+///
+/// Only the dissector can read the flags, and only the engine remembers connections. So the
+/// TCP dissector says what a segment's flags mean, and the engine uses that to tell which
+/// side [opened](Direction::FromInitiator) the connection, when [it is
+/// over](crate::CONNECTION_END) and why, and when the same ports are used for a new one.
+/// Without signals, as in UDP, the first packet opens a connection, and only
+/// [time](Connections::idle) ends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Signal {
@@ -364,6 +373,9 @@ pub struct LayerContext<'a, 'p> {
     pub(crate) signal: &'a mut Option<Signal>,
     pub(crate) segment: &'a mut Option<crate::streams::Segment>,
     pub(crate) missing: &'a mut usize,
+    pub(crate) checksums: Checksums,
+    /// Whether nothing said so far prevents checking checksums.
+    pub(crate) verifiable: &'a mut bool,
     /// Every event of the protocol, for checking.
     pub(crate) declared_events: &'static [EventId],
     /// Those that the application registered.
@@ -428,6 +440,23 @@ impl<'p> LayerContext<'_, 'p> {
     /// capture did cut off, so a packet cannot claim bytes it never had.
     pub fn missing(&mut self, bytes: usize) {
         *self.missing = bytes.min(*self.missing);
+    }
+
+    /// What the source of the packet knows about its checksums.
+    pub fn checksums(&self) -> Checksums {
+        self.checksums
+    }
+
+    /// Whether a checksum over the whole layer can be checked: no bytes are missing, and
+    /// no layer below said [otherwise](Self::not_verifiable).
+    pub fn is_verifiable(&self) -> bool {
+        *self.verifiable && *self.missing == 0
+    }
+
+    /// Says that checksums in the layers inside cannot be checked, such as when they
+    /// cover an address that is not where it usually is.
+    pub fn not_verifiable(&mut self) {
+        *self.verifiable = false;
     }
 
     /// Says that the payload is the next piece of a stream, and where it goes,
@@ -534,7 +563,7 @@ pub enum Form {
     Datagrams,
     /// All the streams of a connection together, such as QUIC's, for a protocol that spreads
     /// what belongs together over several. See [`StreamDissector::piece`].
-    Streams,
+    MultiStream,
 }
 
 /// What follows after a piece of a stream.
@@ -609,7 +638,7 @@ pub trait StreamProtocol: Send + Sync {
     /// HTTP/2, if this one wants to know about it. `opening` is the event that
     /// the application chose this protocol in. `None`, as by default, uses [`open`](Self::open).
     ///
-    /// For one that reads [several streams together](Form::Streams), `None` also means that this
+    /// For one that reads [several streams together](Form::MultiStream), `None` also means that this
     /// does not look like it, if the application wants a [guess](ReadAs::Guess).
     ///
     /// A stream can stay open for long, so keep no more than needed.
@@ -640,7 +669,7 @@ pub trait StreamDissector: Send {
     fn data(&mut self, data: &[u8], context: &mut StreamContext<'_>)
     -> Result<usize, DissectError>;
 
-    /// The same for a protocol that reads [several streams together](Form::Streams), which gets
+    /// The same for a protocol that reads [several streams together](Form::MultiStream), which gets
     /// this instead: the next bytes of one side of one of them, perhaps none. `rest` says what
     /// comes after them. Bytes of the same stream are in order, but those of different ones
     /// come as they were sent. What is needed later has to be copied.
@@ -990,7 +1019,7 @@ impl<'a> StreamContext<'a> {
         self.wants(event) || self.protocols.wants_inner(self.index)
     }
 
-    /// Has another protocol read all the streams of this one [together](Form::Streams),
+    /// Has another protocol read all the streams of this one [together](Form::MultiStream),
     /// besides whoever reads a single one. Reports `event`, about everything that was
     /// [remembered](Self::remember), whose callbacks can say [which
     /// one](crate::Notice::read_as). From then on, whatever is added to a

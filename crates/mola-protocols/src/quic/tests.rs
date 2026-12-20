@@ -2,7 +2,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mola_core::{Builder, ConnectionLimits, Guess, LinkType, Mola, Notice, Packet, Stats};
+use mola_core::{
+    Builder, Checksums, ConnectionLimits, Guess, LinkType, Mola, Notice, Packet, Stats,
+};
 
 use super::keys::PacketKeys;
 use super::*;
@@ -131,6 +133,7 @@ fn send<S>(mola: &mut Mola<S>, client: u16, reply: bool, datagram: &[u8]) {
         link_type: LinkType::IPV4,
         interface: 0,
         original_len: data.len() as u32,
+        checksums: Checksums::Unknown,
         data: &data,
     });
 }

@@ -61,6 +61,7 @@ fn packet(number: u64, data: &[u8]) -> Packet<'_> {
         interface: 0,
         // As if it had been cut.
         original_len: data.len() as u32 + 1,
+        checksums: Checksums::Unknown,
         data,
     }
 }

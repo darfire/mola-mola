@@ -10,7 +10,7 @@ use mola_core::{
     Selector, Signal, Value, decode, fields,
 };
 
-use crate::be16;
+use crate::{be16, checksum};
 
 /// TCP.
 pub const TCP: ProtocolId = ProtocolId::new("tcp");
@@ -44,6 +44,14 @@ pub const STREAM_CONFLICT: OnStreamConflict = OnStreamConflict::new(TCP);
 /// The receiver has no room: its window is zero, so the other side must wait. Happens
 /// for each such segment, except when it opens, closes or aborts the connection.
 pub const ZERO_WINDOW: EventId = EventId::new(TCP, "zero_window");
+
+/// The checksum is wrong, so the receiver ignores the segment. Its data still counts for
+/// the events about streams.
+///
+/// Never happens if that is not certain: if bytes are missing, or if the capturing machine
+/// sent the packet before its network card filled in the checksum. Takes reading the whole
+/// message. The event's bytes are the checksum.
+pub const BAD_CHECKSUM: EventId = EventId::new(TCP, "bad_checksum");
 
 fields! {
     /// Every field of TCP.
@@ -80,7 +88,7 @@ fields! {
     pub const FIN = FieldId::new(TCP, "fin", decode::flag::<0>).at(13..14);
     /// Receive window, before any scaling.
     pub const WINDOW = FieldId::new(TCP, "window", decode::unsigned).at(14..16);
-    /// Checksum. Not verified.
+    /// Checksum. See [`BAD_CHECKSUM`].
     pub const CHECKSUM = FieldId::new(TCP, "checksum", decode::unsigned).at(16..18).detail();
     /// Where urgent data ends, counted from the sequence number.
     pub const URGENT_POINTER =
@@ -148,7 +156,7 @@ impl PacketDissector for Tcp {
     }
 
     fn events(&self) -> &'static [EventId] {
-        &[ZERO_WINDOW]
+        &[ZERO_WINDOW, BAD_CHECKSUM]
     }
 
     fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
@@ -185,6 +193,7 @@ impl PacketDissector for Tcp {
         if data.len() < MIN_HEADER {
             return Err(DissectError::Truncated);
         }
+        checksum::check_transport(BAD_CHECKSUM, data, 16, 6, context);
         let header = header_bytes(data[12]);
         if header < MIN_HEADER {
             return Err(DissectError::Invalid("header length is too small"));

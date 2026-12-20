@@ -104,6 +104,7 @@ fn run(engine: &mut Mola<Vec<Event>>, link_type: LinkType, packets: &[Vec<u8>]) 
             link_type,
             interface: 0,
             original_len: data.len() as u32,
+            checksums: Checksums::Unknown,
             data,
         };
         engine.process(&packet);
@@ -309,6 +310,7 @@ fn ipv6_waits_longer_than_ipv4() {
                 link_type,
                 interface: 0,
                 original_len: data.len() as u32,
+                checksums: Checksums::Unknown,
                 data,
             };
             engine.process(&packet);
@@ -392,6 +394,7 @@ fn reassembly_allocates_nothing_once_warmed_up() {
                     link_type,
                     interface: 0,
                     original_len: data.len() as u32,
+                    checksums: Checksums::Unknown,
                     data,
                 };
                 mola.process(&packet);

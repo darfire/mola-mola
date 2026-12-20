@@ -170,6 +170,7 @@ fn feed(mola: &mut Mola<Log>, data: &[u8]) {
         link_type: LinkType::IPV4,
         interface: 0,
         original_len: data.len() as u32,
+        checksums: Checksums::Unknown,
         data,
     });
 }

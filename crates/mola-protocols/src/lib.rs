@@ -4,6 +4,7 @@
 //! shorthands for filters.
 
 pub mod arp;
+mod checksum;
 pub mod dhcp;
 pub mod dhcpv6;
 pub mod dns;
