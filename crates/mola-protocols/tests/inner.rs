@@ -60,20 +60,18 @@ fn packets(port: u16, parts: &[Part<'_>], size: usize) -> Vec<Vec<u8>> {
 type Log = Vec<String>;
 
 /// Which side, how many streams inside, and where.
-fn place(origin: &Origin<'_>) -> String {
-    let (level, direction, place) = match origin {
-        Origin::Stream { direction, place } => (0, direction, place),
-        Origin::Inner {
-            protocol,
-            level,
-            direction,
-            place,
-        } => {
-            assert_eq!(*protocol, VEIL);
-            (*level, direction, place)
-        }
+fn place<T>(notice: &Notice<'_, T>, is_event: bool) -> String {
+    let path = notice.path();
+    let (direction, place) = match &notice.origin {
+        Origin::Stream { direction, place } => (direction, place),
+        Origin::Inner { direction, place } => (direction, place),
         other => panic!("not from a stream: {other:?}"),
     };
+    let made = path.iter().filter(|entry| entry.protocol == VEIL).count();
+    // Its own event is about the stream it reads, not about one it makes.
+    let level = made - usize::from(is_event && path.last().unwrap().protocol == VEIL);
+    let inner = matches!(notice.origin, Origin::Inner { .. });
+    assert_eq!(inner, level > 0);
     let side = match direction {
         Direction::FromInitiator => "<",
         Direction::FromResponder => ">",
@@ -82,12 +80,12 @@ fn place(origin: &Origin<'_>) -> String {
 }
 
 fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
-    log.push(format!("{} {}", place(&event.origin), event.id.name()));
+    log.push(format!("{} {}", place(event, true), event.id.name()));
 }
 
 fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     let text = String::from_utf8_lossy(&data.bytes);
-    log.push(format!("{} {text}", place(&data.origin)));
+    log.push(format!("{} {text}", place(data, false)));
 }
 
 fn new() -> Builder<Log> {
@@ -276,8 +274,7 @@ fn in_a_tunnel() {
 
 /// With the number of the stream.
 fn log_numbered(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
-    let id = event.stream_id();
-    let place = place(&event.origin);
+    let (id, place) = (event.stream_id(), place(event, true));
     log.push(format!("{id:?} {place} {}", event.id.name()));
 }
 
@@ -286,7 +283,7 @@ fn log_numbered_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     log.push(format!(
         "{:?} {} {text}",
         data.stream_id(),
-        place(&data.origin)
+        place(data, false)
     ));
 }
 
@@ -504,4 +501,112 @@ fn stream_events_need_a_protocol_with_streams() {
     // It makes its stream from one without gaps.
     let gap = new().on(OnStreamGap::new(VEIL), |_, _| {});
     assert_eq!(refused(gap), Some(BuildError::NoStreams(VEIL)));
+}
+
+#[test]
+fn paths_have_every_protocol() {
+    fn note(log: &mut Log, path: Path<'_>) {
+        log.push(path.to_string());
+    }
+    let watch = |builder: Builder<Log>| {
+        builder
+            .on(OPENED, |_, opened| opened.read_as(Guess))
+            .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
+            .on(http::REQUEST, |log, e| note(log, e.path()))
+            .on(veil::STREAM_DATA, |log, e| note(log, e.path()))
+    };
+    let around =
+        |number, data: &[u8]| [about(b'O', number, b""), about(b'D', number, data)].concat();
+    let inside = around(5, GET);
+    let found = run(watch(new()), &[Client(&around(9, &inside))]);
+    let expected = [
+        "tcp > veil[9]",
+        "tcp > veil[9] > veil[5]",
+        "tcp > veil[9] > veil[5] > http",
+    ];
+    assert_eq!(found, expected);
+
+    // In a tunnel, and in one in that.
+    let connect: &[u8] = b"CONNECT a:1 HTTP/1.1\r\n\r\n";
+    let agreed: &[u8] = b"HTTP/1.1 200 OK\r\n\r\n";
+    let hidden = [OPEN, &hide(GET)].concat();
+    let parts = [
+        Client(connect),
+        Server(agreed),
+        Client(connect),
+        Server(agreed),
+        Client(&hidden),
+    ];
+    let found = run_on(80, watch(new()), &parts, 1400).0;
+    let expected = [
+        "tcp > http",
+        "tcp > http > http",
+        "tcp > http > http > veil",
+        "tcp > http > http > veil > http",
+    ];
+    assert_eq!(found, expected);
+
+    // Nothing fits what comes in the tunnel.
+    let parts = [Client(connect), Server(agreed), Client(b"\0\0\0\0")];
+    let builder = new()
+        .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
+        .on(STREAM_UNRECOGNIZED, |log: &mut Log, data| {
+            let path = data.path();
+            assert!(path.contains(http::HTTP) && !path.contains(VEIL));
+            let first = path.iter().next().map(|entry| entry.protocol);
+            assert_eq!((path.len(), first), (2, Some(tcp::TCP)));
+            note(log, path);
+        });
+    assert_eq!(run_on(80, builder, &parts, 1400).0, ["tcp > http"]);
+
+    // Events about connections, and about layers.
+    let builder = new()
+        .on(CONNECTION_START, |log, e| note(log, e.path()))
+        .on(tcp::LAYER, |log, e| note(log, e.path()));
+    assert_eq!(run(builder, &[Client(b"x")]), ["", "tcp"]);
+}
+
+#[test]
+fn earlier_protocols_do_not_use_up_memory() {
+    let parts = [
+        Client(b"CONNECT a:1 HTTP/1.1\r\n\r\n"),
+        Server(b"HTTP/1.1 200 OK\r\n\r\n"),
+    ];
+    // One is read further, and one waits for what comes next.
+    let hidden = [OPEN, &hide(GET)].concat();
+    let count: u16 = 2000;
+    let mut mola = new()
+        .connection_limits(ConnectionLimits {
+            connections: 4,
+            stream_memory: 16 << 10,
+            ..ConnectionLimits::default()
+        })
+        .on(http::TUNNEL, |log: &mut Log, tunnel| {
+            log.push("tunnel".into());
+            tunnel.read_as(Guess);
+        })
+        .on(OPENED, |log, _| log.push("opened".into()))
+        .build(Log::new())
+        .unwrap();
+    for n in 0..count {
+        let mut all = parts.to_vec();
+        if n % 2 == 0 {
+            all.push(Client(&hidden));
+        }
+        for mut data in packets(80, &all, 1400) {
+            let client = if data[15] == 1 { 20 } else { 22 };
+            data[client..client + 2].copy_from_slice(&(1024 + n).to_be_bytes());
+            mola.process(&Packet {
+                number: 1,
+                timestamp: None,
+                link_type: LinkType::IPV4,
+                interface: 0,
+                original_len: data.len() as u32,
+                data: &data,
+            });
+        }
+    }
+    let found = mola.finish();
+    let count_of = |what: &str| found.iter().filter(|line| *line == what).count();
+    assert_eq!((count_of("tunnel"), count_of("opened")), (2000, 1000));
 }

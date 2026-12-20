@@ -42,7 +42,7 @@ impl StreamProtocol for Veil {
 
     fn probe(&self, data: &[u8]) -> Probe {
         match data {
-            [_, b'o', ..] => Probe::Likely,
+            [_, b'o' | b'O', ..] => Probe::Likely,
             _ => Probe::No,
         }
     }

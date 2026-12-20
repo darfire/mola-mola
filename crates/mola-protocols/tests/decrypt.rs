@@ -147,13 +147,8 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
 
 /// Logs decrypted bytes. Those that follow each other are put together.
 fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
-    let Origin::Inner {
-        protocol, level, ..
-    } = data.origin
-    else {
-        panic!("not from inside: {:?}", data.origin);
-    };
-    assert_eq!((protocol, level), (tls::TLS, 1));
+    assert!(matches!(data.origin, Origin::Inner { .. }));
+    assert_eq!(data.path().to_string(), "tcp > tls");
     let start = format!("{} ", side(&data.origin));
     let text = String::from_utf8_lossy(&data.bytes).into_owned();
     match log.last_mut().filter(|last| last.starts_with(&start)) {

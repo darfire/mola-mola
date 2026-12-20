@@ -11,8 +11,8 @@ use crate::memory::{ALLOCATION, Memory, Pool};
 use crate::messages::{FOLLOWING, Follower, Message, Protocols, Room};
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
-    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, ProtocolId, ReadAs, Signal,
-    Timestamp,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Path, ProtocolId, ReadAs,
+    Signal, Timestamp,
 };
 
 /// How many connections to keep track of. Workers share out the number of
@@ -443,7 +443,9 @@ impl Tracker {
                     out(Out::Stream(connection, s));
                     if self.protocols.any() {
                         let out = &mut |m: Message<'_>| out(Out::Message(connection, m));
-                        flow.follower.take(&self.protocols, s, &mut self.room, out);
+                        let path = Path::connection(id.0);
+                        flow.follower
+                            .take(&self.protocols, path, s, &mut self.room, out);
                     }
                 },
             );
@@ -566,7 +568,9 @@ impl Tracker {
                     out(Out::Stream(connection, s));
                     if self.protocols.any() {
                         let out = &mut |m: Message<'_>| out(Out::Message(connection, m));
-                        flow.follower.take(&self.protocols, s, &mut self.room, out);
+                        let path = Path::connection(id.0);
+                        flow.follower
+                            .take(&self.protocols, path, s, &mut self.room, out);
                     }
                 });
             }

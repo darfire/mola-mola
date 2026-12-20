@@ -11,7 +11,7 @@ use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::event::FieldSource;
 use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent};
 use crate::memory::{Memory, Shares};
-use crate::messages::{Inside, Message, Protocols, Told, Wanted};
+use crate::messages::{Message, Protocols, Told, Wanted};
 use crate::panics;
 use crate::plan::{Ahead, Needs, Plan};
 use crate::reassembly::{Arrival, Reassembler};
@@ -20,9 +20,10 @@ use crate::streams::StreamOut;
 use crate::{
     BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Direction, Discard, DissectError,
     EventId, EventType, Field, Filter, FlowKey, Fragment, Keys, Layer, LayerContext, Next, Notice,
-    Origin, Packet, Parallel, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats,
-    Registry, Segment, Selector, Signal, Stats, StreamConflict, StreamData, StreamEnd, StreamGap,
-    StreamOutOfOrder, StreamRetransmission, Timestamp, Undissected, UndissectedReason,
+    Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId, ReassemblyLimits,
+    ReassemblyStats, Registry, Segment, Selector, Signal, Stats, StreamConflict, StreamData,
+    StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, Undissected,
+    UndissectedReason,
 };
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
@@ -486,7 +487,7 @@ impl<S> Live<S> {
                     origin: Origin::Packet,
                     what: what.clone(),
                     connection: Link::None,
-                    stream: None,
+                    path: Path::NOWHERE,
                     skip: None,
                     choice: None,
                 };
@@ -980,7 +981,7 @@ impl<S> Walk<'_, S> {
                 origin: origin(buffer.at(*depth).pieces),
                 what: *what,
                 connection: Link::within(&live.tracker, &self.within),
-                stream: None,
+                path: Path::NOWHERE,
                 skip: Some(&self.skip),
                 choice: None,
             };
@@ -1060,7 +1061,7 @@ impl<S> Walk<'_, S> {
                     layer,
                 },
                 connection: Link::within(&live.tracker, &self.within),
-                stream: None,
+                path: Path::NOWHERE,
                 skip: Some(&self.skip),
                 choice: None,
             };
@@ -1207,7 +1208,7 @@ fn layer<'a>(
             },
         },
         connection: Link::None,
-        stream: None,
+        path: Path::NOWHERE,
         skip: None,
         choice: None,
     }
@@ -1307,7 +1308,7 @@ impl<'a> Source<'a> {
             origin: origin(self.pieces),
             what,
             connection: Link::Known(connection),
-            stream: None,
+            path: Path::connection(connection.protocol()),
             skip: Some(self.skip),
             choice: None,
         }
@@ -1335,15 +1336,10 @@ fn stream_data<'a>(
 }
 
 /// Where some bytes are: in a connection's own stream, or in one inside.
-fn in_stream(inside: Option<Inside>, direction: Direction, place: Range<u64>) -> Origin<'static> {
-    match inside {
-        None => Origin::Stream { direction, place },
-        Some(Inside { protocol, level }) => Origin::Inner {
-            protocol,
-            level,
-            direction,
-            place,
-        },
+fn in_stream(inner: bool, direction: Direction, place: Range<u64>) -> Origin<'static> {
+    match inner {
+        false => Origin::Stream { direction, place },
+        true => Origin::Inner { direction, place },
     }
 }
 
@@ -1487,17 +1483,17 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
             of,
             Message {
                 direction,
-                inside,
-                number,
+                path,
+                inner,
                 what: Told::Unrecognized { offset, bytes },
             },
         ) => {
             for callback in &callbacks.stream_unrecognized {
                 let mut notice = at.notice(of, stream_data(of, direction, offset, bytes));
-                notice.stream = number;
-                if inside.is_some() {
+                notice.path = path;
+                if inner {
                     let place = offset..offset + bytes.len() as u64;
-                    notice.origin = in_stream(inside, direction, place);
+                    notice.origin = in_stream(inner, direction, place);
                 }
                 callback.call(state, &mut notice);
             }
@@ -1506,17 +1502,17 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
             of,
             Message {
                 direction,
-                inside,
-                number,
+                path,
+                inner,
                 what: Told::Inner { offset, bytes },
             },
         ) => {
-            let protocol = inside.map_or(of.protocol(), |inside| inside.protocol);
+            let protocol = path.last().map_or(of.protocol(), |last| last.protocol);
             for callback in of_protocol(&callbacks.stream_data, protocol) {
                 let mut notice = at.notice(of, stream_data(of, direction, offset, bytes));
-                notice.stream = number;
+                notice.path = path;
                 let place = offset..offset + bytes.len() as u64;
-                notice.origin = in_stream(inside, direction, place);
+                notice.origin = in_stream(inner, direction, place);
                 callback.call(state, &mut notice);
             }
         }
@@ -1524,8 +1520,8 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
             of,
             Message {
                 direction,
-                inside,
-                number,
+                path,
+                inner,
                 what:
                     Told::Event {
                         protocol,
@@ -1553,7 +1549,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                         },
                     },
                 };
-                let origin = in_stream(inside, direction, place.clone());
+                let origin = in_stream(inner, direction, place.clone());
                 callback.call(
                     state,
                     &mut Notice {
@@ -1562,7 +1558,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                         origin,
                         what,
                         connection: Link::Known(of),
-                        stream: number,
+                        path,
                         skip: Some(at.skip),
                         choice: Some(choice),
                     },
@@ -1596,7 +1592,7 @@ fn discarded<S>(
             origin: Origin::Packet,
             what,
             connection: Link::None,
-            stream: None,
+            path: Path::NOWHERE,
             skip: None,
             choice: None,
         };

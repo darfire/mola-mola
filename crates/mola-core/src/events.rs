@@ -11,8 +11,8 @@ use crate::connection::{Connection, Link};
 use crate::panics;
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, Field, FieldId, Layer, Origin,
-    PacketEvent, Panicked, ProtocolId, ReadAs, StreamConflict, StreamData, StreamEnd, StreamGap,
-    StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
+    PacketEvent, Panicked, Path, ProtocolId, ReadAs, StreamConflict, StreamData, StreamEnd,
+    StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
 };
 
 /// Something that happened, and where.
@@ -30,7 +30,7 @@ pub struct Notice<'a, T> {
     /// What happened.
     pub what: T,
     pub(crate) connection: Link<'a>,
-    pub(crate) stream: Option<u64>,
+    pub(crate) path: Path<'a>,
     pub(crate) skip: Option<&'a Cell<bool>>,
     pub(crate) choice: Option<&'a Cell<Option<ReadAs>>>,
 }
@@ -70,7 +70,14 @@ impl<T> Notice<'_, T> {
     /// whatever is inside such a stream. If that numbers streams of its own, this is
     /// the innermost number. Numbers are only unique within their connection.
     pub fn stream_id(&self) -> Option<u64> {
-        self.stream
+        self.path.stream()
+    }
+
+    /// Which protocols this sits on, from the connection's to the one whose event it
+    /// is, such as TCP, TLS and HTTP. Just the connection's for events about connections,
+    /// and empty for events about packets and their layers.
+    pub fn path(&self) -> Path<'_> {
+        self.path
     }
 
     /// Says that the application is done with this connection, which saves the
@@ -349,8 +356,8 @@ of_protocol! {
     /// That is a protocol whose [connections carry streams](crate::Connections::streams),
     /// or one that makes a [stream of its own](crate::StreamProtocol::has_inner) from
     /// what it carries, for example by decrypting it. Offsets then count from the start
-    /// of that stream, [`Notice::origin`] says so, and [`Notice::stream_id`] says which
-    /// one it is if there are several. Nothing has to ask for those with
+    /// of that stream, [`Notice::origin`] says so, [`Notice::path`] says what it is
+    /// in, and [`Notice::stream_id`] which one it is if there are several. Nothing has to ask for those with
     /// [`Notice::read_as`].
     OnStreamData => Notice<'a, StreamData<'a>>, stream_data;
     /// Happens when bytes of a stream will never be seen. This and the events below

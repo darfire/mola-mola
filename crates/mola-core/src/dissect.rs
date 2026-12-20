@@ -4,7 +4,8 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::messages::{InnerStreams, Kept, Message, Noted, Protocols, Room, Told};
-use crate::{EventId, Field, FieldId, Keys, LinkType, ProtocolId, Timestamp, Value};
+use crate::path::Node;
+use crate::{EventId, Field, FieldId, Keys, LinkType, Path, ProtocolId, Timestamp, Value};
 
 /// A key that leads to the protocol of a payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -591,6 +592,8 @@ pub struct StreamContext<'a> {
     pub(crate) selected: Option<u64>,
     /// Memory that was counted for the dissector.
     pub(crate) reserved: &'a mut usize,
+    /// What this protocol is in.
+    pub(crate) within: Path<'a>,
     /// How many protocols came before in this connection.
     pub(crate) depth: u8,
     /// The protocol's place among the registered ones.
@@ -602,7 +605,7 @@ pub struct StreamContext<'a> {
     pub(crate) turned: &'a mut Option<ReadAs>,
 }
 
-impl StreamContext<'_> {
+impl<'a> StreamContext<'a> {
     /// Which side sent this.
     pub fn direction(&self) -> Direction {
         self.direction
@@ -629,12 +632,22 @@ impl StreamContext<'_> {
         }
     }
 
+    /// This protocol, and the stream that this is about.
+    fn node(&self) -> Node<'a> {
+        Node {
+            protocol: self.protocols.get(self.index).protocol(),
+            stream: self.selected,
+            within: self.within,
+        }
+    }
+
     /// Reports an event about bytes of this side.
     fn emit(&mut self, event: EventId, bytes: &[u8], place: Range<u64>) {
+        let node = self.node();
         (self.out)(Message {
             direction: self.direction,
-            inside: None,
-            number: self.selected,
+            path: Path::node(&node),
+            inner: self.within.is_inner(),
             what: Told::Event {
                 protocol: self.protocols.get(self.index),
                 event,
@@ -671,10 +684,11 @@ impl StreamContext<'_> {
             false => kept.place.clone(),
         };
         self.choice.set(None);
+        let node = self.node();
         (self.out)(Message {
             direction: from.unwrap_or(self.direction),
-            inside: None,
-            number: self.selected,
+            path: Path::node(&node),
+            inner: self.within.is_inner(),
             what: Told::Event {
                 protocol: self.protocols.get(self.index),
                 event,
