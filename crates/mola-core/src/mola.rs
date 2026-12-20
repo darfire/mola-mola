@@ -556,6 +556,11 @@ impl<S> Walk<'_, S> {
             let live = &mut *self.live;
             let offset = range.start;
             let events = live.events.len();
+            // What a copy of a packet says did not happen again.
+            let wanted: &[EventId] = match quoted {
+                true => &[],
+                false => &self.setup.wanted[index],
+            };
             let parsed = parse(
                 entry,
                 layer_data,
@@ -564,7 +569,7 @@ impl<S> Walk<'_, S> {
                 keys,
                 &mut live.selectors,
                 &mut missing,
-                (&self.setup.wanted[index], &mut live.events),
+                (wanted, &mut live.events),
             );
             let events = events..live.events.len();
             let place = Place {

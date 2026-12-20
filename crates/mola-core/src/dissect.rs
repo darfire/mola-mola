@@ -393,7 +393,7 @@ impl<'p> LayerContext<'_, 'p> {
     /// Reports one of the protocol's [events](PacketDissector::events), about
     /// these bytes, as a range of those given to the dissector. Can be called
     /// several times, also for the same event. Does nothing if nobody wants it,
-    /// or if the range does not fit.
+    /// if the range does not fit, or in a [quote](Next::Quote).
     pub fn event(&mut self, event: EventId, range: Range<usize>) {
         debug_assert!(
             self.declared_events.contains(&event),
