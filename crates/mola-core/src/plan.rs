@@ -125,13 +125,25 @@ impl Plan {
                 .any(|d| d.events().contains(event))
         };
         let streams = needs.streams || needs.events.iter().any(in_streams);
+        // Some of those also come in packets of their own. They have a connection
+        // either way.
+        let both: Set = registry
+            .entries()
+            .iter()
+            .map(|e| {
+                let mut events = needs.events.iter();
+                events.any(|event| e.events.contains(event) && in_streams(event))
+            })
+            .collect();
         let track: Set = registry
             .entries()
             .iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(i, entry)| {
+                let carries = || followers[i].iter().any(|next| both[*next]);
                 entry
                     .connection
-                    .is_some_and(|c| connections || (streams && c.streams))
+                    .is_some_and(|c| connections || (streams && c.streams) || carries())
             })
             .collect();
         let mut wanted = track.clone();

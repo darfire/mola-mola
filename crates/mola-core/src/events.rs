@@ -54,7 +54,7 @@ impl<T> Notice<'_, T> {
 
     /// The connection that this is about, or that carries it, if connections of
     /// that protocol are tracked. They are if an event about connections or
-    /// streams is registered.
+    /// streams is registered, or one of a protocol that can be in streams.
     ///
     /// The layer that carries a connection, such as TCP's, is reported before its
     /// connection is known, so its own events have none.
