@@ -84,7 +84,69 @@ fn veiled(connection: u64, data: &[u8]) -> Vec<u8> {
     packet
 }
 
-const FLOODS: [(&str, Flood); 11] = [
+/// What OpenSSL's client and server said, up to where they say goodbye, as segments of
+/// one connection.
+#[cfg(feature = "decrypt")]
+fn recorded() -> &'static [Vec<u8>] {
+    static SEGMENTS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+    SEGMENTS.get_or_init(|| {
+        let mut segments = Vec::new();
+        let mut next = [1u64; 2];
+        let parts: Vec<_> = RECORDING
+            .lines()
+            .filter(|l| l.starts_with(['<', '>']))
+            .collect();
+        for part in &parts[..parts.len() - 1] {
+            let reply = part.starts_with('>');
+            let byte = |i: usize| u8::from_str_radix(&part[2 * i + 2..2 * i + 4], 16).unwrap();
+            let data: Vec<u8> = (0..part.len() / 2 - 1).map(byte).collect();
+            for piece in data.chunks(1400) {
+                let next = &mut next[usize::from(reply)];
+                let mut packet = segment(0, *next, ACK, piece);
+                *next += piece.len() as u64;
+                if reply {
+                    packet[12..20].rotate_left(4);
+                }
+                segments.push(packet);
+            }
+        }
+        segments
+    })
+}
+
+#[cfg(feature = "decrypt")]
+const RECORDING: &str = include_str!("data/tls13_aes256.txt");
+
+/// Fewer than there is room for.
+#[cfg(feature = "decrypt")]
+const AT_ONCE: u64 = 100;
+
+/// The same session over and over, so that its secrets are known. None of them ends.
+#[cfg(feature = "decrypt")]
+fn decrypted(i: u64) -> Vec<u8> {
+    let recorded = recorded();
+    let len = recorded.len() as u64;
+    // Many at once, with their packets mixed.
+    let (round, i) = (i / (len * AT_ONCE), i % (len * AT_ONCE));
+    let connection = round * AT_ONCE + i % AT_ONCE;
+    let mut packet = recorded[(i / AT_ONCE) as usize].clone();
+    let reply = packet[12] == 10;
+    let client = (
+        ((connection % 60_000) as u16 + 1024).to_be_bytes(),
+        (connection / 60_000) as u8,
+    );
+    let (address, ports) = match reply {
+        true => (19, [443u16.to_be_bytes(), client.0]),
+        false => (15, [client.0, 443u16.to_be_bytes()]),
+    };
+    packet[address] = client.1;
+    packet[20..24].copy_from_slice(&ports.concat());
+    packet
+}
+
+const FLOODS: &[(&str, Flood)] = &[
+    #[cfg(feature = "decrypt")]
+    ("decrypted", decrypted),
     ("connections", |i| segment(i, 1, SYN, b"")),
     ("of two kinds", |i| match i / 5000 % 2 {
         0 => segment(i, 1, SYN, b""),
@@ -183,10 +245,32 @@ impl Capture for Source {
     }
 }
 
+#[cfg(not(feature = "decrypt"))]
+fn with_secrets(registry: mola_core::Registry) -> Builder<()> {
+    Mola::new(registry)
+}
+
+#[cfg(feature = "decrypt")]
+fn with_secrets(mut registry: mola_core::Registry) -> Builder<()> {
+    use mola_protocols::{keys::KeyLog, tls};
+    let keys = KeyLog::new();
+    for line in RECORDING.lines().filter(|l| !l.starts_with(['<', '>'])) {
+        keys.add(line);
+    }
+    registry.register_stream(tls::Tls::with_keys(keys));
+    Mola::new(registry).on(tls::DECRYPTED, |(), inside| {
+        DECRYPTED.fetch_add(1, Ordering::Relaxed);
+        inside.read_as(http::HTTP);
+    })
+}
+
+/// How many connections were.
+static DECRYPTED: AtomicUsize = AtomicUsize::new(0);
+
 fn builder(limit: usize) -> Builder<()> {
     let mut registry = registry();
     veil::register(&mut registry);
-    Mola::new(registry)
+    with_secrets(registry)
         .on(veil::OPENED, |_, opened| opened.read_as(http::HTTP))
         .on(CONNECTION_PACKET, |(), _| {})
         .on(STREAM_DATA, |_, _| {})
@@ -208,7 +292,7 @@ fn peak(run: impl FnOnce()) -> usize {
 fn the_limit_holds() {
     const MB: usize = 1 << 20;
     let (count, limit) = (30_000, 2 * MB);
-    for (name, flood) in FLOODS {
+    for &(name, flood) in FLOODS {
         let mut most = Stats::default();
         let one = peak(|| {
             let mut mola = builder(limit).build(()).unwrap();
@@ -236,4 +320,6 @@ fn the_limit_holds() {
         let rest = 3 * MB;
         assert!(several <= limit + rest, "{name}: {several} of {limit}");
     }
+    let decrypted = DECRYPTED.load(Ordering::Relaxed);
+    assert_eq!(decrypted > 1000, cfg!(feature = "decrypt"), "{decrypted}");
 }
