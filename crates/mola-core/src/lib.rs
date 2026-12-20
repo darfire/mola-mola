@@ -27,6 +27,7 @@ mod path;
 mod plan;
 mod reassembly;
 mod registry;
+mod stack;
 mod stats;
 mod streams;
 
@@ -61,5 +62,6 @@ pub use path::{Path, PathEntry};
 pub use plan::BuildError;
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;
+pub use stack::{Choice, Stack, Step, Test};
 pub use stats::{Metrics, RunStats, Stats};
 pub use streams::Segment;
