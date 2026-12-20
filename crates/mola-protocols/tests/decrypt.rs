@@ -1,4 +1,4 @@
-//! Decryption of TLS 1.3, in connections that were recorded between OpenSSL's client and
+//! Decryption of TLS, in connections that were recorded between OpenSSL's client and
 //! server.
 
 #![cfg(feature = "decrypt")]
@@ -66,7 +66,17 @@ fn talk(
     size: usize,
     lost: impl Fn(usize) -> bool,
 ) {
-    let mut next = [1u32; 2];
+    talk_from(mola, [1; 2], parts, size, lost);
+}
+
+/// The same from some sequence numbers on. Returns the next ones.
+fn talk_from(
+    mola: &mut Mola<Log>,
+    mut next: [u32; 2],
+    parts: &[(bool, Vec<u8>)],
+    size: usize,
+    lost: impl Fn(usize) -> bool,
+) -> [u32; 2] {
     for (i, (reply, data)) in parts.iter().enumerate() {
         for piece in data.chunks(size) {
             let seq = &mut next[usize::from(*reply)];
@@ -84,6 +94,7 @@ fn talk(
             }
         }
     }
+    next
 }
 
 fn with(keys: Arc<KeyLog>) -> Builder<Log> {
@@ -167,6 +178,11 @@ fn http_inside_of_every_cipher() {
         include_str!("data/tls13_aes128.txt"),
         include_str!("data/tls13_aes256.txt"),
         include_str!("data/tls13_chacha20.txt"),
+        include_str!("data/tls12_aes128.txt"),
+        include_str!("data/tls12_aes256.txt"),
+        include_str!("data/tls12_chacha20.txt"),
+        // Without certificates, and the server finishes first.
+        include_str!("data/tls12_resumed.txt"),
     ] {
         let recording = recording(text);
         let expected = [
@@ -184,6 +200,41 @@ fn http_inside_of_every_cipher() {
             assert_eq!(stats.errors, []);
         }
     }
+}
+
+#[test]
+fn tls_1_2_with_late_or_wrong_secrets() {
+    let recording = recording(include_str!("data/tls12_aes128.txt"));
+    let missing = "< keys_missing example.org h2 http/1.1";
+    let (found, stats) = run(reading(knowing("")), &recording, 1400);
+    assert_eq!((found, stats.errors), (vec![missing.to_string()], vec![]));
+    // All but the last digit.
+    let wrong = recording.keys.trim_end();
+    let last = if wrong.ends_with('0') { "1" } else { "0" };
+    let wrong = [&wrong[..wrong.len() - 1], last].concat();
+    let found = run(reading(knowing(&wrong)), &recording, 1400).0;
+    assert!(found.is_empty(), "{found:?}");
+    // The first encrypted records are already over.
+    let log = Arc::new(KeyLog::new());
+    let mut mola = reading(with(Arc::clone(&log))).build(Log::new()).unwrap();
+    let (first, rest) = recording.parts.split_at(4);
+    let next = talk_from(&mut mola, [1; 2], first, 1400, |_| false);
+    log.add(&recording.keys);
+    talk_from(&mut mola, next, rest, 1400, |_| false);
+    let found = mola.finish();
+    assert_eq!(found[..2], [missing, "< decrypted example.org http/1.1"]);
+    assert_eq!(found.len(), 6, "{found:?}");
+}
+
+#[test]
+fn old_ciphers_stay_encrypted() {
+    let recording = recording(include_str!("data/tls12_cbc.txt"));
+    let builder = reading(knowing(&recording.keys)).on(tls::CERTIFICATE, log);
+    let (found, stats) = run(builder, &recording, 1400);
+    assert_eq!(
+        (found, stats.errors),
+        (vec!["> certificate".into()], vec![])
+    );
 }
 
 #[test]
@@ -274,28 +325,10 @@ fn secrets_can_come_a_little_late() {
     let mut mola = reading(with(Arc::clone(&log))).build(Log::new()).unwrap();
     // The client's and the server's hellos, with the start of what is encrypted.
     let (first, rest) = recording.parts.split_at(2);
-    talk(&mut mola, first, 1400, |_| false);
+    let next = talk_from(&mut mola, [1; 2], first, 1400, |_| false);
     assert_eq!(mola.state().len(), 1, "{:?}", mola.state());
     log.add(&recording.keys);
-    let mut next = [1u32; 2];
-    for (reply, data) in first {
-        next[usize::from(*reply)] += data.len() as u32;
-    }
-    for (reply, data) in rest {
-        for piece in data.chunks(1400) {
-            let seq = &mut next[usize::from(*reply)];
-            let data = packet(*reply, *seq, piece);
-            *seq += piece.len() as u32;
-            mola.process(&Packet {
-                number: 0,
-                timestamp: None,
-                link_type: LinkType::IPV4,
-                interface: 0,
-                original_len: data.len() as u32,
-                data: &data,
-            });
-        }
-    }
+    talk_from(&mut mola, next, rest, 1400, |_| false);
     let found = mola.finish();
     for line in ["< decrypted example.org", "< request /index.html"] {
         assert!(found.contains(&line.into()), "{found:?}");
@@ -323,7 +356,12 @@ fn lost_bytes_end_one_side() {
 
 #[test]
 fn damaged_records_do_no_harm() {
-    let Recording { keys, parts } = aes128();
+    damage(include_str!("data/tls13_aes128.txt"));
+    damage(include_str!("data/tls12_aes256.txt"));
+}
+
+fn damage(text: &str) {
+    let Recording { keys, parts } = recording(text);
     let mut seed = 7u64;
     let mut random = |below: usize| {
         seed ^= seed << 13;

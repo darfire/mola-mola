@@ -5,7 +5,7 @@
 //! certificates included. Resumed sessions have no certificates either.
 //!
 //! With the `decrypt` feature and secrets from the application, it reads the rest too,
-//! so far only of TLS 1.3. See `Tls::with_keys`.
+//! of TLS 1.2 and 1.3. See `Tls::with_keys`.
 
 #[cfg(feature = "decrypt")]
 mod cipher;
@@ -78,8 +78,8 @@ pub const DECRYPTED: EventId = EventId::new(TLS, "decrypted");
 /// What the server chose, such as the [`ALPN`], in a message that TLS 1.3 encrypts.
 #[cfg(feature = "decrypt")]
 pub const ENCRYPTED_EXTENSIONS: EventId = EventId::new(TLS, "encrypted_extensions");
-/// Something could not be decrypted, since a secret is not known. The event's bytes and
-/// fields are those of the client hello. Happens once for a connection, and
+/// Something could not be decrypted, since a secret is not known. The event has the
+/// fields of the client hello, and bytes as for [`DECRYPTED`]. Happens once for a connection, and
 /// [`DECRYPTED`] can still follow if the secret comes in time.
 #[cfg(feature = "decrypt")]
 pub const KEYS_MISSING: EventId = EventId::new(TLS, "keys_missing");
@@ -195,7 +195,9 @@ impl Tls {
     /// [`INNER_DATA`](mola_core::INNER_DATA) is registered, and the data only if
     /// somebody reads it.
     ///
-    /// So far, this takes TLS 1.3 with AES-GCM or ChaCha20. Secrets must be there when
+    /// This takes TLS 1.2 or 1.3 with AES-GCM or ChaCha20. Other connections stay
+    /// encrypted without notice, and so does what follows another handshake within a
+    /// connection, which TLS 1.2 allows. Secrets must be there when
     /// the data arrives. What a client sends early, before the server answers, is not
     /// read. After bytes went missing from a side, nothing more of it is.
     #[cfg(feature = "decrypt")]
@@ -273,6 +275,10 @@ impl StreamProtocol for Tls {
                 reader.end = end;
                 let _ = match data[at] {
                     CLIENT => hello(&mut reader, list, true, event != DECRYPTED),
+                    // This one is only about the client.
+                    _ if event == KEYS_MISSING => None,
+                    SERVER => after_choice(&mut reader)
+                        .and_then(|()| extensions(&mut reader, list, false, true)),
                     _ => extensions(&mut reader, list, false, true),
                 };
                 at = end;
@@ -332,6 +338,8 @@ struct Side {
     /// The type of the record being read, and how much of it is left.
     kind: u8,
     left: usize,
+    /// Whether it is one to decrypt.
+    encrypted: bool,
     /// Its header.
     header: [u8; RECORD_HEADER],
     /// How much is left of a handshake message that nobody needs, perhaps in the
@@ -377,7 +385,7 @@ impl Conversation {
     fn payload(&mut self, at: usize, data: &[u8], context: &mut StreamContext<'_>) -> usize {
         let left = self.sides[at].left;
         match self.sides[at].kind {
-            DATA => {
+            _ if self.sides[at].encrypted => {
                 let Some(record) = data.get(..left) else {
                     return 0;
                 };
@@ -460,9 +468,10 @@ impl Conversation {
         if let Some(event) = event_of(data[0]) {
             context.event(event, 0..total);
         }
-        if data[0] == CLIENT {
+        if matches!(data[0], CLIENT | SERVER) {
+            let v1_3 = self.accepted.then_some(self.v1_3);
             self.decryption
-                .client_hello(&data[..total], 0..total, context);
+                .hello(&data[..total], v1_3, 0..total, context);
         }
         total
     }
@@ -495,9 +504,10 @@ impl Conversation {
             if let Some(event) = event_of(kept[0]) {
                 context.event_kept(event);
             }
-            if context.kept()[0] == CLIENT && self.decryption.is_active() {
+            if matches!(context.kept()[0], CLIENT | SERVER) && self.decryption.is_active() {
                 let hello = context.kept().to_vec();
-                self.decryption.client_hello(&hello, 0..len, context);
+                let v1_3 = self.accepted.then_some(self.v1_3);
+                self.decryption.hello(&hello, v1_3, 0..len, context);
             }
             context.clear_kept();
         }
@@ -512,9 +522,6 @@ impl Conversation {
                 let random = message.get(MESSAGE_HEADER + 2..MESSAGE_HEADER + 34);
                 self.accepted = random != Some(&RETRY_RANDOM);
                 self.v1_3 |= chosen_version(message) == Some(TLS_1_3);
-                let suite = chosen_suite(message);
-                self.decryption
-                    .server_hello(self.accepted, self.v1_3, suite);
             }
             _ => {}
         }
@@ -580,9 +587,15 @@ impl StreamDissector for Conversation {
         context.event(RECORD, 0..RECORD_HEADER);
         side.data |= kind == DATA;
         // The payload is of no use if only records matter.
+        // TLS 1.2 tells what kind of record it encrypts, 1.3 says that it is data.
+        let hidden = match self.v1_3 {
+            true => kind == DATA,
+            false => self.sides[at].changed,
+        };
+        let encrypted = hidden && self.decryption.reads(at);
         let opaque = match kind {
-            DATA => !self.decryption.reads(at),
-            HEARTBEAT => true,
+            _ if encrypted => false,
+            DATA | HEARTBEAT => true,
             _ => {
                 let wanted = EVENTS[1..].iter().any(|event| context.wants(*event));
                 !wanted && !self.decryption.is_active()
@@ -600,6 +613,7 @@ impl StreamDissector for Conversation {
         let side = &mut self.sides[at];
         side.kind = kind;
         side.left = len;
+        side.encrypted = encrypted;
         side.header.copy_from_slice(&data[..RECORD_HEADER]);
         Ok(RECORD_HEADER)
     }
@@ -764,7 +778,16 @@ fn extension(
     Some(())
 }
 
+/// Goes to the extensions of a server hello.
+#[cfg(feature = "decrypt")]
+fn after_choice(reader: &mut Reader<'_>) -> Option<()> {
+    reader.take(34)?;
+    reader.part(1)?;
+    reader.take(3).map(|_| ())
+}
+
 /// The cipher suite that a server hello chooses.
+#[cfg(feature = "decrypt")]
 fn chosen_suite(message: &[u8]) -> Option<u16> {
     let mut reader = Reader::new(message, MESSAGE_HEADER + 34);
     reader.part(1)?;

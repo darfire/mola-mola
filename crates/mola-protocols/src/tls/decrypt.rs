@@ -1,4 +1,4 @@
-//! Reads what TLS 1.3 encrypts, with secrets from the application.
+//! Reads what TLS 1.2 and 1.3 encrypt, with secrets from the application.
 
 use std::fmt;
 use std::ops::Range;
@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use mola_core::{EventId, StreamContext};
 
-use super::cipher::{RecordKeys, Suite};
+use super::cipher::{Master, RecordKeys, Suite};
 use super::{
-    ALERT, ALERTS, CERTIFICATE, CERTIFICATES, DATA, DECRYPTED, ENCRYPTED_EXTENSIONS,
-    ENCRYPTED_EXTENSIONS_MESSAGE, HANDSHAKE, KEYS_MISSING, MESSAGE_HEADER, message,
+    ALERT, ALERTS, CERTIFICATE, CERTIFICATES, CIPHER_CHANGE, CLIENT, DATA, DECRYPTED,
+    ENCRYPTED_EXTENSIONS, ENCRYPTED_EXTENSIONS_MESSAGE, HANDSHAKE, KEYS_MISSING, MESSAGE_HEADER,
+    chosen_suite, message,
 };
 use crate::keys::{KeySource, SecretKind};
 
@@ -25,6 +26,8 @@ const MAX_FAILURES: u8 = 16;
 pub(super) struct Decryption {
     keys: Option<Arc<dyn KeySource>>,
     client_random: Option<[u8; 32]>,
+    server_random: Option<[u8; 32]>,
+    v1_3: bool,
     suite: Option<Suite>,
     sides: [Side; 2],
     /// Whether the application was told that there is something to read.
@@ -36,7 +39,8 @@ pub(super) struct Decryption {
 
 #[derive(Default)]
 struct Side {
-    /// Whether its handshake is over, so that it uses the keys for data.
+    /// Whether its handshake is over, so that it uses the keys for data. Always so in
+    /// TLS 1.2, which has only one kind.
     data: bool,
     keys: Option<Box<RecordKeys>>,
     /// The number of its next record with those keys.
@@ -59,6 +63,8 @@ impl Decryption {
         Self {
             keys: tls.keys.clone(),
             client_random: None,
+            server_random: None,
+            v1_3: false,
             suite: None,
             sides: Default::default(),
             opened: false,
@@ -83,14 +89,17 @@ impl Decryption {
         self.keys.is_some() && self.sides.iter().any(|side| !side.off)
     }
 
-    /// Whether to decrypt what this side sends as data.
+    /// Whether to decrypt what this side encrypts.
     pub fn reads(&self, at: usize) -> bool {
         self.keys.is_some() && self.suite.is_some() && !self.sides[at].off
     }
 
-    pub fn client_hello(
+    /// Takes note of the client's hello, or the server's. `v1_3` says whether the server
+    /// chose that; `None` if it did not choose yet.
+    pub fn hello(
         &mut self,
         hello: &[u8],
+        v1_3: Option<bool>,
         range: Range<usize>,
         context: &mut StreamContext<'_>,
     ) {
@@ -98,19 +107,41 @@ impl Decryption {
             return;
         }
         let random = hello.get(MESSAGE_HEADER + 2..MESSAGE_HEADER + 34);
-        self.client_random = random.and_then(|random| random.try_into().ok());
+        let random = random.and_then(|random| random.try_into().ok());
+        if hello[0] != CLIENT {
+            if let Some(v1_3) = v1_3 {
+                self.server_random = random;
+                self.chosen(hello, v1_3, range, context);
+            }
+            return;
+        }
+        self.client_random = random;
         // There is another one if the server asked for it.
         context.forget();
         context.remember(hello, range);
     }
 
-    pub fn server_hello(&mut self, accepted: bool, v1_3: bool, suite: Option<u16>) {
-        if !accepted {
+    /// The server chose.
+    fn chosen(
+        &mut self,
+        hello: &[u8],
+        v1_3: bool,
+        range: Range<usize>,
+        context: &mut StreamContext<'_>,
+    ) {
+        self.v1_3 = v1_3;
+        // 1.0 and 1.1 have none of these suites.
+        self.suite = chosen_suite(hello).and_then(|suite| Suite::new(suite, v1_3));
+        // TLS 1.2 sends its certificates in the clear.
+        let wanted = v1_3 || context.wants_opened(DECRYPTED) || context.wants(KEYS_MISSING);
+        if !wanted || self.suite.is_none() || self.client_random.is_none() {
+            self.keys = None;
             return;
         }
-        self.suite = suite.filter(|_| v1_3).and_then(Suite::new);
-        if self.suite.is_none() || self.client_random.is_none() {
-            self.keys = None;
+        if !v1_3 {
+            self.sides.iter_mut().for_each(|side| side.data = true);
+            // It also has the protocol that the server chose.
+            context.remember(hello, range);
         }
     }
 
@@ -120,7 +151,7 @@ impl Decryption {
         self.sides[at].keys = None;
     }
 
-    /// Reads a whole record of data.
+    /// Reads a whole record that is encrypted.
     pub fn record(
         &mut self,
         at: usize,
@@ -143,11 +174,17 @@ impl Decryption {
             context.inner().clear();
             return;
         }
-        // Zeros can follow the type, to hide the length.
-        let content = context.inner();
-        let padding = content.iter().rev().take_while(|byte| **byte == 0).count();
-        content.truncate(content.len() - padding);
-        match content.pop() {
+        let kind = match self.v1_3 {
+            false => Some(header[0]),
+            true => {
+                // The type is last. Zeros can follow it, to hide the length.
+                let content = context.inner();
+                let padding = content.iter().rev().take_while(|byte| **byte == 0).count();
+                content.truncate(content.len() - padding);
+                content.pop()
+            }
+        };
+        match kind {
             Some(DATA) => self.data(at, context),
             Some(kind) => {
                 let mut content = std::mem::take(context.inner());
@@ -155,6 +192,8 @@ impl Decryption {
                 match kind {
                     HANDSHAKE => self.handshake(at, &content, range, context),
                     ALERTS => self.alert(at, &content, range, context),
+                    // Keys from another handshake within this one, which is rare.
+                    CIPHER_CHANGE => self.lose(at),
                     _ => {}
                 }
                 content.clear();
@@ -226,6 +265,17 @@ impl Decryption {
 
     /// Makes the keys for what one side sends, if the secret is known.
     fn look_up(&self, at: usize, data: bool) -> Option<Box<RecordKeys>> {
+        if !self.v1_3 {
+            let master = Master {
+                client_random: self.client_random?,
+                server_random: self.server_random?,
+                secret: self
+                    .keys
+                    .as_ref()?
+                    .secret(self.client_random.as_ref()?, SecretKind::Master)?,
+            };
+            return RecordKeys::v1_2(self.suite?, &master, at == 0).map(Box::new);
+        }
         let kind = match (at, data) {
             (0, false) => SecretKind::ClientHandshake,
             (0, true) => SecretKind::ClientTraffic,
@@ -341,7 +391,7 @@ impl Decryption {
                     self.lose(at);
                 }
             }
-            KEY_UPDATE if side.data => {
+            KEY_UPDATE if side.data && self.v1_3 => {
                 let next = side.keys.as_ref().and_then(|keys| keys.next());
                 side.keys = next.map(Box::new);
                 side.number = 0;

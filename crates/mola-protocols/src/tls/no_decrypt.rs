@@ -22,15 +22,14 @@ impl Decryption {
         false
     }
 
-    pub fn client_hello(
+    pub fn hello(
         &mut self,
         _hello: &[u8],
+        _v1_3: Option<bool>,
         _range: Range<usize>,
         _context: &mut StreamContext<'_>,
     ) {
     }
-
-    pub fn server_hello(&mut self, _accepted: bool, _v1_3: bool, _suite: Option<u16>) {}
 
     pub fn record(
         &mut self,
