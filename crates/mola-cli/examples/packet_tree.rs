@@ -207,6 +207,9 @@ fn field(out: &mut String, field: &Field<'_>) {
         Value::Text(text) => write!(out, "{}", text.replace(char::is_control, "?")),
         value => write!(out, "{value}"),
     };
+    if let Some(name) = field.value_name() {
+        let _ = write!(out, " ({name})");
+    }
     let _ = writeln!(out, "{}", At(&field.range()));
 }
 

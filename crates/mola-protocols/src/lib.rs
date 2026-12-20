@@ -11,6 +11,7 @@ pub mod ip;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_ext;
+mod names;
 pub mod tcp;
 pub mod tls;
 pub mod udp;

@@ -9,7 +9,7 @@ use mola_core::{
     PacketDissector, ProtocolId, Value, decode, fields,
 };
 
-use crate::{be16, ip, ipv6};
+use crate::{be16, ip, ipv6, names};
 
 /// A hop-by-hop or destination options header.
 pub const IPV6_OPTIONS: ProtocolId = ProtocolId::new("ipv6_options");
@@ -22,7 +22,7 @@ fields! {
     pub const OPTIONS_FIELDS;
 
     /// What follows an options header.
-    pub const OPTIONS_NEXT_HEADER = FieldId::new(IPV6_OPTIONS, "next_header", decode::unsigned).at(0..1);
+    pub const OPTIONS_NEXT_HEADER = FieldId::new(IPV6_OPTIONS, "next_header", decode::unsigned).at(0..1).names(&names::IP_PROTOCOLS);
     /// The options and their padding, undecoded.
     pub const OPTIONS = FieldId::new(IPV6_OPTIONS, "options", decode::bytes).detail();
 }
@@ -38,7 +38,7 @@ fields! {
     pub const ROUTING_FIELDS;
 
     /// What follows a routing header.
-    pub const ROUTING_NEXT_HEADER = FieldId::new(IPV6_ROUTING, "next_header", decode::unsigned).at(0..1);
+    pub const ROUTING_NEXT_HEADER = FieldId::new(IPV6_ROUTING, "next_header", decode::unsigned).at(0..1).names(&names::IP_PROTOCOLS);
     /// Kind of routing header. 4 is segment routing.
     pub const ROUTING_TYPE = FieldId::new(IPV6_ROUTING, "type", decode::unsigned).at(2..3);
     /// How many listed nodes are still to be visited.
@@ -58,7 +58,7 @@ fields! {
     pub const FRAGMENT_FIELDS;
 
     /// What the original packet had after its fragment header.
-    pub const FRAGMENT_NEXT_HEADER = FieldId::new(IPV6_FRAGMENT, "next_header", decode::unsigned).at(0..1);
+    pub const FRAGMENT_NEXT_HEADER = FieldId::new(IPV6_FRAGMENT, "next_header", decode::unsigned).at(0..1).names(&names::IP_PROTOCOLS);
     /// Where this fragment belongs in the original payload, in bytes.
     pub const FRAGMENT_OFFSET = FieldId::new(IPV6_FRAGMENT, "offset", decode::scaled::<3, 13, 8>).at(2..4);
     /// Whether more fragments follow.

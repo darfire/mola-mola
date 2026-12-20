@@ -6,7 +6,7 @@ use mola_core::{
     decode, fields,
 };
 
-use crate::{be16, ip};
+use crate::{be16, ip, names};
 
 /// IPv4.
 pub const IPV4: ProtocolId = ProtocolId::new("ipv4");
@@ -23,9 +23,9 @@ fields! {
     /// Length of the header in bytes, options included.
     pub const HEADER_LENGTH = FieldId::new(IPV4, "header_length", decode::scaled::<0, 4, 4>).at(0..1).detail();
     /// Differentiated services code point.
-    pub const DSCP = FieldId::new(IPV4, "dscp", decode::bits::<2, 6>).at(1..2).detail();
+    pub const DSCP = FieldId::new(IPV4, "dscp", decode::bits::<2, 6>).at(1..2).detail().names(&names::DSCP);
     /// Explicit congestion notification.
-    pub const ECN = FieldId::new(IPV4, "ecn", decode::bits::<0, 2>).at(1..2).detail();
+    pub const ECN = FieldId::new(IPV4, "ecn", decode::bits::<0, 2>).at(1..2).detail().names(&names::ECN);
     /// Length of the packet in bytes, header included. Zero if the capturing
     /// machine left it to its network card.
     pub const TOTAL_LENGTH = FieldId::new(IPV4, "total_length", decode::unsigned).at(2..4);
@@ -40,7 +40,7 @@ fields! {
     /// How many more hops the packet may take.
     pub const TTL = FieldId::new(IPV4, "ttl", decode::unsigned).at(8..9);
     /// Protocol of the payload.
-    pub const PROTOCOL = FieldId::new(IPV4, "protocol", decode::unsigned).at(9..10);
+    pub const PROTOCOL = FieldId::new(IPV4, "protocol", decode::unsigned).at(9..10).names(&names::IP_PROTOCOLS);
     /// Checksum of the header. Not verified.
     pub const CHECKSUM = FieldId::new(IPV4, "checksum", decode::unsigned).at(10..12).detail();
     /// Source address.

@@ -43,7 +43,7 @@ pub use events::{
     STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, UNDISSECTED, Undissected, global,
 };
 pub use filter::Filter;
-pub use id::{EventId, FieldId, ProtocolId};
+pub use id::{EventId, FieldId, Names, ProtocolId};
 pub use keys::Keys;
 pub use mola::{Builder, Layers, MAX_LAYERS, Mola, PacketEvent};
 pub use packet::{LinkType, Packet, Timestamp};

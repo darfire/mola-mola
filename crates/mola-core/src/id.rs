@@ -72,6 +72,39 @@ macro_rules! fields {
     };
 }
 
+/// What the numbers in a field stand for, such as 6 for TCP. See
+/// [`FieldId::names`].
+#[derive(Debug)]
+pub struct Names(&'static [(u64, &'static str)]);
+
+impl Names {
+    /// A table of numbers and their names.
+    ///
+    /// # Panics
+    ///
+    /// If the numbers are not in ascending order. In a constant, that is an error
+    /// while compiling.
+    pub const fn new(table: &'static [(u64, &'static str)]) -> Self {
+        let mut i = 1;
+        while i < table.len() {
+            assert!(table[i - 1].0 < table[i].0, "not in ascending order");
+            i += 1;
+        }
+        Self(table)
+    }
+
+    /// The name of a number, if it has one.
+    pub fn get(&self, number: u64) -> Option<&'static str> {
+        let found = self.0.binary_search_by_key(&number, |(number, _)| *number);
+        found.ok().map(|i| self.0[i].1)
+    }
+
+    /// Every number that has a name, in order.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, &'static str)> + use<> {
+        self.0.iter().copied()
+    }
+}
+
 /// A field of a protocol: its name, how to decode it, and where it is if that
 /// never varies.
 ///
@@ -85,6 +118,7 @@ pub struct FieldId {
     decode: Decoder,
     position: Option<(u16, u16)>,
     detail: bool,
+    names: Option<&'static Names>,
 }
 
 impl FieldId {
@@ -98,6 +132,7 @@ impl FieldId {
             decode,
             position: None,
             detail: false,
+            names: None,
         }
     }
 
@@ -124,6 +159,20 @@ impl FieldId {
             detail: true,
             ..self
         }
+    }
+
+    /// Says what the field's numbers stand for. The value stays a number; see
+    /// [`Field::value_name`](crate::Field::value_name).
+    pub const fn names(self, names: &'static Names) -> Self {
+        Self {
+            names: Some(names),
+            ..self
+        }
+    }
+
+    /// What the field's numbers stand for, if its protocol says.
+    pub const fn known_names(self) -> Option<&'static Names> {
+        self.names
     }
 
     /// The field's name, without its protocol.

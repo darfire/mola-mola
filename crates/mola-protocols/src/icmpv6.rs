@@ -8,7 +8,7 @@ use mola_core::{
     ProtocolId, decode, fields,
 };
 
-use crate::{icmp, ip};
+use crate::{icmp, ip, names};
 
 /// ICMP for IPv6.
 pub const ICMPV6: ProtocolId = ProtocolId::new("icmpv6");
@@ -21,7 +21,7 @@ fields! {
     pub const FIELDS;
 
     /// Kind of message, such as 128 for an echo request. Errors are below 128.
-    pub const TYPE = FieldId::new(ICMPV6, "type", decode::unsigned).at(0..1);
+    pub const TYPE = FieldId::new(ICMPV6, "type", decode::unsigned).at(0..1).names(&names::ICMPV6_TYPES);
     /// Finer distinction within the type.
     pub const CODE = FieldId::new(ICMPV6, "code", decode::unsigned).at(1..2);
     /// Checksum. Not verified.

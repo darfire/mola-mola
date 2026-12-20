@@ -9,7 +9,7 @@ use mola_core::{
     StreamDissector, StreamProtocol, decode, fields,
 };
 
-use crate::be16;
+use crate::{be16, names};
 
 /// TLS.
 pub const TLS: ProtocolId = ProtocolId::new("tls");
@@ -46,44 +46,44 @@ fields! {
     /// What a record has: 20 for a change of cipher, 21 for an alert, 22 for the
     /// handshake, 23 for data, 24 for a heartbeat. TLS 1.3 says 23 for everything
     /// that it encrypts.
-    pub const CONTENT_TYPE = FieldId::new(TLS, "content_type", decode::unsigned);
+    pub const CONTENT_TYPE = FieldId::new(TLS, "content_type", decode::unsigned).names(&names::TLS_CONTENT_TYPES);
     /// The record's version, which says little: TLS 1.3 uses that of 1.2.
-    pub const RECORD_VERSION = FieldId::new(TLS, "record_version", decode::unsigned);
+    pub const RECORD_VERSION = FieldId::new(TLS, "record_version", decode::unsigned).names(&names::TLS_VERSIONS);
     /// Length of the record in bytes, without its header.
     pub const RECORD_LENGTH = FieldId::new(TLS, "record_length", decode::unsigned);
     /// A hello's version, such as 0x0303 for TLS 1.2. For TLS 1.3, see
     /// [`SUPPORTED_VERSION`].
-    pub const VERSION = FieldId::new(TLS, "version", decode::unsigned);
+    pub const VERSION = FieldId::new(TLS, "version", decode::unsigned).names(&names::TLS_VERSIONS);
     /// A hello's random bytes.
     pub const RANDOM = FieldId::new(TLS, "random", decode::bytes).detail();
     /// A hello's session identifier.
     pub const SESSION_ID = FieldId::new(TLS, "session_id", decode::bytes).detail();
     /// A cipher suite. Repeated in a client hello. The server's is its choice.
-    pub const CIPHER_SUITE = FieldId::new(TLS, "cipher_suite", decode::unsigned);
+    pub const CIPHER_SUITE = FieldId::new(TLS, "cipher_suite", decode::unsigned).names(&names::TLS_CIPHER_SUITES);
     /// The type of an extension. Repeated, in the order sent.
-    pub const EXTENSION = FieldId::new(TLS, "extension", decode::unsigned).detail();
+    pub const EXTENSION = FieldId::new(TLS, "extension", decode::unsigned).detail().names(&names::TLS_EXTENSIONS);
     /// The name of the server that the client wants.
     pub const SERVER_NAME = FieldId::new(TLS, "server_name", decode::text);
     /// An application protocol, such as `h2`. Repeated in a client hello.
     pub const ALPN = FieldId::new(TLS, "alpn", decode::text);
     /// A version from the extension that TLS 1.3 uses. Repeated in a client hello.
     /// The server's is its choice.
-    pub const SUPPORTED_VERSION = FieldId::new(TLS, "supported_version", decode::unsigned);
+    pub const SUPPORTED_VERSION = FieldId::new(TLS, "supported_version", decode::unsigned).names(&names::TLS_VERSIONS);
     /// A key exchange group that the client supports. Repeated.
     pub const SUPPORTED_GROUP =
-        FieldId::new(TLS, "supported_group", decode::unsigned).detail();
+        FieldId::new(TLS, "supported_group", decode::unsigned).detail().names(&names::TLS_GROUPS);
     /// An elliptic curve point format. Repeated.
-    pub const POINT_FORMAT = FieldId::new(TLS, "point_format", decode::unsigned).detail();
+    pub const POINT_FORMAT = FieldId::new(TLS, "point_format", decode::unsigned).detail().names(&names::TLS_POINT_FORMATS);
     /// A signature algorithm that the client supports. Repeated.
     pub const SIGNATURE_ALGORITHM =
-        FieldId::new(TLS, "signature_algorithm", decode::unsigned).detail();
+        FieldId::new(TLS, "signature_algorithm", decode::unsigned).detail().names(&names::TLS_SIGNATURES);
     /// A certificate, in DER. Repeated: the sender's own comes first, usually
     /// followed by those of the authorities that vouch for it.
     pub const CERTIFICATE_DER = FieldId::new(TLS, "certificate_der", decode::bytes);
     /// 1 for a warning, 2 for a fatal alert.
-    pub const ALERT_LEVEL = FieldId::new(TLS, "alert_level", decode::unsigned);
+    pub const ALERT_LEVEL = FieldId::new(TLS, "alert_level", decode::unsigned).names(&names::TLS_ALERT_LEVELS);
     /// What the alert is about.
-    pub const ALERT_DESCRIPTION = FieldId::new(TLS, "alert_description", decode::unsigned);
+    pub const ALERT_DESCRIPTION = FieldId::new(TLS, "alert_description", decode::unsigned).names(&names::TLS_ALERTS);
 }
 
 /// The [`RANDOM`] of a server hello that asks for another client hello, in TLS

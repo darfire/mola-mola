@@ -1,6 +1,6 @@
 //! The Address Resolution Protocol.
 
-use crate::be16;
+use crate::{be16, names};
 
 use mola_core::{
     Carries, DissectError, FieldId, FieldList, LayerContext, Next, OnLayer, PacketDissector,
@@ -18,15 +18,15 @@ fields! {
     pub const FIELDS;
 
     /// Kind of hardware address. 1 is Ethernet.
-    pub const HARDWARE_TYPE = FieldId::new(ARP, "hardware_type", decode::unsigned).at(0..2).detail();
+    pub const HARDWARE_TYPE = FieldId::new(ARP, "hardware_type", decode::unsigned).at(0..2).detail().names(&names::ARP_HARDWARE);
     /// Kind of protocol address, as an Ethernet type.
-    pub const PROTOCOL_TYPE = FieldId::new(ARP, "protocol_type", decode::unsigned).at(2..4).detail();
+    pub const PROTOCOL_TYPE = FieldId::new(ARP, "protocol_type", decode::unsigned).at(2..4).detail().names(&names::ETHER_TYPES);
     /// Length of each hardware address.
     pub const HARDWARE_LENGTH = FieldId::new(ARP, "hardware_length", decode::unsigned).at(4..5).detail();
     /// Length of each protocol address.
     pub const PROTOCOL_LENGTH = FieldId::new(ARP, "protocol_length", decode::unsigned).at(5..6).detail();
     /// What the message does. 1 is a request and 2 a reply.
-    pub const OPERATION = FieldId::new(ARP, "operation", decode::unsigned).at(6..8);
+    pub const OPERATION = FieldId::new(ARP, "operation", decode::unsigned).at(6..8).names(&names::ARP_OPERATIONS);
     /// MAC address of the sender, if the hardware is Ethernet.
     pub const SENDER_MAC = FieldId::new(ARP, "sender_mac", decode::mac);
     /// IPv4 address of the sender, if that is the protocol.

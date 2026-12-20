@@ -7,7 +7,7 @@ use mola_core::{
     PacketDissector, Probe, ProbeContext, Probes, ProtocolId, Require, decode, fields,
 };
 
-use crate::{be16, ipv6_ext};
+use crate::{be16, ipv6_ext, names};
 
 /// IPv6.
 pub const IPV6: ProtocolId = ProtocolId::new("ipv6");
@@ -22,16 +22,16 @@ fields! {
     /// Version, always 6.
     pub const VERSION = FieldId::new(IPV6, "version", decode::bits::<4, 4>).at(0..1).detail();
     /// Differentiated services code point.
-    pub const DSCP = FieldId::new(IPV6, "dscp", decode::bits::<6, 6>).at(0..2).detail();
+    pub const DSCP = FieldId::new(IPV6, "dscp", decode::bits::<6, 6>).at(0..2).detail().names(&names::DSCP);
     /// Explicit congestion notification.
-    pub const ECN = FieldId::new(IPV6, "ecn", decode::bits::<4, 2>).at(0..2).detail();
+    pub const ECN = FieldId::new(IPV6, "ecn", decode::bits::<4, 2>).at(0..2).detail().names(&names::ECN);
     /// Label shared by the packets of a flow.
     pub const FLOW_LABEL = FieldId::new(IPV6, "flow_label", decode::bits::<0, 20>).at(1..4).detail();
     /// Length of what follows this header, in bytes. Zero if the packet is too
     /// large for it, or if the capturing machine left it to its network card.
     pub const PAYLOAD_LENGTH = FieldId::new(IPV6, "payload_length", decode::unsigned).at(4..6);
     /// Protocol of the payload, or the kind of extension header that comes first.
-    pub const NEXT_HEADER = FieldId::new(IPV6, "next_header", decode::unsigned).at(6..7);
+    pub const NEXT_HEADER = FieldId::new(IPV6, "next_header", decode::unsigned).at(6..7).names(&names::IP_PROTOCOLS);
     /// How many more hops the packet may take.
     pub const HOP_LIMIT = FieldId::new(IPV6, "hop_limit", decode::unsigned).at(7..8);
     /// Source address.

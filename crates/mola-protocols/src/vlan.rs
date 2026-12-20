@@ -5,7 +5,7 @@ use mola_core::{
     OnLayer, PacketDissector, ProtocolId, decode, fields,
 };
 
-use crate::ethernet;
+use crate::{ethernet, names};
 
 /// A VLAN tag.
 pub const VLAN: ProtocolId = ProtocolId::new("vlan");
@@ -24,7 +24,7 @@ fields! {
     /// Number of the VLAN.
     pub const ID = FieldId::new(VLAN, "id", decode::bits::<0, 12>).at(0..2);
     /// Type of the payload.
-    pub const TYPE = FieldId::new(VLAN, "type", decode::unsigned);
+    pub const TYPE = FieldId::new(VLAN, "type", decode::unsigned).names(&names::ETHER_TYPES);
     /// Length of the payload, in IEEE 802.3 frames.
     pub const LENGTH = FieldId::new(VLAN, "length", decode::unsigned);
 }

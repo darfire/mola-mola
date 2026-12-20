@@ -10,7 +10,7 @@ use mola_core::{
     ProtocolId, decode, fields,
 };
 
-use crate::ip;
+use crate::{ip, names};
 
 /// ICMP for IPv4.
 pub const ICMP: ProtocolId = ProtocolId::new("icmp");
@@ -23,7 +23,7 @@ fields! {
     pub const FIELDS;
 
     /// Kind of message, such as 8 for an echo request.
-    pub const TYPE = FieldId::new(ICMP, "type", decode::unsigned).at(0..1);
+    pub const TYPE = FieldId::new(ICMP, "type", decode::unsigned).at(0..1).names(&names::ICMP_TYPES);
     /// Finer distinction within the type.
     pub const CODE = FieldId::new(ICMP, "code", decode::unsigned).at(1..2);
     /// Checksum. Not verified.

@@ -5,7 +5,7 @@ use mola_core::{
     OnLayer, PacketDissector, ProtocolId, Selector, decode, fields,
 };
 
-use crate::be16;
+use crate::{be16, names};
 
 /// Ethernet.
 pub const ETHERNET: ProtocolId = ProtocolId::new("ethernet");
@@ -22,7 +22,7 @@ fields! {
     /// Source address.
     pub const SRC = FieldId::new(ETHERNET, "src", decode::mac).at(6..12);
     /// Type of the payload, in Ethernet II frames.
-    pub const TYPE = FieldId::new(ETHERNET, "type", decode::unsigned);
+    pub const TYPE = FieldId::new(ETHERNET, "type", decode::unsigned).names(&names::ETHER_TYPES);
     /// Length of the payload, in IEEE 802.3 frames.
     pub const LENGTH = FieldId::new(ETHERNET, "length", decode::unsigned);
 }

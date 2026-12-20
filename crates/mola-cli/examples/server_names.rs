@@ -118,8 +118,10 @@ fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
 fn show(version: Option<u16>) -> String {
     match version {
         None => "none".to_owned(),
-        Some(0x0300) => "SSL 3.0".to_owned(),
-        Some(version @ 0x0301..=0x0304) => format!("TLS 1.{}", version - 0x0301),
-        Some(other) => format!("{other:#06x}"),
+        Some(version) => {
+            let names = tls::VERSION.known_names();
+            let name = names.and_then(|names| names.get(version.into()));
+            name.map_or_else(|| format!("{version:#06x}"), str::to_owned)
+        }
     }
 }
