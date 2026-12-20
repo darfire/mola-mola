@@ -170,9 +170,10 @@ pub(crate) enum Pulled<B> {
 const IDLE: Duration = Duration::from_secs(1);
 
 /// Takes in a capture, until it ends or `step` returns false. Returns the error that
-/// ended it, if any.
+/// ended it, if any. `count` gets the capture's numbers along the way.
 pub(crate) fn pull<C: Capture>(
     capture: &mut C,
+    count: impl Fn(CaptureStats),
     mut step: impl FnMut(Pulled<C::Block>) -> bool,
 ) -> Option<C::Error> {
     // The last capture time, and when it was handed over. In between, time goes on
@@ -180,7 +181,9 @@ pub(crate) fn pull<C: Capture>(
     // old capture.
     let mut last: Option<(Timestamp, Instant)> = None;
     loop {
-        let next = match capture.next(Instant::now() + IDLE) {
+        let next = capture.next(Instant::now() + IDLE);
+        count(capture.stats());
+        let next = match next {
             Ok(Captured::Block(block)) => {
                 let end = block.len().checked_sub(1).map(|i| block.packet(i));
                 if let Some(time) = end.and_then(|packet| packet.timestamp) {

@@ -20,8 +20,8 @@ use crate::{
     BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Discard, DissectError, EventId,
     EventType, Field, Filter, FlowKey, Fragment, Keys, Layer, LayerContext, Next, Notice, Origin,
     Packet, Parallel, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry,
-    Segment, Selector, Signal, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
-    StreamRetransmission, Timestamp, Undissected, UndissectedReason,
+    Segment, Selector, Signal, Stats, StreamConflict, StreamData, StreamEnd, StreamGap,
+    StreamOutOfOrder, StreamRetransmission, Timestamp, Undissected, UndissectedReason,
 };
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
@@ -83,6 +83,11 @@ pub(crate) struct Live<S> {
     keys: Vec<Vec<Field<'static>>>,
     /// For events that no packet caused, such as timeouts.
     last_packet: u64,
+    packets: u64,
+    bytes: u64,
+    /// By protocol, as in the registry.
+    errors: Box<[u64]>,
+    panics: u64,
 }
 
 /// Sets up a [`Mola`].
@@ -293,6 +298,14 @@ impl<S> Mola<S> {
         &mut self.live.state
     }
 
+    /// Everything counted so far. Takes longer than looking at one part, such as
+    /// [`connection_stats`](Self::connection_stats).
+    pub fn stats(&self) -> Stats {
+        let mut stats = Stats::default();
+        self.live.stats(&self.setup, &mut stats);
+        stats
+    }
+
     /// What connection tracking has done so far. All zero if no event needs it.
     pub fn connection_stats(&self) -> ConnectionStats {
         self.live.tracker.stats()
@@ -306,6 +319,11 @@ impl<S> Mola<S> {
 }
 
 impl<S> Live<S> {
+    /// The state, once nothing else is needed.
+    pub fn into_state(self) -> S {
+        self.state
+    }
+
     /// For one of `workers`, which get equal shares of the limits and never give
     /// connections the same number.
     pub fn new(setup: &Setup<S>, state: S, worker: usize, workers: usize) -> Self {
@@ -334,10 +352,16 @@ impl<S> Live<S> {
             selectors: Vec::new(),
             keys: Vec::new(),
             last_packet: 0,
+            packets: 0,
+            bytes: 0,
+            errors: vec![0; setup.registry.entries().len()].into(),
+            panics: 0,
         }
     }
 
     pub fn process(&mut self, setup: &Setup<S>, packet: &Packet<'_>) {
+        self.packets += 1;
+        self.bytes += u64::from(packet.original_len);
         self.analyze(setup, packet);
         if setup.catches && panics::any() {
             self.report_panics(setup, packet.timestamp);
@@ -349,6 +373,7 @@ impl<S> Live<S> {
     #[inline(never)]
     fn report_panics(&mut self, setup: &Setup<S>, timestamp: Option<Timestamp>) {
         for what in panics::take() {
+            self.panics += 1;
             for callback in &setup.callbacks.panicked {
                 let mut notice = Notice {
                     packet: self.last_packet,
@@ -361,7 +386,7 @@ impl<S> Live<S> {
                 callback.call(&mut self.state, &mut notice);
             }
             // Not those in these callbacks, or it might never end.
-            panics::take();
+            self.panics += panics::take().len() as u64;
         }
     }
 
@@ -433,8 +458,31 @@ impl<S> Live<S> {
         }
     }
 
-    pub fn finish(self, setup: &Setup<S>) -> S {
-        let mut live = self;
+    /// What it has done so far, written over `stats`.
+    pub fn stats(&self, setup: &Setup<S>, stats: &mut Stats) {
+        stats.packets = self.packets;
+        stats.bytes = self.bytes;
+        stats.panics = self.panics;
+        stats.connections = self.tracker.stats();
+        stats.fragments = self.reassembler.stats();
+        stats.errors.clear();
+        for (entry, count) in setup.registry.entries().iter().zip(&self.errors) {
+            stats.add_errors(entry.protocol, *count);
+        }
+        let streams = setup.registry.streams().iter();
+        for (protocol, count) in streams.zip(self.tracker.stream_errors()) {
+            stats.add_errors(protocol.protocol(), *count);
+        }
+    }
+
+    pub fn finish(mut self, setup: &Setup<S>) -> S {
+        self.end(setup);
+        self.state
+    }
+
+    /// Ends what is still open.
+    pub fn end(&mut self, setup: &Setup<S>) {
+        let live = self;
         let at = Source {
             packet: live.last_packet,
             timestamp: None,
@@ -448,7 +496,6 @@ impl<S> Live<S> {
         if setup.catches {
             live.report_panics(setup, None);
         }
-        live.state
     }
 }
 
@@ -615,6 +662,9 @@ impl<S> Walk<'_, S> {
                 (wanted, &mut live.events),
             );
             let events = events..live.events.len();
+            if parsed.next.is_err() {
+                live.errors[index] += 1;
+            }
             let place = Place {
                 depth,
                 offset,

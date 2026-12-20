@@ -14,6 +14,7 @@ use crate::event::FieldSource;
 use crate::mola::{Live, Setup, recycle};
 use crate::panics;
 use crate::plan::{Ahead, Fixed, Needs, Plan};
+use crate::stats::{Board, Metrics};
 use crate::{
     BuildError, Capture, CaptureRun, Field, FieldId, Filter, Fragment, FragmentKey, Keys, Layer,
     LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext,
@@ -651,6 +652,8 @@ pub struct Parallel<S> {
     only: Option<Only>,
     fast: bool,
     seed: Option<u64>,
+    /// Where runs write what they did.
+    board: Arc<Board>,
 }
 
 /// Which packets to distribute at all.
@@ -774,6 +777,7 @@ impl<S> Parallel<S> {
         Ok(Self {
             programs,
             setup,
+            board: Board::new(workers.max(1)),
             workers: workers.max(1),
             keys,
             only: None,
@@ -831,6 +835,14 @@ impl<S> Parallel<S> {
         self
     }
 
+    /// Shows what a run does while it goes on, from any thread. Get it before the run
+    /// starts.
+    pub fn metrics(&self) -> Metrics {
+        Metrics {
+            board: Arc::clone(&self.board),
+        }
+    }
+
     /// The worker each packet would go to, or `None` for packets filtered out and
     /// fragments held back at that moment. For checking how keys spread traffic.
     pub fn assignments<'p>(
@@ -860,18 +872,35 @@ impl<S> Parallel<S> {
         S: Send,
     {
         if self.workers == 1 && self.only.is_none() {
+            self.board.clear();
             let mut live = self.live(0, make_state(0));
+            let tell = |live: &Live<S>, seen| {
+                live.stats(&self.setup, &mut self.board.worker(0));
+                self.board.source().capture.received = seen;
+            };
+            let mut seen = 0;
             for packet in packets {
                 live.process(&self.setup, &packet);
+                seen += 1;
+                if seen % BATCH as u64 == 0 {
+                    tell(&live, seen);
+                }
             }
-            return Ok(vec![live.finish(&self.setup)]);
+            live.end(&self.setup);
+            tell(&live, seen);
+            return Ok(vec![live.into_state()]);
         }
         self.spawn::<NoBlock>(make_state, |feeder| {
             for packet in packets {
                 if feeder.packet(packet).is_err() {
                     return;
                 }
+                if feeder.seen % BATCH as u64 == 0 {
+                    self.board.source().capture.received = feeder.seen;
+                    feeder.tell();
+                }
             }
+            self.board.source().capture.received = feeder.seen;
         })
     }
 
@@ -888,9 +917,12 @@ impl<S> Parallel<S> {
     where
         S: Send,
     {
+        let count = |stats| self.board.source().capture = stats;
         if self.workers == 1 && self.only.is_none() {
+            self.board.clear();
             let mut live = self.live(0, make_state(0));
-            let error = pull(capture, |step| {
+            let tell = |live: &Live<S>| live.stats(&self.setup, &mut self.board.worker(0));
+            let error = pull(capture, count, |step| {
                 match step {
                     Pulled::Block(block) => {
                         for index in 0..block.len() {
@@ -899,14 +931,17 @@ impl<S> Parallel<S> {
                     }
                     Pulled::Time(now) => live.tick(&self.setup, now),
                 }
+                tell(&live);
                 true
             });
-            let states = vec![live.finish(&self.setup)];
+            live.end(&self.setup);
+            tell(&live);
+            let states = vec![live.into_state()];
             return Ok(CaptureRun { states, error });
         }
         let mut error = None;
         let states = self.spawn::<C::Block>(make_state, |feeder| {
-            error = pull(capture, |step| {
+            error = pull(capture, count, |step| {
                 let result = match step {
                     Pulled::Block(block) => feeder.block(block),
                     Pulled::Time(now) => feeder.time(now),
@@ -961,6 +996,7 @@ impl<S> Parallel<S> {
     where
         S: Send,
     {
+        self.board.clear();
         std::thread::scope(|scope| {
             let mut queues = Vec::new();
             let mut handles = Vec::new();
@@ -970,7 +1006,7 @@ impl<S> Parallel<S> {
                 let make_state = &make_state;
                 handles.push(scope.spawn(move || {
                     let live = self.live(worker, make_state(worker));
-                    work(&self.setup, live, receive, give_back)
+                    work(&self.setup, live, receive, give_back, &self.board, worker)
                 }));
                 queues.push(Queue {
                     send,
@@ -982,12 +1018,16 @@ impl<S> Parallel<S> {
                 distributor: self.distributor(),
                 queues,
                 ready: Vec::new(),
+                board: &self.board,
+                filtered_out: 0,
+                key_panics: 0,
                 seen: 0,
                 now: None,
                 ticked: (0, None),
             };
             feed(&mut feeder);
             let _ = feeder.finish();
+            feeder.tell();
             // Closing the queues lets the workers finish.
             drop(feeder);
             let mut states = Vec::new();
@@ -1011,6 +1051,8 @@ fn work<'p, S, B: PacketBlock>(
     mut live: Live<S>,
     receive: Receiver<Message<'p, B>>,
     give_back: Sender<Vec<Packet<'p>>>,
+    board: &Board,
+    worker: usize,
 ) -> S {
     for message in receive {
         match message {
@@ -1030,9 +1072,12 @@ fn work<'p, S, B: PacketBlock>(
             Message::Copy(copy) => live.process(setup, &copy.packet()),
             Message::Tick(now) => live.tick(setup, now),
         }
+        live.stats(setup, &mut board.worker(worker));
     }
     // Connections still open get their totals.
-    live.finish(setup)
+    live.end(setup);
+    live.stats(setup, &mut board.worker(worker));
+    live.into_state()
 }
 
 /// The worker is gone.
@@ -1077,6 +1122,9 @@ struct Feeder<'a, 'p, B> {
     distributor: Distributor<'a, Held<'p>>,
     queues: Vec<Queue<'p, B>>,
     ready: Vec<(usize, Held<'p>)>,
+    board: &'a Board,
+    filtered_out: u64,
+    key_panics: u64,
     seen: u64,
     now: Option<Timestamp>,
     /// How many packets there were, and the time, when workers were last told it.
@@ -1084,13 +1132,35 @@ struct Feeder<'a, 'p, B> {
 }
 
 impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
+    /// Counts panics in custom keys. Dissectors panic again in the worker, which
+    /// reports it.
+    #[cold]
+    fn count_panics(&mut self) {
+        let caught = panics::take();
+        let in_keys = caught.iter().filter(|panic| panic.protocol.is_none());
+        self.key_panics += in_keys.count() as u64;
+    }
+
+    /// Tells what it did so far.
+    fn tell(&mut self) {
+        let mut stats = self.board.source();
+        stats.filtered_out = self.filtered_out;
+        stats.fragments_waiting = self.distributor.held_count;
+        stats.key_panics = self.key_panics;
+    }
+
     fn packet(&mut self, packet: Packet<'p>) -> Result<(), Gone> {
         let worker = self
             .distributor
             .assign(&packet, || Held::Packet(packet), &mut self.ready);
+        if panics::any() {
+            self.count_panics();
+        }
         self.send_ready()?;
-        if let To::Worker(worker) = worker {
-            self.queues[worker].push(packet)?;
+        match worker {
+            To::Worker(worker) => self.queues[worker].push(packet)?,
+            To::Wait => {}
+            To::Nowhere => self.filtered_out += 1,
         }
         self.count(packet.timestamp)
     }
@@ -1102,10 +1172,15 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
             let packet = block.packet(index);
             let hold = || Held::Copy(PacketCopy::new(&packet));
             let worker = self.distributor.assign(&packet, hold, &mut self.ready);
+            if panics::any() {
+                self.count_panics();
+            }
             // Held pieces were captured earlier than this block's packets.
             self.send_ready()?;
-            if let To::Worker(worker) = worker {
-                shares[worker].push(index as u32);
+            match worker {
+                To::Worker(worker) => shares[worker].push(index as u32),
+                To::Wait => {}
+                To::Nowhere => self.filtered_out += 1,
             }
             self.now = packet.timestamp.or(self.now);
             self.seen += 1;
@@ -1115,6 +1190,7 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
                 queue.send(Message::Block(Arc::clone(&block), share))?;
             }
         }
+        self.tell();
         // Blocks can be small, so not after each.
         let (seen, time) = self.ticked;
         let later = match (time, self.now) {
@@ -1162,6 +1238,7 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
     fn tick(&mut self) -> Result<(), Gone> {
         self.ticked = (self.seen, self.now);
         self.distributor.expire(&mut self.ready);
+        self.tell();
         self.send_ready()?;
         if let Some(now) = self.now {
             for queue in &mut self.queues {

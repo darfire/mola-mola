@@ -25,6 +25,7 @@ mod parallel;
 mod plan;
 mod reassembly;
 mod registry;
+mod stats;
 mod streams;
 
 pub use capture::{Capture, CaptureRun, CaptureStats, Captured, Packets, Until};
@@ -55,4 +56,5 @@ pub use parallel::{FlowKey, KeyBuilder, PacketBlock, Parallel, StackKey, Walk, W
 pub use plan::BuildError;
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;
+pub use stats::{Metrics, RunStats, Stats};
 pub use streams::Segment;

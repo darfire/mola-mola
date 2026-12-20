@@ -80,6 +80,25 @@ pub struct ConnectionStats {
     pub buffered_bytes: usize,
 }
 
+impl ConnectionStats {
+    /// Adds what another worker did.
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.open += other.open;
+        self.started += other.started;
+        self.closed += other.closed;
+        self.reset += other.reset;
+        self.timed_out += other.timed_out;
+        self.evicted += other.evicted;
+        self.out_of_order += other.out_of_order;
+        self.retransmitted_bytes += other.retransmitted_bytes;
+        self.skipped += other.skipped;
+        self.gaps += other.gaps;
+        self.gap_bytes += other.gap_bytes;
+        self.conflicts += other.conflicts;
+        self.buffered_bytes += other.buffered_bytes;
+    }
+}
+
 /// What the tracker reports, in the order it happens.
 pub(crate) enum Out<'a> {
     /// Which connection the packet belongs to.
@@ -295,6 +314,7 @@ impl Tracker {
                 held: 0,
                 per_direction: limits.stream_buffer,
                 total: limits.stream_memory,
+                errors: Vec::new(),
             },
         }
     }
@@ -311,10 +331,8 @@ impl Tracker {
     }
 
     pub fn stats(&self) -> ConnectionStats {
-        let open = self.table.values().filter(|flow| !flow.ended).count();
         let counts = self.buffers.counts;
         ConnectionStats {
-            open,
             out_of_order: counts.out_of_order,
             retransmitted_bytes: counts.retransmitted_bytes,
             gaps: counts.gaps,
@@ -409,6 +427,11 @@ impl Tracker {
     pub fn get<'a>(&'a self, key: &'a Id) -> Option<Connection<'a>> {
         let facts = &self.table.get(key)?.facts;
         Some(Connection { key, facts })
+    }
+
+    /// How many streams each stream protocol gave up on, by its place in the list.
+    pub fn stream_errors(&self) -> &[u64] {
+        &self.room.errors
     }
 
     /// Stops following a connection, and frees what its streams hold.
@@ -522,6 +545,7 @@ impl Tracker {
         let connection = ConnectionId(self.next_id);
         self.next_id += self.id_step;
         self.stats.started += 1;
+        self.stats.open += 1;
         // An acceptance seen first means the opening was missed: the other side
         // opened.
         let initiator_is_lower = match seen.signal {
@@ -609,7 +633,9 @@ impl Tracker {
         self.table.remove(id)
     }
 
+    /// Counts the end of a connection, once for each.
     fn count(&mut self, reason: EndReason) {
+        self.stats.open -= 1;
         let counter = match reason {
             EndReason::Closed => &mut self.stats.closed,
             EndReason::Reset => &mut self.stats.reset,

@@ -59,6 +59,19 @@ pub struct ReassemblyStats {
     pub too_large: u64,
 }
 
+impl ReassemblyStats {
+    /// Adds what another worker did.
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.open += other.open;
+        self.bytes_held += other.bytes_held;
+        self.completed += other.completed;
+        self.timed_out += other.timed_out;
+        self.evicted += other.evicted;
+        self.conflicts += other.conflicts;
+        self.too_large += other.too_large;
+    }
+}
+
 type Id = (ProtocolId, FragmentKey);
 
 /// The incomplete payloads, oldest first.

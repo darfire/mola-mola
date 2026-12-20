@@ -25,7 +25,7 @@ mod linux {
     use std::time::Duration;
 
     use mola_afpacket::AfPacket;
-    use mola_core::{Capture, FieldId, Mola, Notice, ProtocolEvent, Until};
+    use mola_core::{FieldId, Metrics, Mola, Notice, ProtocolEvent, Until};
     use mola_protocols::{dns, flow_keys, registry, tls};
 
     const WORKERS: usize = 2;
@@ -63,7 +63,7 @@ mod linux {
             });
         }
         let mut capture = Until::new(capture, stop);
-        let run = Mola::new(registry())
+        let parallel = Mola::new(registry())
             .on(dns::QUERY, |(), query| {
                 show(query, "dns", dns::QUESTION_NAME);
             })
@@ -72,11 +72,31 @@ mod linux {
                 // Nothing else about this connection matters.
                 hello.skip_connection();
             })
-            .parallel(WORKERS, flow_keys())?
-            .run_capture(&mut capture, |_| ())?;
-        let stats = capture.stats();
-        eprintln!("{} packets, {} dropped", stats.received, stats.dropped);
+            .parallel(WORKERS, flow_keys())?;
+        let metrics = parallel.metrics();
+        let current = metrics.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(10));
+                report(&current);
+            }
+        });
+        let run = parallel.run_capture(&mut capture, |_| ())?;
+        report(&metrics);
         run.error.map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    /// What a daemon would show on a status page.
+    fn report(metrics: &Metrics) {
+        let now = metrics.read();
+        let total = now.total();
+        eprintln!(
+            "{} packets, {} dropped, {} connections open, {} bytes held",
+            now.capture.received,
+            now.capture.dropped,
+            total.connections.open,
+            total.connections.buffered_bytes
+        );
     }
 
     fn show(event: &Notice<'_, ProtocolEvent<'_>>, kind: &str, field: FieldId) {

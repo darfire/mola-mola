@@ -61,12 +61,21 @@ pub(crate) struct Room {
     pub held: usize,
     pub per_direction: usize,
     pub total: usize,
+    /// How many streams each protocol gave up on, by its place in the list.
+    pub errors: Vec<u64>,
 }
 
 /// Most emptied buffers kept for reuse.
 const MAX_SPARE: usize = 256;
 
 impl Room {
+    fn count_error(&mut self, index: usize) {
+        if self.errors.len() <= index {
+            self.errors.resize(index + 1, 0);
+        }
+        self.errors[index] += 1;
+    }
+
     /// Adds to a buffer. Returns whether there was room.
     fn append(&mut self, buffer: &mut Vec<u8>, bytes: &[u8]) -> bool {
         if bytes.is_empty() {
@@ -301,7 +310,10 @@ impl Conversation {
                     *skip = (used - gone) as u64;
                     context.room.append(left, &bytes[gone..])
                 }
-                None => false,
+                None => {
+                    context.room.count_error(self.index);
+                    false
+                }
             }
         } else {
             let start = offset - left.len() as u64;
@@ -313,7 +325,10 @@ impl Conversation {
                         context.room.remove(left, gone);
                         true
                     }
-                    None => false,
+                    None => {
+                        context.room.count_error(self.index);
+                        false
+                    }
                 }
         };
         alive && !stopped
