@@ -189,7 +189,7 @@ fn only_if_the_proxy_agrees() {
     // Two at once: whose answer it is would be a guess.
     let parts = [Client(CONNECT), Client(retry), Server(NO), Server(YES)];
     let found = run(guessing(), 80, &parts, 1400).0;
-    assert_eq!(found.last().unwrap(), "<0 http.tunnel");
+    assert_eq!(found.last().unwrap(), ">40 http.tunnel");
 }
 
 #[test]

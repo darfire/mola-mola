@@ -43,6 +43,11 @@ impl Protocols {
         }
     }
 
+    /// Whether the application wants the bytes of inner streams.
+    pub fn wants_inner(&self) -> bool {
+        self.inner
+    }
+
     pub fn get(&self, index: usize) -> &dyn StreamProtocol {
         &*self.list[index].protocol
     }
@@ -223,6 +228,9 @@ pub(crate) struct Conversation {
     /// How many protocols came before in this connection.
     depth: u8,
     inner: Option<Box<Inner>>,
+    noted: Noted,
+    /// Memory that was counted for the dissector.
+    reserved: usize,
 }
 
 /// A stream that a dissector makes from what it reads, and who follows that.
@@ -373,6 +381,14 @@ pub(crate) struct Kept {
     pub bytes: Vec<u8>,
     /// Where they came from in the stream, from the first to the last.
     pub place: Range<u64>,
+}
+
+/// What a dissector remembers for an event that comes later.
+#[derive(Debug, Default)]
+pub(crate) struct Noted {
+    pub kept: Kept,
+    /// Which side sent the first of it.
+    pub direction: Option<Direction>,
 }
 
 fn index(direction: Direction) -> usize {
@@ -532,6 +548,8 @@ impl Follower {
                     }),
                     depth: start.depth,
                     inner: None,
+                    noted: Noted::default(),
+                    reserved: 0,
                 })),
                 None => Self::Done,
             };
@@ -555,6 +573,8 @@ impl Follower {
             for side in &mut conversation.sides {
                 side.clear(room);
             }
+            conversation.noted.kept.clear(room);
+            room.pool.remove(conversation.reserved);
             if let Some(mut inner) = conversation.inner.take() {
                 inner.follower.finish(room);
                 room.pool.remove(INNER);
@@ -600,9 +620,9 @@ impl Conversation {
             return Then::GoOn;
         };
         let [first, second] = &mut self.sides;
-        let (side, other) = match direction {
-            Direction::FromInitiator => (first, second),
-            Direction::FromResponder => (second, first),
+        let side = match direction {
+            Direction::FromInitiator => first,
+            Direction::FromResponder => second,
         };
         if side.done {
             return Then::GoOn;
@@ -640,10 +660,11 @@ impl Conversation {
             offset,
             data: &[],
             kept: &mut side.kept,
-            other_kept: &mut other.kept,
+            noted: &mut self.noted,
             room,
             out: &mut *out,
             inner: &mut self.inner,
+            reserved: &mut self.reserved,
             depth: self.depth,
             index: self.index,
             stopped: &mut stopped,
@@ -712,10 +733,11 @@ fn read(
             offset: offset + at as u64,
             data: &bytes[at..],
             kept: context.kept,
-            other_kept: context.other_kept,
+            noted: context.noted,
             room: context.room,
             out: &mut *context.out,
             inner: context.inner,
+            reserved: context.reserved,
             depth: context.depth,
             index: context.index,
             stopped: context.stopped,

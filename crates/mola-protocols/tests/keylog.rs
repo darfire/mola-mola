@@ -1,11 +1,13 @@
 //! Key logs.
 
+#![cfg(feature = "decrypt")]
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mola_decrypt::{KeyLog, KeySource, Secret, SecretKind};
+use mola_protocols::keys::{KeyLog, KeySource, Secret, SecretKind};
 
 /// Written by OpenSSL 3.0, for a connection with TLS 1.3 and one with 1.2.
 const OPENSSL: &str = "\

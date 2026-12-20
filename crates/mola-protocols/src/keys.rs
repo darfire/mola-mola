@@ -1,3 +1,11 @@
+//! Secrets that decryption needs, and where they come from.
+//!
+//! Only with the `decrypt` feature. See [`Tls::with_keys`](crate::tls::Tls::with_keys).
+
+mod keylog;
+
+pub use keylog::{KeyLog, KeyLogStats};
+
 use std::fmt;
 use std::sync::Arc;
 

@@ -11,3 +11,12 @@ workspace = true
 
 [dependencies]
 mola-core.workspace = true
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"], optional = true }
+chacha20poly1305 = { version = "0.11", default-features = false, optional = true }
+hkdf = { version = "0.13", default-features = false, optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+
+[features]
+# Reads TLS with keys from the application. Off by default, as it takes the only
+# dependencies outside of this project.
+decrypt = ["dep:aes-gcm", "dep:chacha20poly1305", "dep:hkdf", "dep:sha2"]

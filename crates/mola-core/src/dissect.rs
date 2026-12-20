@@ -3,7 +3,7 @@ use std::fmt;
 use std::ops::Range;
 use std::time::Duration;
 
-use crate::messages::{Inner, Kept, Message, Protocols, Room, Told};
+use crate::messages::{Inner, Kept, Message, Noted, Protocols, Room, Told};
 use crate::{EventId, Field, FieldId, Keys, LinkType, ProtocolId, Timestamp, Value};
 
 /// A key that leads to the protocol of a payload.
@@ -582,12 +582,13 @@ pub struct StreamContext<'a> {
     pub(crate) offset: u64,
     pub(crate) data: &'a [u8],
     pub(crate) kept: &'a mut Kept,
-    /// What was kept from the other side.
-    pub(crate) other_kept: &'a mut Kept,
+    pub(crate) noted: &'a mut Noted,
     pub(crate) room: &'a mut Room,
     pub(crate) out: &'a mut (dyn FnMut(Message<'_>) + 'a),
     /// The stream that it made, if any.
     pub(crate) inner: &'a mut Option<Box<Inner>>,
+    /// Memory that was counted for the dissector.
+    pub(crate) reserved: &'a mut usize,
     /// How many protocols came before in this connection.
     pub(crate) depth: u8,
     /// The protocol's place among the registered ones.
@@ -641,25 +642,39 @@ impl StreamContext<'_> {
         });
     }
 
-    /// Reports an event about what was kept from a side. Returns what its callbacks
-    /// ask for.
-    fn ask(&mut self, event: EventId, from: Direction) -> Option<ReadAs> {
+    /// Reports an event about bytes that come from `range` in the data but are not the
+    /// same, for example since they were encrypted there.
+    pub fn event_about(&mut self, event: EventId, bytes: &[u8], range: Range<usize>) {
+        self.check(event);
+        if self.wants(event) {
+            self.emit(event, bytes, self.place(range));
+        }
+    }
+
+    /// Reports an event about what was kept, or what was remembered. Returns what its
+    /// callbacks ask for.
+    fn ask(&mut self, event: EventId, remembered: bool) -> Option<ReadAs> {
         self.check(event);
         if !self.wants(event) {
             return None;
         }
-        let kept = match from == self.direction {
-            true => &*self.kept,
-            false => &*self.other_kept,
+        let (kept, from) = match remembered {
+            true => (&self.noted.kept, self.noted.direction),
+            false => (&*self.kept, None),
+        };
+        // Without any, it happens here.
+        let place = match kept.bytes.is_empty() {
+            true => self.offset..self.offset,
+            false => kept.place.clone(),
         };
         self.choice.set(None);
         (self.out)(Message {
-            direction: from,
+            direction: from.unwrap_or(self.direction),
             inside: None,
             what: Told::Event {
                 protocol: self.protocols.get(self.index),
                 event,
-                place: kept.place.clone(),
+                place,
                 bytes: &kept.bytes,
                 choice: self.choice,
             },
@@ -679,6 +694,57 @@ impl StreamContext<'_> {
         self.kept.add(bytes, place, self.room)
     }
 
+    /// The same for bytes that come from `range` in the data but are not the same.
+    #[must_use]
+    pub fn keep_bytes(&mut self, bytes: &[u8], range: Range<usize>) -> bool {
+        let place = self.place(range);
+        self.kept.add(bytes, place, self.room)
+    }
+
+    /// Copies some bytes, after what was remembered before, from either side, for an
+    /// event that comes later. Their place is `range` in the data; that event gets
+    /// the side and the place of what was remembered first. Returns whether there was
+    /// room. If not, nothing is remembered any more.
+    pub fn remember(&mut self, bytes: &[u8], range: Range<usize>) -> bool {
+        let first = self.noted.kept.bytes.is_empty();
+        let place = match first {
+            true => self.place(range),
+            false => self.noted.kept.place.clone(),
+        };
+        if first {
+            self.noted.direction = Some(self.direction);
+        }
+        let fits = self.noted.kept.add(bytes, place, self.room);
+        if !fits {
+            self.forget();
+        }
+        fits
+    }
+
+    /// Forgets what was [remembered](Self::remember).
+    pub fn forget(&mut self) {
+        self.noted.kept.clear(self.room);
+        self.noted.direction = None;
+    }
+
+    /// Reports an event about everything that was [remembered](Self::remember).
+    pub fn event_remembered(&mut self, event: EventId) {
+        self.ask(event, true);
+    }
+
+    /// Counts memory that the dissector takes for this connection, until it ends.
+    /// Returns whether there is room for it. Only needed for more than half a
+    /// kilobyte.
+    #[must_use]
+    pub fn reserve(&mut self, bytes: usize) -> bool {
+        let fits = self.room.pool.fits(bytes);
+        if fits {
+            self.room.pool.add(bytes);
+            *self.reserved += bytes;
+        }
+        fits
+    }
+
     /// What was kept from this side.
     pub fn kept(&self) -> &[u8] {
         &self.kept.bytes
@@ -686,7 +752,7 @@ impl StreamContext<'_> {
 
     /// Reports an event about everything that was kept from this side.
     pub fn event_kept(&mut self, event: EventId) {
-        self.ask(event, self.direction);
+        self.ask(event, false);
     }
 
     /// Forgets what was kept from this side.
@@ -719,33 +785,38 @@ impl StreamContext<'_> {
     }
 
     /// Says that from here on, both sides speak another protocol. Reports `event`,
-    /// about everything that was [kept](Self::keep) from the side `from`, whose
-    /// callbacks can then say [how to read it](crate::Notice::read_as). If none does,
-    /// this is the same as [`stop`](Self::stop).
+    /// about everything that was [remembered](Self::remember), whose callbacks can
+    /// then say [how to read it](crate::Notice::read_as). If none does, this is the same as [`stop`](Self::stop).
     ///
     /// The other protocol starts after the length that
     /// [`data`](StreamDissector::data) then returns, and on the other side with
     /// whatever was not read yet.
-    pub fn hand_over(&mut self, event: EventId, from: Direction) {
+    pub fn hand_over(&mut self, event: EventId) {
         *self.stopped = true;
-        *self.turned = self.ask(event, from);
+        *self.turned = self.ask(event, true);
     }
 
     /// Opens a stream inside this one, for what this protocol carries in a form of its
     /// own, such as encrypted. Both sides get one, which starts empty. Reports `event`,
-    /// about everything that was [kept](Self::keep) from the side `from`, whose
-    /// callbacks can then say [how to read it](crate::Notice::read_as).
+    /// about everything that was [remembered](Self::remember), whose callbacks can
+    /// then say [how to read it](crate::Notice::read_as).
     ///
     /// Only the first call does anything. After bytes went missing from a side, its
     /// inner stream ends without notice, as nobody knows how much was in them.
     ///
     /// The protocol has to [declare](StreamProtocol::has_inner) that it does this.
-    pub fn open_inner(&mut self, event: EventId, from: Direction) {
+    pub fn open_inner(&mut self, event: EventId) {
         debug_assert!(self.protocols.get(self.index).has_inner());
         if self.inner.is_none() {
-            let choice = self.ask(event, from);
+            let choice = self.ask(event, true);
             self.start_inner(choice);
         }
+    }
+
+    /// Whether anybody may read an inner stream that this event opens. If not, there is
+    /// no need to open it.
+    pub fn wants_opened(&self, event: EventId) -> bool {
+        self.wants(event) || self.protocols.wants_inner()
     }
 
     /// Whether anybody reads what this side sends in the inner stream. If not, there is

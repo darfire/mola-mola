@@ -473,13 +473,6 @@ fn index(direction: Direction) -> usize {
     }
 }
 
-fn other(direction: Direction) -> Direction {
-    match direction {
-        Direction::FromInitiator => Direction::FromResponder,
-        Direction::FromResponder => Direction::FromInitiator,
-    }
-}
-
 /// Where the empty line after some headers ends, looking from `from` on, a place that
 /// may be in the middle of a line.
 fn end_of_headers(data: &[u8], from: usize) -> Option<usize> {
@@ -594,9 +587,9 @@ impl Conversation {
                     // With two at once, which is not allowed, it would not be clear
                     // which one is meant.
                     let only = !self.waiting.contains(&Asked::Connect);
-                    context.clear_kept();
-                    if only && !context.keep(0..end) {
-                        context.clear_kept();
+                    context.forget();
+                    if only {
+                        context.remember(&data[..end], 0..end);
                     }
                 }
                 self.waiting.push_back(asked);
@@ -614,7 +607,7 @@ impl Conversation {
                 if status == 101 || tunnel {
                     context.event(END, end..end);
                     if tunnel {
-                        context.hand_over(TUNNEL, other(context.direction()));
+                        context.hand_over(TUNNEL);
                     } else {
                         context.stop();
                     }

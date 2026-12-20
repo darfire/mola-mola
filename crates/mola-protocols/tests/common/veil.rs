@@ -59,9 +59,9 @@ impl StreamDissector for Reader {
         };
         match kind {
             b'o' => {
-                assert!(context.keep(2..2 + contents.len()));
-                context.open_inner(OPENED, context.direction());
-                context.clear_kept();
+                assert!(context.remember(contents, 2..2 + contents.len()));
+                context.open_inner(OPENED);
+                context.forget();
             }
             b'd' | b'x' if context.wants_inner() => {
                 let inner = context.inner();

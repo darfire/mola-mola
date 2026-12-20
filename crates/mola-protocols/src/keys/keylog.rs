@@ -4,15 +4,17 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use crate::{KeySource, Secret, SecretKind};
+use super::{KeySource, Secret, SecretKind};
 
 /// Secrets from a key log, the format that `SSLKEYLOGFILE` makes browsers, curl and
 /// others write, and that `openssl s_client -keylogfile` does.
 ///
 /// ```no_run
-/// use mola_decrypt::KeyLog;
+/// use mola_protocols::{keys::KeyLog, registry, tls::Tls};
 ///
 /// let keys = KeyLog::open("/tmp/keys.log")?;
+/// let mut registry = registry();
+/// registry.register_stream(Tls::with_keys(keys));
 /// # std::io::Result::Ok(())
 /// ```
 ///

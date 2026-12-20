@@ -13,6 +13,8 @@ pub mod ip;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_ext;
+#[cfg(feature = "decrypt")]
+pub mod keys;
 mod names;
 pub mod tcp;
 pub mod tls;
@@ -107,7 +109,7 @@ pub fn registry() -> Registry {
         .register_stream(dns::Dns)
         .bind(udp::service(53), dns::DNS)
         .bind(tcp::service(53), dns::DNS)
-        .register_stream(tls::Tls)
+        .register_stream(tls::Tls::new())
         .bind(tcp::service(443), tls::TLS)
         .register_stream(http::Http)
         .bind(tcp::service(80), http::HTTP);
