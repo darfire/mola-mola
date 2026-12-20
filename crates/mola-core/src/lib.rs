@@ -26,7 +26,7 @@ mod reassembly;
 mod registry;
 mod streams;
 
-pub use capture::{Capture, CaptureRun, CaptureStats, Captured, Packets};
+pub use capture::{Capture, CaptureRun, CaptureStats, Captured, Packets, Until};
 pub use connection::{Connection, Endpoint};
 pub use connections::{ConnectionLimits, ConnectionStats};
 pub use dissect::{

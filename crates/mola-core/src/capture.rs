@@ -1,6 +1,8 @@
 //! Where packets come from, whatever that is.
 
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{Packet, PacketBlock, Timestamp};
@@ -103,6 +105,57 @@ impl<'p, I: Iterator<Item = Packet<'p>>> Capture for Packets<I> {
             received: self.received,
             dropped: 0,
         }
+    }
+}
+
+/// Another [`Capture`], until a flag is set. The way to end a live one, such as from
+/// another thread or on a signal.
+///
+/// ```
+/// use std::sync::Arc;
+/// use std::sync::atomic::{AtomicBool, Ordering};
+/// use std::time::Instant;
+///
+/// use mola_core::{Capture, Captured, Packets, Until};
+///
+/// let stop = Arc::new(AtomicBool::new(false));
+/// let mut capture = Until::new(Packets::new([]), Arc::clone(&stop));
+/// stop.store(true, Ordering::Relaxed);
+/// assert_eq!(capture.next(Instant::now()).unwrap(), Captured::End);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Until<C> {
+    capture: C,
+    stop: Arc<AtomicBool>,
+}
+
+/// How long a quiet capture may keep [`Until`] from noticing its flag.
+const LOOK: Duration = Duration::from_millis(100);
+
+impl<C> Until<C> {
+    /// Ends `capture` soon after `stop` is set.
+    pub fn new(capture: C, stop: Arc<AtomicBool>) -> Self {
+        Self { capture, stop }
+    }
+}
+
+impl<C: Capture> Capture for Until<C> {
+    type Block = C::Block;
+    type Error = C::Error;
+
+    fn next(&mut self, deadline: Instant) -> Result<Captured<C::Block>, C::Error> {
+        while !self.stop.load(Ordering::Relaxed) {
+            let look = Instant::now() + LOOK;
+            match self.capture.next(deadline.min(look))? {
+                Captured::Idle if look < deadline => {}
+                found => return Ok(found),
+            }
+        }
+        Ok(Captured::End)
+    }
+
+    fn stats(&mut self) -> CaptureStats {
+        self.capture.stats()
     }
 }
 

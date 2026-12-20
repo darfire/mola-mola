@@ -7,7 +7,7 @@
 //! - [`CaptureReader`] hands out one packet at a time, with little memory.
 //!
 //! The first two are a [`Capture`](mola_core::Capture), the interface that any other
-//! source can have too. [`Background`] is for those that may have to wait.
+//! source can have too. `mola-afpacket` has one for live traffic on Linux. [`Background`] is for those that may have to wait.
 
 mod background;
 mod chunk;

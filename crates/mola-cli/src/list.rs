@@ -7,12 +7,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use mola_core::{
-    Builder, Capture, CaptureStats, Captured, DISCARDED, Discard, Field, Layer, Mola, OnLayer,
-    Origin, PACKET, Packet, Piece, ProtocolId, Registry, UNDISSECTED, Undissected,
-    UndissectedReason, Value,
+    Builder, Capture, DISCARDED, Discard, Field, Layer, Mola, OnLayer, Origin, PACKET, Packet,
+    Piece, ProtocolId, Registry, UNDISSECTED, Undissected, UndissectedReason, Until, Value,
 };
 use mola_io::{CaptureReader, ChunkReader};
 
@@ -114,10 +112,7 @@ fn run_parallel(
         let (pool, stopped) = (Arc::clone(&pool), Arc::clone(&stopped));
         std::thread::spawn(move || write_in_order(receive, &pool, &stopped))
     };
-    let mut capture = Until {
-        capture: reader,
-        stopped: &stopped,
-    };
+    let mut capture = Until::new(reader, stopped);
     let make_output = |_| Output {
         printer: Printer::new(registry.clone(), options),
         batch: Batch::default(),
@@ -138,28 +133,6 @@ fn run_parallel(
             Err(in_file(file, format!("after packet {last}: {error}")))
         }
         None => Ok(()),
-    }
-}
-
-/// A capture that ends early once `stopped` is set.
-struct Until<'a, C> {
-    capture: C,
-    stopped: &'a AtomicBool,
-}
-
-impl<C: Capture> Capture for Until<'_, C> {
-    type Block = C::Block;
-    type Error = C::Error;
-
-    fn next(&mut self, deadline: Instant) -> Result<Captured<C::Block>, C::Error> {
-        match self.stopped.load(Ordering::Relaxed) {
-            true => Ok(Captured::End),
-            false => self.capture.next(deadline),
-        }
-    }
-
-    fn stats(&mut self) -> CaptureStats {
-        self.capture.stats()
     }
 }
 

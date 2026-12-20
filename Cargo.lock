@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "mola-afpacket"
+version = "0.1.0"
+dependencies = [
+ "mola-core",
+ "mola-protocols",
+]
+
+[[package]]
 name = "mola-cli"
 version = "0.1.0"
 dependencies = [
