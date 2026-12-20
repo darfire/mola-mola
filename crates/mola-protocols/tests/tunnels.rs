@@ -150,11 +150,11 @@ fn a_guess_can_find_nothing() {
     let parts = [
         Client(CONNECT),
         Server(YES),
-        Server(b"SSH-2.0-x\r\n"),
+        Server(b"220 ready\r\n"),
         Client(b"SSH-2.0-y\r\n"),
     ];
     let found = run(guessing(), 80, &parts, 1400).0;
-    assert_eq!(found[3..], ["19 unrecognized SSH-2.0-x\r\n"], "once");
+    assert_eq!(found[3..], ["19 unrecognized 220 ready\r\n"], "once");
     // Known, but nobody wants to see it.
     let builder = Mola::new(registry())
         .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))

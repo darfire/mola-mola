@@ -24,7 +24,9 @@ pub mod loopback;
 mod messages;
 mod names;
 pub mod protobuf;
+mod sha256;
 pub mod sll;
+pub mod ssh;
 pub mod tcp;
 pub mod tls;
 pub mod udp;
@@ -145,6 +147,8 @@ pub fn registry() -> Registry {
         .bind(tcp::service(443), tls::TLS)
         .register_stream(http::Http)
         .bind(tcp::service(80), http::HTTP)
+        .register_stream(ssh::Ssh)
+        .bind(tcp::service(22), ssh::SSH)
         .register_stream(http2::Http2)
         .register_stream(websocket::WebSocket)
         .register_stream(grpc::Grpc);

@@ -928,3 +928,21 @@ pub(crate) const DHCPV6_OPTIONS: Names = Names::new(&[
     (103, "captive portal"),
     (112, "MUD URL"),
 ]);
+
+/// Why one side of an SSH connection is done.
+pub(crate) const SSH_DISCONNECT_REASONS: Names = Names::new(&[
+    (1, "host not allowed to connect"),
+    (2, "protocol error"),
+    (3, "key exchange failed"),
+    (5, "MAC error"),
+    (6, "compression error"),
+    (7, "service not available"),
+    (8, "protocol version not supported"),
+    (9, "host key not verifiable"),
+    (10, "connection lost"),
+    (11, "by application"),
+    (12, "too many connections"),
+    (13, "cancelled by user"),
+    (14, "no more authentication methods"),
+    (15, "illegal user name"),
+]);
