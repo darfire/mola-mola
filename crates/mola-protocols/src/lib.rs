@@ -6,6 +6,8 @@
 pub mod arp;
 pub mod dns;
 pub mod ethernet;
+#[allow(dead_code)] // Until HTTP/2 uses it.
+mod hpack;
 pub mod http;
 pub mod icmp;
 pub mod icmpv6;
