@@ -51,7 +51,7 @@ pub use events::{
     Undissected, global,
 };
 pub use filter::Filter;
-pub use id::{EventId, FieldId, Names, ProtocolId};
+pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
 pub use keys::Keys;
 pub use mola::{Builder, Layers, MAX_LAYERS, Mola, PacketEvent};
 pub use packet::{Checksums, LinkType, Packet, Timestamp};

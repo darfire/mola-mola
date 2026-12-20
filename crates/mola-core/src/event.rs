@@ -515,7 +515,7 @@ impl<'a> Field<'a> {
     }
 
     /// What the value stands for, such as `TLS 1.2` for 0x0303, if it is a number
-    /// that the protocol [has a name for](FieldId::names).
+    /// that the protocol [has a name for](crate::FieldDef::names).
     pub fn value_name(&self) -> Option<&'static str> {
         let names = self.id.known_names()?;
         match self.value() {

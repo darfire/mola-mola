@@ -267,7 +267,7 @@ fn fields_of_another_protocol_are_not_read() {
     assert_eq!(registry.fields(OUTER), Some(OUTER_FIELDS));
     assert_eq!(registry.fields(INNER), None);
 
-    let elsewhere = FieldId::new(INNER, "first", decode::unsigned).at(0..1);
+    let elsewhere = field!(FieldId::new(INNER, "first", decode::unsigned).at(0..1));
     let found = run(b"\x05\x06\x07");
     assert_eq!(layer(&found[0]).value(SOURCE), Some(5u8.into()));
     assert_eq!(layer(&found[0]).value(elsewhere), None);
@@ -314,6 +314,6 @@ fn keys_must_be_fields() {
 #[test]
 #[should_panic(expected = "fixed position first")]
 fn fixed_fields_must_come_first() {
-    const DYNAMIC: FieldId = FieldId::new(OUTER, "dynamic", decode::unsigned);
+    const DYNAMIC: FieldId = field!(FieldId::new(OUTER, "dynamic", decode::unsigned));
     register(&[DYNAMIC, SOURCE], &[]);
 }

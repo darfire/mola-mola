@@ -409,7 +409,7 @@ fn leftovers_are_reported() {
 #[test]
 fn mistakes_are_found_when_building() {
     const OTHER: ProtocolId = ProtocolId::new("other");
-    const FIELD: FieldId = FieldId::new(OTHER, "field", decode::unsigned);
+    const FIELD: FieldId = field!(FieldId::new(OTHER, "field", decode::unsigned));
     let error = |builder: Builder<()>| builder.build(()).err();
     let mola = || Mola::new(registry());
     assert_eq!(error(mola()), None);

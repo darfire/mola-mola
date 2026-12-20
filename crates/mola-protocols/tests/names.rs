@@ -35,11 +35,6 @@ fn others_have_none() {
     // Too short for a number, or no number at all.
     let bytes = Field::new(ipv4::PROTOCOL, &[6u8][..]);
     assert_eq!(bytes.value_name(), None);
-    // Names do not tell fields apart.
-    assert_eq!(
-        FieldId::new(ipv4::IPV4, "protocol", decode::unsigned),
-        ipv4::PROTOCOL
-    );
 }
 
 #[test]

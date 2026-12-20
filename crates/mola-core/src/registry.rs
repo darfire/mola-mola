@@ -25,7 +25,7 @@ fn check_fields(protocol: ProtocolId, fields: &[FieldId]) {
             "`{field}` is not a field of `{protocol}`"
         );
         assert!(
-            !fields[..i].contains(field),
+            !fields[..i].iter().any(|other| other.name() == field.name()),
             "`{protocol}` has two fields named `{field}`"
         );
     }

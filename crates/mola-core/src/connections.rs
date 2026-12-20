@@ -757,12 +757,12 @@ fn end_of<'a>(key: &'a Id, flow: &'a Flow, reason: EndReason) -> Out<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FieldId;
     use crate::decode;
+    use crate::{FieldId, field};
 
     const IP: ProtocolId = ProtocolId::new("ip");
-    const SRC: FieldId = FieldId::new(IP, "src", decode::bytes).at(0..2);
-    const DST: FieldId = FieldId::new(IP, "dst", decode::bytes).at(2..4);
+    const SRC: FieldId = field!(FieldId::new(IP, "src", decode::bytes).at(0..2));
+    const DST: FieldId = field!(FieldId::new(IP, "dst", decode::bytes).at(2..4));
 
     #[test]
     fn both_directions_share_a_key() {

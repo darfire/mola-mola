@@ -65,15 +65,32 @@ macro_rules! fields {
     ) => {
         $(
             $(#[$attribute])*
-            $visibility const $field: $crate::FieldId = $id;
+            $visibility const $field: $crate::FieldId = $crate::field!($id);
         )*
         $(#[$table_attribute])*
         $table_visibility const $table: &[$crate::FieldId] = &[$($field),*];
     };
 }
 
+/// Makes the identity of one field from its [declaration](crate::FieldDef), for a constant.
+///
+/// ```
+/// use mola_core::{FieldId, ProtocolId, decode, field};
+///
+/// const UDP: ProtocolId = ProtocolId::new("udp");
+/// const LENGTH: FieldId = field!(FieldId::new(UDP, "length", decode::unsigned).at(4..6));
+/// assert_eq!(LENGTH.position(), Some(4..6));
+/// ```
+#[macro_export]
+macro_rules! field {
+    ($declaration:expr) => {{
+        static DECLARATION: $crate::FieldDef = $declaration;
+        $crate::FieldId::of(&DECLARATION)
+    }};
+}
+
 /// What the numbers in a field stand for, such as 6 for TCP. See
-/// [`FieldId::names`].
+/// [`FieldDef::names`].
 #[derive(Debug)]
 pub struct Names(&'static [(u64, &'static str)]);
 
@@ -108,10 +125,17 @@ impl Names {
 /// A field of a protocol: its name, how to decode it, and where it is if that
 /// never varies.
 ///
-/// Declare them with [`fields!`](crate::fields). As with [`ProtocolId`], only
-/// numbers are compared.
+/// Declare them with [`fields!`](crate::fields), or one by one with
+/// [`field!`](crate::field). It is only a pointer to its [declaration](FieldDef), so it is
+/// cheap to copy and to compare: two are equal if they come from the same declaration.
 #[derive(Clone, Copy)]
-pub struct FieldId {
+pub struct FieldId(&'static FieldDef);
+
+/// What declares a field, such as `FieldId::new(UDP, "length", decode::unsigned).at(4..6)`.
+/// [`fields!`](crate::fields) and [`field!`](crate::field) make it a [`FieldId`].
+#[derive(Clone, Copy)]
+pub struct FieldDef {
+    /// Stays the same from run to run, for hashing.
     number: u64,
     protocol: u64,
     name: &'static str,
@@ -122,10 +146,10 @@ pub struct FieldId {
 }
 
 impl FieldId {
-    /// Declares a main header field. Two are equal if their protocols and names
-    /// are.
-    pub const fn new(protocol: ProtocolId, name: &'static str, decode: Decoder) -> Self {
-        Self {
+    /// Declares a main header field. See [`FieldDef`].
+    #[allow(clippy::new_ret_no_self)] // The declaration becomes the identity in a static.
+    pub const fn new(protocol: ProtocolId, name: &'static str, decode: Decoder) -> FieldDef {
+        FieldDef {
             number: hash(protocol.number, name),
             protocol: protocol.number,
             name,
@@ -136,6 +160,47 @@ impl FieldId {
         }
     }
 
+    /// The identity of a declaration in a static. Use [`field!`](crate::field) instead.
+    #[doc(hidden)]
+    pub const fn of(declaration: &'static FieldDef) -> Self {
+        Self(declaration)
+    }
+
+    /// What the field's numbers stand for, if its protocol says.
+    pub const fn known_names(self) -> Option<&'static Names> {
+        self.0.names
+    }
+
+    /// The field's name, without its protocol.
+    pub const fn name(self) -> &'static str {
+        self.0.name
+    }
+
+    /// How the field's bytes become its value.
+    pub const fn decoder(self) -> Decoder {
+        self.0.decode
+    }
+
+    /// The field's position in the layer, if it never varies.
+    pub const fn position(self) -> Option<Range<usize>> {
+        match self.0.position {
+            Some((start, end)) => Some(start as usize..end as usize),
+            None => None,
+        }
+    }
+
+    /// Whether this is a [`detail`](FieldDef::detail), not a main header field.
+    pub const fn is_detail(self) -> bool {
+        self.0.detail
+    }
+
+    /// Whether the field belongs to this protocol.
+    pub const fn is_of(self, protocol: ProtocolId) -> bool {
+        self.0.protocol == protocol.number
+    }
+}
+
+impl FieldDef {
     /// Fixes the field's position, as a range of the layer's bytes. It is then
     /// read directly, without the dissector's help.
     ///
@@ -169,38 +234,31 @@ impl FieldId {
             ..self
         }
     }
+}
 
-    /// What the field's numbers stand for, if its protocol says.
-    pub const fn known_names(self) -> Option<&'static Names> {
-        self.names
+impl PartialEq for FieldId {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
     }
+}
 
-    /// The field's name, without its protocol.
-    pub const fn name(self) -> &'static str {
-        self.name
+impl Eq for FieldId {}
+
+impl Hash for FieldId {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.0.number);
     }
+}
 
-    /// How the field's bytes become its value.
-    pub const fn decoder(self) -> Decoder {
-        self.decode
+impl fmt::Display for FieldId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.name)
     }
+}
 
-    /// The field's position in the layer, if it never varies.
-    pub const fn position(self) -> Option<Range<usize>> {
-        match self.position {
-            Some((start, end)) => Some(start as usize..end as usize),
-            None => None,
-        }
-    }
-
-    /// Whether this is a [`detail`](Self::detail), not a main header field.
-    pub const fn is_detail(self) -> bool {
-        self.detail
-    }
-
-    /// Whether the field belongs to this protocol.
-    pub const fn is_of(self, protocol: ProtocolId) -> bool {
-        self.protocol == protocol.number
+impl fmt::Debug for FieldId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.name)
     }
 }
 
@@ -287,7 +345,7 @@ macro_rules! compare_by_number {
     )*};
 }
 
-compare_by_number!(ProtocolId FieldId);
+compare_by_number!(ProtocolId);
 
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -309,28 +367,40 @@ mod tests {
     use super::*;
     use crate::decode::{bytes, unsigned};
 
+    const UDP: ProtocolId = ProtocolId::new("udp");
+
     #[test]
     fn declarations_carry_position_and_detail() {
-        const UDP: ProtocolId = ProtocolId::new("udp");
-        const LENGTH: FieldId = FieldId::new(UDP, "length", unsigned);
+        const LENGTH: FieldId = field!(FieldId::new(UDP, "length", unsigned));
         assert_eq!((LENGTH.position(), LENGTH.is_detail()), (None, false));
-        const FIXED: FieldId = LENGTH.at(4..6).detail();
+        const FIXED: FieldId = field!(FieldId::new(UDP, "length", unsigned).at(4..6).detail());
         assert_eq!((FIXED.position(), FIXED.is_detail()), (Some(4..6), true));
-        assert_eq!(FIXED, LENGTH);
         assert!(FIXED.is_of(UDP) && !FIXED.is_of(ProtocolId::new("tcp")));
+        assert_eq!(size_of::<FieldId>(), size_of::<usize>());
     }
 
     #[test]
-    fn identity_is_protocol_and_name() {
-        const UDP: ProtocolId = ProtocolId::new("udp");
+    fn identity_is_the_declaration() {
         const TCP: ProtocolId = ProtocolId::new("tcp");
         assert_ne!(UDP, TCP);
-        let port = FieldId::new(UDP, "port", unsigned);
-        assert_eq!(port, FieldId::new(UDP, "port", bytes));
-        assert_ne!(port, FieldId::new(TCP, "port", unsigned));
-        assert_ne!(
-            FieldId::new(ProtocolId::new("ab"), "c", bytes),
-            FieldId::new(ProtocolId::new("a"), "bc", bytes)
+        const PORT: FieldId = field!(FieldId::new(UDP, "port", unsigned));
+        const AGAIN: FieldId = field!(FieldId::new(UDP, "port", bytes));
+        let copy = PORT;
+        assert_eq!(copy, PORT);
+        assert_ne!(PORT, AGAIN);
+    }
+
+    #[test]
+    fn hashes_stay_the_same_from_run_to_run() {
+        use std::hash::BuildHasher;
+        const PORT: FieldId = field!(FieldId::new(UDP, "port", bytes));
+        let hashed =
+            std::hash::BuildHasherDefault::<crate::hash::FastHasher>::default().hash_one(PORT);
+        // From the protocol and the name, as a number written in no address.
+        assert_eq!(
+            hashed,
+            std::hash::BuildHasherDefault::<crate::hash::FastHasher>::default()
+                .hash_one(hash(UDP.number, "port"))
         );
     }
 }

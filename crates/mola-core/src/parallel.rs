@@ -37,11 +37,11 @@ use crate::{
 /// all goes to any worker.
 ///
 /// ```
-/// use mola_core::{FieldId, FlowKey, ProtocolId, decode};
+/// use mola_core::{FieldId, FlowKey, ProtocolId, decode, field};
 ///
 /// const UDP: ProtocolId = ProtocolId::new("udp");
-/// const SRC_PORT: FieldId = FieldId::new(UDP, "src_port", decode::unsigned).at(0..2);
-/// const DST_PORT: FieldId = FieldId::new(UDP, "dst_port", decode::unsigned).at(2..4);
+/// const SRC_PORT: FieldId = field!(FieldId::new(UDP, "src_port", decode::unsigned).at(0..2));
+/// const DST_PORT: FieldId = field!(FieldId::new(UDP, "dst_port", decode::unsigned).at(2..4));
 ///
 /// // Both directions of a conversation go to the same worker.
 /// let key = FlowKey::new().pair(SRC_PORT, DST_PORT).stop_after([UDP]);

@@ -8,7 +8,7 @@ use mola_protocols::{ethernet, registry, tcp, udp};
 /// A made-up protocol: each byte is a message, `H` for hello or `B` for bye,
 /// after one byte that says who is talking.
 const CHAT: ProtocolId = ProtocolId::new("chat");
-const NAME: FieldId = FieldId::new(CHAT, "name", decode::unsigned).at(0..1);
+const NAME: FieldId = field!(FieldId::new(CHAT, "name", decode::unsigned).at(0..1));
 const HELLO: EventId = EventId::new(CHAT, "hello");
 const BYE: EventId = EventId::new(CHAT, "bye");
 

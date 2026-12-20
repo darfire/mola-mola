@@ -478,7 +478,7 @@ fn stream_fields_cannot_have_a_fixed_position() {
             NOTES
         }
         fn fields(&self) -> &'static [FieldId] {
-            const FIRST: FieldId = FieldId::new(NOTES, "first", decode::unsigned).at(0..1);
+            const FIRST: FieldId = field!(FieldId::new(NOTES, "first", decode::unsigned).at(0..1));
             &[FIRST]
         }
         fn events(&self) -> &'static [EventId] {

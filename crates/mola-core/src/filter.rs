@@ -76,12 +76,12 @@ fn combine(filters: &[Filter], keys: &Keys<'_>, decisive: bool) -> Option<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Field, ProtocolId, decode};
+    use crate::{Field, ProtocolId, decode, field};
 
     const VLAN: ProtocolId = ProtocolId::new("vlan");
-    const TAG: FieldId = FieldId::new(VLAN, "id", decode::unsigned);
+    const TAG: FieldId = field!(FieldId::new(VLAN, "id", decode::unsigned));
     const UDP: ProtocolId = ProtocolId::new("udp");
-    const PORT: FieldId = FieldId::new(UDP, "dst_port", decode::unsigned);
+    const PORT: FieldId = field!(FieldId::new(UDP, "dst_port", decode::unsigned));
 
     fn to_port(port: u16) -> Keys<'static> {
         let mut keys = Keys::new();
