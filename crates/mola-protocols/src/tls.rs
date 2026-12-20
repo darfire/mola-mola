@@ -169,8 +169,8 @@ const HEARTBEAT: u8 = 24;
 pub(crate) const CLIENT: u8 = 1;
 pub(crate) const SERVER: u8 = 2;
 #[cfg(feature = "decrypt")]
-const ENCRYPTED_EXTENSIONS_MESSAGE: u8 = 8;
-const CERTIFICATES: u8 = 11;
+pub(crate) const ENCRYPTED_EXTENSIONS_MESSAGE: u8 = 8;
+pub(crate) const CERTIFICATES: u8 = 11;
 
 const RECORD_HEADER: usize = 5;
 pub(crate) const MESSAGE_HEADER: usize = 4;
@@ -793,7 +793,7 @@ fn after_choice(reader: &mut Reader<'_>) -> Option<()> {
 
 /// The cipher suite that a server hello chooses.
 #[cfg(feature = "decrypt")]
-fn chosen_suite(message: &[u8]) -> Option<u16> {
+pub(crate) fn chosen_suite(message: &[u8]) -> Option<u16> {
     let mut reader = Reader::new(message, MESSAGE_HEADER + 34);
     reader.part(1)?;
     reader.take(2).map(|range| be16(message, range.start))

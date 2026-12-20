@@ -2,6 +2,10 @@
 
 use std::ops::Range;
 
+use mola_core::StreamContext;
+
+use super::session::Held;
+
 /// More pieces than this with holes between them are not normal.
 const MAX_PIECES: usize = 64;
 
@@ -17,8 +21,43 @@ pub(super) struct Assembly {
 }
 
 impl Assembly {
+    /// Where the next byte is in the stream.
+    pub fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// Takes note of a piece that is used right away. Returns whether it is the next one, with
+    /// nothing else there.
+    pub fn pass(&mut self, offset: u64, len: usize) -> bool {
+        let next = offset == self.start && self.data.is_empty();
+        if next {
+            self.start = self.start.saturating_add(len as u64);
+        }
+        next
+    }
+
+    /// Adds a piece, if it is not too far ahead and there is room. Returns whether that is so.
+    pub fn keep(
+        &mut self,
+        offset: u64,
+        piece: &[u8],
+        held: &mut Held,
+        context: &mut StreamContext<'_>,
+    ) -> bool {
+        let Some(needs) = self.needs(offset, piece.len(), context.buffer_limit()) else {
+            return false;
+        };
+        if !held.take(needs, context) {
+            return false;
+        }
+        let before = self.len();
+        let taken = self.add(offset, piece);
+        held.give_back(needs - (self.len() - before), context);
+        taken
+    }
+
     /// How much memory it needs to add a piece. `None` if that is too far ahead.
-    pub fn needs(&self, offset: u64, len: usize, limit: usize) -> Option<usize> {
+    fn needs(&self, offset: u64, len: usize, limit: usize) -> Option<usize> {
         let end = offset.checked_add(len as u64)?.saturating_sub(self.start);
         let end = usize::try_from(end).ok().filter(|end| *end <= limit)?;
         Some(end.saturating_sub(self.data.len()))
@@ -26,7 +65,7 @@ impl Assembly {
 
     /// Adds a piece that [`needs`](Self::needs) accepted. What is there already stays as
     /// it is. Returns whether it was taken.
-    pub fn add(&mut self, offset: u64, bytes: &[u8]) -> bool {
+    fn add(&mut self, offset: u64, bytes: &[u8]) -> bool {
         // Some of it may have been used before.
         let old = self.start.saturating_sub(offset).min(bytes.len() as u64);
         let bytes = &bytes[old as usize..];
@@ -76,6 +115,9 @@ impl Assembly {
             *there = there.start.saturating_sub(len)..there.end - len;
         }
         self.there.retain(|there| !there.is_empty());
+        if self.data.is_empty() {
+            self.data = Vec::new();
+        }
     }
 
     /// How much memory it takes.

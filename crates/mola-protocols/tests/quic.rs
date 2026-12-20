@@ -1,5 +1,5 @@
 //! QUIC: a recorded connection, whose server has the client start again and then asks for
-//! another hello, and handmade packets.
+//! another hello, one with several streams, and handmade packets.
 
 use mola_core::*;
 use mola_protocols::{quic, registry};
@@ -9,16 +9,36 @@ type Part = (bool, Vec<u8>);
 type Log = Vec<String>;
 
 fn recorded() -> Vec<Part> {
+    read(include_str!("data/quic.txt"))
+}
+
+fn read(lines: &str) -> Vec<Part> {
     let hex = |text: &str| -> Vec<u8> {
         let digits = (0..text.len()).step_by(2);
         digits
             .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
             .collect()
     };
-    include_str!("data/quic.txt")
+    lines
         .lines()
         .map(|line| (line.starts_with('<'), hex(&line[2..])))
         .collect()
+}
+
+fn packet((client, port): (u16, u16), reply: bool, data: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0x45, 0];
+    packet.extend((28 + data.len() as u16).to_be_bytes());
+    packet.extend([0, 1, 0x40, 0, 64, 17, 0, 0]);
+    let (hosts, ports) = match reply {
+        true => ([10, 0, 0, 2, 10, 0, 0, 1], [port, client]),
+        false => ([10, 0, 0, 1, 10, 0, 0, 2], [client, port]),
+    };
+    packet.extend(hosts);
+    packet.extend(ports.map(u16::to_be_bytes).concat());
+    packet.extend((8 + data.len() as u16).to_be_bytes());
+    packet.extend([0, 0]);
+    packet.extend(data);
+    packet
 }
 
 fn send<'a>(
@@ -27,18 +47,7 @@ fn send<'a>(
     parts: impl IntoIterator<Item = &'a Part>,
 ) {
     for (reply, data) in parts {
-        let mut packet = vec![0x45, 0];
-        packet.extend((28 + data.len() as u16).to_be_bytes());
-        packet.extend([0, 1, 0x40, 0, 64, 17, 0, 0]);
-        let (hosts, ports) = match reply {
-            true => ([10, 0, 0, 2, 10, 0, 0, 1], [port, client]),
-            false => ([10, 0, 0, 1, 10, 0, 0, 2], [client, port]),
-        };
-        packet.extend(hosts);
-        packet.extend(ports.map(u16::to_be_bytes).concat());
-        packet.extend((8 + data.len() as u16).to_be_bytes());
-        packet.extend([0, 0]);
-        packet.extend(data);
+        let packet = packet((client, port), *reply, data);
         mola.process(&Packet {
             number: 0,
             timestamp: None,
@@ -264,5 +273,137 @@ mod hellos {
         send(&mut mola, (40000, 443), &parts);
         send(&mut mola, (40001, 443), &parts);
         assert_eq!(mola.finish(), [expected(), expected()].concat());
+    }
+}
+
+/// A connection whose client opens four streams, cuts one off, and closes it.
+#[cfg(feature = "decrypt")]
+mod streams {
+    use std::collections::BTreeMap;
+
+    use mola_protocols::keys::KeyLog;
+    use mola_protocols::tls;
+
+    use super::*;
+
+    /// What each side sent in each stream, and the events.
+    type Found = (BTreeMap<(u64, bool), Vec<u8>>, Log);
+
+    fn parts() -> Vec<Part> {
+        read(include_str!("data/quic_streams.txt"))
+    }
+
+    fn find(parts: &[Part]) -> Found {
+        let keys = KeyLog::new();
+        keys.add(include_str!("data/quic_keys.txt"));
+        let mut registry = registry();
+        registry.register_stream(quic::Quic::with_keys(keys));
+        let mut builder = Mola::new(registry).on(quic::STREAM_DATA, |found: &mut Found, data| {
+            let from_server = data.direction == Direction::FromResponder;
+            let key = (data.stream_id().unwrap(), from_server);
+            let all = found.0.entry(key).or_default();
+            assert_eq!(all.len() as u64, data.offset);
+            all.extend(&data.bytes[..]);
+        });
+        for event in [
+            quic::STREAM_START,
+            quic::STREAM_END,
+            quic::STREAM_LOST,
+            quic::RESET,
+            quic::CLOSE,
+            tls::CERTIFICATE,
+            tls::ENCRYPTED_EXTENSIONS,
+            tls::KEYS_MISSING,
+        ] {
+            builder = builder.on(event, move |found: &mut Found, notice| {
+                let id = notice.stream_id().map(|id| format!(" {id}"));
+                let error = notice.value(quic::APPLICATION_ERROR);
+                let error = error.map(|error| format!(" ({error})"));
+                let parts = [id, error].map(Option::unwrap_or_default).concat();
+                found.1.push(format!("{}{parts}", event.name()));
+            });
+        }
+        let mut mola = builder.build(Found::default()).unwrap();
+        for (reply, data) in parts {
+            mola.process(&Packet {
+                number: 0,
+                timestamp: None,
+                link_type: LinkType::IPV4,
+                interface: 0,
+                original_len: 28 + data.len() as u32,
+                data: &packet((40000, 443), *reply, data),
+            });
+        }
+        assert_eq!(mola.stats().connections.buffered_bytes, 0);
+        mola.finish()
+    }
+
+    fn hash(bytes: &[u8]) -> u64 {
+        let add = |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, add)
+    }
+
+    #[test]
+    fn recorded_streams() {
+        let (streams, log) = find(&parts());
+        // As the programs at both ends say.
+        let sent = [
+            (0, false, 300, 0x634b_6384_6593_87b8),
+            (0, true, 300, 0x2004_21f0_0d11_6862),
+            (2, false, 1913, 0x5e86_575c_f98d_c9dc),
+            (3, true, 700, 0x2404_42a8_719e_b397),
+            (8, false, 1257, 0x9089_cdf7_6e84_685c),
+            (8, true, 1257, 0x4820_ef53_9916_6e50),
+        ];
+        for (id, from_server, len, sum) in sent {
+            let bytes = &streams[&(id, from_server)];
+            assert_eq!((bytes.len(), hash(bytes)), (len, sum), "{id} {from_server}");
+        }
+        for line in [
+            "encrypted_extensions",
+            "certificate",
+            "reset 4 (55)",
+            "stream_end 0",
+            "stream_end 2",
+            "stream_end 3",
+            "stream_end 8",
+            "close (99)",
+        ] {
+            let count = log.iter().filter(|l| *l == line).count();
+            assert_eq!(count, 1, "{line}: {log:?}");
+        }
+    }
+
+    /// Whatever is missing or damaged, what is found of each stream is right.
+    #[test]
+    fn lost_and_damaged() {
+        let parts = parts();
+        let (whole, _) = find(&parts);
+        let check = |parts: &[Part]| {
+            let (streams, _) = find(parts);
+            for (key, bytes) in streams {
+                assert!(whole[&key].starts_with(&bytes), "{key:?}");
+            }
+        };
+        for at in 0..parts.len() {
+            let mut other = parts.clone();
+            other.remove(at);
+            check(&other);
+            let len = parts[at].1.len();
+            for byte in (0..30).step_by(4).chain((30..len).step_by(301)) {
+                let mut other = parts.clone();
+                if let Some(byte) = other[at].1.get_mut(byte) {
+                    *byte ^= 0x55;
+                }
+                check(&other);
+                other[at].1.truncate(byte);
+                check(&other);
+            }
+            if at > 0 {
+                let mut other = parts.clone();
+                other.swap(at, at - 1);
+                check(&other);
+            }
+        }
     }
 }

@@ -895,6 +895,19 @@ impl<'a> StreamContext<'a> {
         }
     }
 
+    /// Says that what follows is about the connection as a whole again, not about the stream
+    /// that was [selected](Self::select).
+    pub fn unselect(&mut self) {
+        self.pass_on_made(true);
+        self.selected = None;
+    }
+
+    /// How many bytes to hold at most while others are missing that belong before them:
+    /// [`ConnectionLimits::stream_buffer`](crate::ConnectionLimits::stream_buffer).
+    pub fn buffer_limit(&self) -> usize {
+        self.room.per_direction
+    }
+
     /// Opens a stream inside this one, for what this protocol carries in a form of its
     /// own, such as encrypted. Both sides get one, which starts empty. Reports `event`,
     /// about everything that was [remembered](Self::remember), whose callbacks can
@@ -947,6 +960,14 @@ impl<'a> StreamContext<'a> {
     /// ends when the side is done sending.
     pub fn end_inner(&mut self) {
         self.room.made_end = true;
+    }
+
+    /// Says that the rest of what this side sends in the inner stream is not known. What was
+    /// just added is still passed on. Whoever reads it is not told that it ended.
+    pub fn lose_inner(&mut self) {
+        self.pass_on_made(true);
+        self.inner
+            .lose_side(self.selected, self.direction, self.room);
     }
 
     /// Says that the inner stream was cut off, on both sides. What was just added is

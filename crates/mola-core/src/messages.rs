@@ -393,6 +393,18 @@ impl InnerStreams {
         self.clean(room);
     }
 
+    /// Gives up on one side of one.
+    pub fn lose_side(&mut self, number: Option<u64>, direction: Direction, room: &mut Room) {
+        if let Ok(at) = self.find(number) {
+            let inner = &mut self.0[at].1;
+            inner.over[index(direction)] = true;
+            inner.follower.lose(direction, room);
+            if inner.over == [true; 2] {
+                self.remove(number, room);
+            }
+        }
+    }
+
     /// Forgets those that are over.
     fn clean(&mut self, room: &mut Room) {
         self.0.retain_mut(|(_, inner)| {

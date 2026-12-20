@@ -58,7 +58,7 @@ impl Suite {
         })
     }
 
-    fn key_len(self) -> usize {
+    pub fn key_len(self) -> usize {
         match self {
             Self::Aes128 => 16,
             Self::Aes256 | Self::ChaCha20 => 32,
@@ -95,7 +95,7 @@ impl Suite {
         }
     }
 
-    fn secret_len(self) -> usize {
+    pub fn secret_len(self) -> usize {
         match self {
             Self::Aes256 => 48,
             Self::Aes128 | Self::ChaCha20 => 32,

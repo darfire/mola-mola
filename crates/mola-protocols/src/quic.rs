@@ -4,7 +4,8 @@
 //! of its packets, and, with the `decrypt` feature, the first messages of the handshake:
 //! those are encrypted with a key that anyone can compute. They are the same as in TLS, and
 //! so are their events, such as [`CLIENT_HELLO`](crate::tls::CLIENT_HELLO) with the
-//! name of the server.
+//! name of the server. With the connection's secrets, everything else can be read too: see
+//! `Quic::with_keys`.
 //!
 //! Packets with short headers do not say whose they are. They count to the connection
 //! between the same addresses and ports, so one that moves to others is not followed.
@@ -12,17 +13,27 @@
 #[cfg(feature = "decrypt")]
 mod assembly;
 #[cfg(feature = "decrypt")]
-mod initial;
+mod frame;
 #[cfg(feature = "decrypt")]
 mod keys;
+#[cfg(feature = "decrypt")]
+mod session;
+#[cfg(feature = "decrypt")]
+mod streams;
+#[cfg(all(test, feature = "decrypt"))]
+mod tests;
 
 use std::ops::Range;
+#[cfg(feature = "decrypt")]
+use std::sync::Arc;
 
 use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Probe, ProtocolId, StreamContext,
     StreamDissector, StreamProtocol, Value, decode, fields,
 };
 
+#[cfg(feature = "decrypt")]
+use crate::keys::KeySource;
 use crate::names;
 #[cfg(feature = "decrypt")]
 use crate::tls;
@@ -40,11 +51,67 @@ pub const VERSION_NEGOTIATION: EventId = EventId::new(QUIC, "version_negotiation
 /// Busy servers do this.
 pub const RETRY: EventId = EventId::new(QUIC, "retry");
 
-const EVENTS: &[EventId] = &[PACKET, VERSION_NEGOTIATION, RETRY];
+/// A stream opens. It can go [both ways or only one](STREAM_TYPE).
+/// [`Notice::stream_id`](mola_core::Notice::stream_id) says which one this and the other
+/// events are about.
+///
+/// A callback can say how to [read](mola_core::Notice::read_as) what the stream carries.
+/// For this and all that follows, the connection's secrets must be known: see
+/// [`Quic::with_keys`].
+#[cfg(feature = "decrypt")]
+pub const STREAM_START: EventId = EventId::new(QUIC, "stream_start");
+/// A stream is over: whoever could send in it is done. If one side [cut it off](RESET), the
+/// event has the last [`APPLICATION_ERROR`]. Does not happen if the connection ended before
+/// that.
+#[cfg(feature = "decrypt")]
+pub const STREAM_END: EventId = EventId::new(QUIC, "stream_end");
+/// The next bytes that one side sent in a stream.
+#[cfg(feature = "decrypt")]
+pub const STREAM_DATA: mola_core::OnStreamData = mola_core::OnStreamData::new(QUIC);
+/// One side cuts off what it sends in a stream. Some of that may be missing.
+#[cfg(feature = "decrypt")]
+pub const RESET: EventId = EventId::new(QUIC, "reset");
+/// One side wants no more of what the other sends in a stream.
+#[cfg(feature = "decrypt")]
+pub const STOP_SENDING: EventId = EventId::new(QUIC, "stop_sending");
+/// The rest of what one side sends in a stream is left out. Too much came after bytes that
+/// are missing, which can wait only up to a
+/// [limit](mola_core::ConnectionLimits::stream_buffer). [`STREAM_END`] can still follow.
+#[cfg(feature = "decrypt")]
+pub const STREAM_LOST: EventId = EventId::new(QUIC, "stream_lost");
+/// One side closes the connection, either QUIC itself for the reason in [`ERROR_CODE`],
+/// or the application for that in [`APPLICATION_ERROR`]. Connections can also end
+/// without it, if nobody says anything any more.
+#[cfg(feature = "decrypt")]
+pub const CLOSE: EventId = EventId::new(QUIC, "close");
+
+const EVENTS: &[EventId] = &[
+    PACKET,
+    VERSION_NEGOTIATION,
+    RETRY,
+    #[cfg(feature = "decrypt")]
+    STREAM_START,
+    #[cfg(feature = "decrypt")]
+    STREAM_END,
+    #[cfg(feature = "decrypt")]
+    RESET,
+    #[cfg(feature = "decrypt")]
+    STOP_SENDING,
+    #[cfg(feature = "decrypt")]
+    STREAM_LOST,
+    #[cfg(feature = "decrypt")]
+    CLOSE,
+];
 
 /// Events of TLS that it also has.
 #[cfg(feature = "decrypt")]
-const SHARED: &[EventId] = &[tls::CLIENT_HELLO, tls::SERVER_HELLO];
+const SHARED: &[EventId] = &[
+    tls::CLIENT_HELLO,
+    tls::SERVER_HELLO,
+    tls::ENCRYPTED_EXTENSIONS,
+    tls::CERTIFICATE,
+    tls::KEYS_MISSING,
+];
 
 fields! {
     /// Every field of QUIC.
@@ -67,6 +134,21 @@ fields! {
     /// Each version that a server knows. Some are made up, so that clients learn to
     /// ignore them.
     pub const SUPPORTED_VERSION = FieldId::new(QUIC, "supported_version", decode::unsigned).names(&names::QUIC_VERSIONS);
+    /// The number of a stream. Each side counts its own, in steps of 4.
+    pub const STREAM = FieldId::new(QUIC, "stream", number);
+    /// Who opened a stream, and whether it goes both ways: `client, both ways`,
+    /// `server, both ways`, `client, one way` or `server, one way`.
+    pub const STREAM_TYPE = FieldId::new(QUIC, "stream_type", stream_type);
+    /// Why QUIC closes the connection. Those from 0x100 on are alerts of TLS.
+    pub const ERROR_CODE = FieldId::new(QUIC, "error_code", number).names(&names::QUIC_ERRORS);
+    /// Why the application ends something, in its own terms.
+    pub const APPLICATION_ERROR = FieldId::new(QUIC, "application_error", number);
+    /// The type of the frame that something was wrong with, or 0.
+    pub const FRAME_TYPE = FieldId::new(QUIC, "frame_type", number);
+    /// How much was sent in a stream in all.
+    pub const FINAL_SIZE = FieldId::new(QUIC, "final_size", number);
+    /// More about why the connection ends, for whoever looks into it.
+    pub const REASON = FieldId::new(QUIC, "reason", decode::text);
 }
 
 pub(crate) const V1: u32 = 1;
@@ -127,6 +209,36 @@ fn packet_type(header: &[u8], range: Range<usize>) -> Value<'_> {
         _ => return decode::bytes(header, range),
     };
     text.into()
+}
+
+/// A number whose first two bits say how long it is.
+fn number(data: &[u8], range: Range<usize>) -> Value<'_> {
+    match varint(&data[..range.end], &mut { range.start }) {
+        Some(number) => number.into(),
+        None => decode::bytes(data, range),
+    }
+}
+
+fn stream_type(data: &[u8], range: Range<usize>) -> Value<'_> {
+    let id = varint(&data[..range.end], &mut { range.start }).unwrap_or_default();
+    let text = match id & 3 {
+        0 => "client, both ways",
+        1 => "server, both ways",
+        2 => "client, one way",
+        _ => "server, one way",
+    };
+    text.into()
+}
+
+/// Whether only the side that opened a stream sends in it, by its number.
+pub fn is_one_way(stream: u64) -> bool {
+    stream & 2 != 0
+}
+
+/// Writes a number the way QUIC does, always as long.
+#[cfg(feature = "decrypt")]
+fn stream_number(number: u64) -> [u8; 8] {
+    (number | 3 << 62).to_be_bytes()
 }
 
 /// Reads a number whose first two bits say how long it is.
@@ -219,8 +331,46 @@ impl Header {
 }
 
 /// Dissects QUIC. Bound to UDP port 443, and found by its first bytes on others.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Quic;
+#[derive(Clone, Default)]
+pub struct Quic {
+    #[cfg(feature = "decrypt")]
+    keys: Option<Arc<dyn KeySource>>,
+}
+
+impl Quic {
+    /// Reads only what takes no secrets.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Decrypts the connections whose secrets `keys` has, such as a
+    /// [`KeyLog`](crate::keys::KeyLog), which can be the same as for
+    /// [TLS](crate::tls::Tls::with_keys). Register it in place of the usual one.
+    ///
+    /// Then there are events about the rest of the handshake, such as
+    /// [`CERTIFICATE`](crate::tls::CERTIFICATE), and about streams, such as
+    /// [`STREAM_DATA`]. Only what is of use for the registered ones is decrypted.
+    ///
+    /// The start of the connection must have been seen. Secrets can come a little later than
+    /// what they are for: the first packets of each side are kept, within
+    /// [limits](mola_core::ConnectionLimits::stream_buffer). If they are missing after that,
+    /// the connection is not read. The same limit goes for what waits in a stream for
+    /// missing bytes; beyond it, the rest of what that side sends in the stream is
+    /// [left out](STREAM_LOST).
+    /// What a client sends early, before the server answers, is not read.
+    #[cfg(feature = "decrypt")]
+    pub fn with_keys(keys: impl KeySource + 'static) -> Self {
+        Self {
+            keys: Some(Arc::new(keys)),
+        }
+    }
+}
+
+impl std::fmt::Debug for Quic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Quic").finish_non_exhaustive()
+    }
+}
 
 impl StreamProtocol for Quic {
     fn protocol(&self) -> ProtocolId {
@@ -238,6 +388,11 @@ impl StreamProtocol for Quic {
     #[cfg(feature = "decrypt")]
     fn shared_events(&self) -> &'static [EventId] {
         SHARED
+    }
+
+    #[cfg(feature = "decrypt")]
+    fn has_inner(&self) -> bool {
+        true
     }
 
     fn datagrams(&self) -> bool {
@@ -258,13 +413,22 @@ impl StreamProtocol for Quic {
     }
 
     fn open(&self) -> Box<dyn StreamDissector> {
-        Box::new(Conversation::default())
+        Box::new(Conversation {
+            #[cfg(feature = "decrypt")]
+            session: session::Session::new(self.keys.clone()),
+            ..Conversation::default()
+        })
     }
 
     fn parse_fields(&self, event: EventId, data: &[u8], list: &mut FieldList<'_>) {
         #[cfg(feature = "decrypt")]
         if event.protocol() == tls::TLS {
             return tls::Tls::new().parse_fields(event, data, list);
+        }
+        #[cfg(feature = "decrypt")]
+        if EVENTS[3..].contains(&event) {
+            let _ = frame_fields(event, data, list);
+            return;
         }
         let Some(first) = data.first() else {
             return;
@@ -293,6 +457,39 @@ impl StreamProtocol for Quic {
     }
 }
 
+/// The fields of events about frames and streams.
+#[cfg(feature = "decrypt")]
+fn frame_fields(event: EventId, data: &[u8], list: &mut FieldList<'_>) -> Option<()> {
+    let mut at = 0;
+    let mut next = || {
+        let start = at;
+        let number = varint(data, &mut at)?;
+        Some((number, start..at))
+    };
+    if event == CLOSE {
+        if next()?.0 == frame::CLOSE {
+            list.add(ERROR_CODE, next()?.1);
+            list.add(FRAME_TYPE, next()?.1);
+        } else {
+            list.add(APPLICATION_ERROR, next()?.1);
+        }
+        let (len, range) = next()?;
+        if len > 0 {
+            list.add(REASON, range.end..data.len());
+        }
+        return Some(());
+    }
+    if event == RESET || event == STOP_SENDING {
+        next()?;
+    }
+    let (_, stream) = next()?;
+    list.add(STREAM, stream.clone());
+    list.add(STREAM_TYPE, stream);
+    list.add(APPLICATION_ERROR, next()?.1);
+    list.add(FINAL_SIZE, next()?.1);
+    Some(())
+}
+
 /// What is known of a connection.
 #[derive(Debug, Default)]
 struct Conversation {
@@ -300,19 +497,21 @@ struct Conversation {
     begun: bool,
     /// How long the identifiers are that each side chooses.
     ids: [Option<u8>; 2],
-    /// Follows the first messages of the handshake.
+    /// Follows what is encrypted.
     #[cfg(feature = "decrypt")]
-    initial: initial::Initial,
+    session: session::Session,
 }
 
 impl Conversation {
     /// Whether nothing more of interest can come.
     fn is_over(&self, context: &StreamContext<'_>) -> bool {
         #[cfg(feature = "decrypt")]
-        if !self.initial.is_over(context) {
+        if !self.session.is_over() {
             return false;
         }
-        !EVENTS.iter().any(|event| context.wants(*event))
+        ![PACKET, VERSION_NEGOTIATION, RETRY]
+            .iter()
+            .any(|event| context.wants(*event))
     }
 
     /// Takes note of a packet with a long header.
@@ -332,7 +531,7 @@ impl Conversation {
             _ => context.event(PACKET, 0..header.len),
         }
         #[cfg(feature = "decrypt")]
-        self.initial.packet(at, header, data, context);
+        self.session.long(at, header, data, context);
         #[cfg(not(feature = "decrypt"))]
         let _ = data;
     }
@@ -376,7 +575,7 @@ impl StreamDissector for Conversation {
                 let id = self.ids[1 - at].map_or(0, usize::from);
                 context.event(PACKET, 0..data.len().min(1 + id));
                 #[cfg(feature = "decrypt")]
-                self.initial.beyond(at, context);
+                self.session.short(at, 1 + id, data, context);
                 data.len()
             }
         };
@@ -384,129 +583,5 @@ impl StreamDissector for Conversation {
             context.stop();
         }
         Ok(end)
-    }
-}
-
-#[cfg(all(test, feature = "decrypt"))]
-mod tests {
-    use mola_core::{LinkType, Mola, Packet};
-
-    use super::*;
-
-    /// A client's first packet, with these frames.
-    fn packet(version: u32, number: u8, frames: &[u8]) -> Vec<u8> {
-        let id = [1, 2, 3, 4, 5, 6, 7, 8];
-        let first = if version == V2 { 0xd0 } else { 0xc0 };
-        let mut header = vec![first];
-        header.extend(version.to_be_bytes());
-        header.push(8);
-        header.extend(id);
-        // No identifier of its own, and no token.
-        header.extend([0, 0]);
-        header.extend((0x4000 | (1 + frames.len() + 16) as u16).to_be_bytes());
-        header.push(number);
-        keys::PacketKeys::initial(version, &id).unwrap()[0].seal(&header, frames)
-    }
-
-    fn crypto(offset: u16, data: &[u8]) -> Vec<u8> {
-        let mut frame = vec![6];
-        frame.extend((0x4000 | offset).to_be_bytes());
-        frame.extend((0x4000 | data.len() as u16).to_be_bytes());
-        frame.extend(data);
-        frame
-    }
-
-    fn hello(name: &str) -> Vec<u8> {
-        let len = name.len() as u8;
-        let mut body = vec![3, 3];
-        body.extend([7; 32]);
-        body.extend([0, 0, 2, 0x13, 1, 1, 0]);
-        body.extend([0, len + 9, 0, 0, 0, len + 5, 0, len + 3, 0, 0, len]);
-        body.extend(name.as_bytes());
-        [&[1, 0, 0, body.len() as u8], &body[..]].concat()
-    }
-
-    /// The names that these datagrams ask for, each with the packet's type.
-    fn names(datagrams: &[Vec<u8>]) -> Vec<String> {
-        let mut mola = Mola::new(crate::registry())
-            .on(PACKET, |log: &mut Vec<String>, packet| {
-                log.extend(packet.value(PACKET_TYPE).map(|kind| kind.to_string()));
-            })
-            .on(tls::CLIENT_HELLO, |log, hello| {
-                assert!(hello.path().contains(QUIC));
-                log.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
-            })
-            .build(Vec::new())
-            .unwrap();
-        for datagram in datagrams {
-            let len = datagram.len() as u16;
-            let mut data = vec![0x45, 0];
-            data.extend((28 + len).to_be_bytes());
-            data.extend([0, 1, 0x40, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2]);
-            data.extend([0x9c, 0x40, 1, 0xbb]);
-            data.extend((8 + len).to_be_bytes());
-            data.extend([0, 0]);
-            data.extend(datagram);
-            mola.process(&Packet {
-                number: 0,
-                timestamp: None,
-                link_type: LinkType::IPV4,
-                interface: 0,
-                original_len: data.len() as u32,
-                data: &data,
-            });
-        }
-        mola.finish()
-    }
-
-    #[test]
-    fn both_versions() {
-        for version in [V1, V2] {
-            let first = packet(version, 0, &crypto(0, &hello("a.example")));
-            assert_eq!(names(&[first]), ["initial", "a.example"]);
-        }
-    }
-
-    #[test]
-    fn pieces() {
-        let hello = hello("b.example");
-        let (start, end) = hello.split_at(50);
-        // An acknowledgment, the end, a ping, and some padding.
-        let mut frames = vec![2, 5, 0, 1, 1, 0, 0];
-        frames.extend(crypto(50, end));
-        frames.extend([1, 0, 0, 0]);
-        let end = packet(V1, 1, &frames);
-        let start = packet(V1, 0, &crypto(0, start));
-        for order in [[&start, &end], [&end, &start]] {
-            let separate = order.map(Clone::clone);
-            assert_eq!(names(&separate), ["initial", "initial", "b.example"]);
-            // Both in one datagram, which zeros fill.
-            let together = [&order.map(Clone::clone).concat()[..], &[0; 30]].concat();
-            assert_eq!(names(&[together]), ["initial", "initial", "b.example"]);
-        }
-    }
-
-    #[test]
-    fn nonsense() {
-        // Frames that are cut short, or claim more than there is.
-        let huge = [0xff; 8];
-        for frames in [
-            [&[6], &huge[..], &huge[..]].concat(),
-            [&[2, 0, 0], &huge[..], &[0; 40]].concat(),
-            [&[6, 0], &huge[..], &[0; 40]].concat(),
-            [&[6], &huge[..], &[4, 1, 0, 0, 0], &[0; 40]].concat(),
-            vec![0x1c; 40],
-            crypto(0, &[0xff; 40]),
-        ] {
-            let after = packet(V1, 1, &crypto(0, &hello("c.example")));
-            let found = names(&[packet(V1, 0, &frames), after]);
-            assert_eq!(found[..2], ["initial", "initial"]);
-        }
-        // More than any hello takes.
-        let mut far = packet(V1, 0, &crypto(16000, &[0; 900]));
-        assert_eq!(names(&[far.clone()]), ["initial"]);
-        // Damaged.
-        *far.last_mut().unwrap() ^= 1;
-        assert_eq!(names(&[far]), ["initial"]);
     }
 }

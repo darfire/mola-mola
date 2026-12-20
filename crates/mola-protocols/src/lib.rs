@@ -146,7 +146,7 @@ pub fn registry() -> Registry {
         .bind(dhcpv6::relayed(), dhcpv6::DHCPV6)
         .register_stream(tls::Tls::new())
         .bind(tcp::service(443), tls::TLS)
-        .register_stream(quic::Quic)
+        .register_stream(quic::Quic::new())
         .bind(udp::service(443), quic::QUIC)
         .register_stream(http::Http)
         .bind(tcp::service(80), http::HTTP)

@@ -972,3 +972,25 @@ pub(crate) const QUIC_VERSIONS: Names = Names::new(&[
     (0xff00_0020, "QUIC draft 32"),
     (0xff00_0022, "QUIC draft 34"),
 ]);
+
+/// Why QUIC closes connections.
+pub(crate) const QUIC_ERRORS: Names = Names::new(&[
+    (0x00, "no error"),
+    (0x01, "internal error"),
+    (0x02, "connection refused"),
+    (0x03, "flow control error"),
+    (0x04, "stream limit error"),
+    (0x05, "stream state error"),
+    (0x06, "final size error"),
+    (0x07, "frame encoding error"),
+    (0x08, "transport parameter error"),
+    (0x09, "connection ID limit error"),
+    (0x0a, "protocol violation"),
+    (0x0b, "invalid token"),
+    (0x0c, "application error"),
+    (0x0d, "crypto buffer exceeded"),
+    (0x0e, "key update error"),
+    (0x0f, "AEAD limit reached"),
+    (0x10, "no viable path"),
+    (0x11, "version negotiation error"),
+]);

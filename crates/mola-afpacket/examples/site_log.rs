@@ -17,7 +17,7 @@
 //! A program may write a key only after the packets that it is for have come in. So
 //! packets wait here for a moment before they are read.
 //!
-//! HTTP/3 comes over QUIC, whose certificates cannot be read yet. With Encrypted Client Hello, the name
+//! This goes for HTTP/3 too, which comes over QUIC. With Encrypted Client Hello, the name
 //! is a stand-in, such as that of a hosting company.
 
 #[cfg(target_os = "linux")]
@@ -35,6 +35,7 @@ mod linux {
     use std::collections::{HashMap, VecDeque};
     use std::error::Error;
     use std::process::ExitCode;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use mola_afpacket::{AfPacket, Settings};
@@ -161,7 +162,9 @@ mod linux {
 
     fn logger(keys: KeyLog) -> Result<Parallel<Log>, BuildError> {
         let mut registry = registry();
-        registry.register_stream(tls::Tls::with_keys(keys));
+        let keys = Arc::new(keys);
+        registry.register_stream(tls::Tls::with_keys(Arc::clone(&keys)));
+        registry.register_stream(quic::Quic::with_keys(keys));
         Mola::new(registry)
             .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
                 if let Some(id) = hello.connection_id() {
@@ -180,13 +183,13 @@ mod linux {
                     let name = version.value_name().map(str::to_owned);
                     site.version = name.unwrap_or_else(|| version.value().to_string());
                 }
-                if hello.path().contains(quic::QUIC) {
-                    no_certificate(log, hello, "over QUIC");
-                }
             })
             .on(tls::CERTIFICATE, certificate)
             // Without a certificate before that, they go on from an earlier connection.
             .on(tls::DECRYPTED, |log, event| {
+                no_certificate(log, event, "resumed");
+            })
+            .on(quic::STREAM_START, |log, event| {
                 no_certificate(log, event, "resumed");
             })
             .on(tls::KEYS_MISSING, |log, event| {
