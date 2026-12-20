@@ -25,6 +25,19 @@ pub enum Origin<'a> {
         /// Where they were in that side's stream.
         place: Range<u64>,
     },
+    /// As for [`Stream`](Self::Stream), but in a stream that a protocol made from what
+    /// it carries, for example by decrypting it. Places count from that stream's own
+    /// start.
+    Inner {
+        /// The protocol that made the stream.
+        protocol: ProtocolId,
+        /// How many streams it is inside of: 1 if just the connection's own.
+        level: usize,
+        /// Which side sent them.
+        direction: crate::Direction,
+        /// Where they were in that side's inner stream.
+        place: Range<u64>,
+    },
 }
 
 impl Origin<'_> {
@@ -34,6 +47,17 @@ impl Origin<'_> {
             Self::Packet => Origin::Packet,
             Self::Reassembled(pieces) => Origin::Reassembled(Cow::Owned(pieces.into_owned())),
             Self::Stream { direction, place } => Origin::Stream { direction, place },
+            Self::Inner {
+                protocol,
+                level,
+                direction,
+                place,
+            } => Origin::Inner {
+                protocol,
+                level,
+                direction,
+                place,
+            },
         }
     }
 }

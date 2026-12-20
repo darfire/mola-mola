@@ -9,12 +9,17 @@ use std::sync::Arc;
 use crate::memory::{ALLOCATION, Pool};
 use crate::streams::StreamOut;
 use crate::{
-    Direction, EventId, MAX_LAYERS, Probe, ReadAs, Resync, StreamContext, StreamDissector,
-    StreamProtocol,
+    Direction, EventId, MAX_LAYERS, Probe, ProtocolId, ReadAs, Resync, StreamContext,
+    StreamDissector, StreamProtocol,
 };
 
 /// A stream protocol, and the events that are wanted from it.
-pub(crate) type Wanted = (Arc<dyn StreamProtocol>, Vec<EventId>);
+pub(crate) struct Wanted {
+    pub protocol: Arc<dyn StreamProtocol>,
+    pub events: Vec<EventId>,
+    /// Whether to follow it at all, which can have other reasons.
+    pub follow: bool,
+}
 
 /// The registered stream protocols, and which of their events are wanted.
 #[derive(Clone)]
@@ -24,15 +29,26 @@ pub(crate) struct Protocols {
     any: bool,
     /// Whether the application wants the streams themselves.
     raw: bool,
+    /// Whether it wants those inside.
+    inner: bool,
 }
 
 impl Protocols {
-    pub fn new(list: Vec<Wanted>, raw: bool, unrecognized: bool) -> Self {
+    pub fn new(list: Vec<Wanted>, raw: bool, unrecognized: bool, inner: bool) -> Self {
         Self {
-            any: unrecognized || list.iter().any(|(_, events)| !events.is_empty()),
+            any: unrecognized || list.iter().any(|one| one.follow),
             list: list.into(),
             raw,
+            inner,
         }
+    }
+
+    pub fn get(&self, index: usize) -> &dyn StreamProtocol {
+        &*self.list[index].protocol
+    }
+
+    pub fn wanted(&self, index: usize) -> &[EventId] {
+        &self.list[index].events
     }
 
     /// Whether to look for messages at all.
@@ -43,18 +59,32 @@ impl Protocols {
 
 impl fmt::Debug for Protocols {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let names = self.list.iter().map(|(p, events)| (p.protocol(), events));
+        let names = self.list.iter().map(|p| (p.protocol.protocol(), &p.events));
         f.debug_map().entries(names).finish()
     }
 }
 
 /// What following a stream finds.
-pub(crate) enum Message<'a> {
+pub(crate) struct Message<'a> {
+    pub direction: Direction,
+    /// Which stream it is in, if not the connection's own.
+    pub inside: Option<Inside>,
+    pub what: Told<'a>,
+}
+
+/// A stream that a protocol made.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Inside {
+    pub protocol: ProtocolId,
+    /// How many streams it is inside of.
+    pub level: usize,
+}
+
+pub(crate) enum Told<'a> {
     /// An event that a stream dissector reported.
     Event {
         protocol: &'a dyn StreamProtocol,
         event: EventId,
-        direction: Direction,
         /// Where it is in that side's stream.
         place: Range<u64>,
         bytes: &'a [u8],
@@ -62,11 +92,9 @@ pub(crate) enum Message<'a> {
         choice: &'a Cell<Option<ReadAs>>,
     },
     /// The first bytes of a stream that cannot be read as was asked.
-    Unrecognized {
-        direction: Direction,
-        offset: u64,
-        bytes: &'a [u8],
-    },
+    Unrecognized { offset: u64, bytes: &'a [u8] },
+    /// The next bytes of a stream that a protocol made.
+    Inner { offset: u64, bytes: &'a [u8] },
 }
 
 /// Memory for unfinished messages, shared by every connection of a worker.
@@ -77,6 +105,10 @@ pub(crate) struct Room {
     pub per_direction: usize,
     /// How many streams each protocol gave up on, by its place in the list.
     pub errors: Vec<u64>,
+    /// What a dissector just made for its inner stream, and whether that ends. Passed
+    /// on at once, so one is enough.
+    pub made: Vec<u8>,
+    pub made_end: bool,
 }
 
 impl Room {
@@ -160,7 +192,11 @@ impl How {
         let ReadAs::Protocol(id) = choice else {
             return Self::Guess;
         };
-        match protocols.list.iter().position(|(p, _)| p.protocol() == id) {
+        match protocols
+            .list
+            .iter()
+            .position(|p| p.protocol.protocol() == id)
+        {
             Some(index) => Self::Known(index as u32),
             None => Self::Missing,
         }
@@ -186,6 +222,128 @@ pub(crate) struct Conversation {
     sides: [Side; 2],
     /// How many protocols came before in this connection.
     depth: u8,
+    inner: Option<Box<Inner>>,
+}
+
+/// A stream that a dissector makes from what it reads, and who follows that.
+pub(crate) struct Inner {
+    protocol: ProtocolId,
+    follower: Follower,
+    /// How much each side sent.
+    at: [u64; 2],
+    /// Sides that nothing more comes from.
+    over: [bool; 2],
+}
+
+/// What one takes, if it is followed.
+const INNER: usize = size_of::<Inner>() + ALLOCATION + FOLLOWING;
+
+/// The largest buffer that is kept for what dissectors make.
+const MAX_MADE: usize = 32 << 10;
+
+impl Inner {
+    pub fn wants(&self, protocols: &Protocols, direction: Direction) -> bool {
+        !self.over[index(direction)] && (protocols.inner || self.follower.reads(direction))
+    }
+
+    /// Takes in the next bytes of one side, and perhaps its end.
+    fn take(
+        &mut self,
+        protocols: &Protocols,
+        direction: Direction,
+        bytes: &[u8],
+        end: bool,
+        room: &mut Room,
+        out: &mut dyn FnMut(Message<'_>),
+    ) {
+        let side = index(direction);
+        if self.over[side] {
+            return;
+        }
+        let protocol = self.protocol;
+        // Comes from the innermost one first, and passes those around it.
+        let out = &mut |mut message: Message<'_>| {
+            message.inside = Some(match message.inside {
+                None => Inside { protocol, level: 1 },
+                Some(Inside { protocol, level }) => Inside {
+                    protocol,
+                    level: level + 1,
+                },
+            });
+            out(message);
+        };
+        let offset = self.at[side];
+        self.at[side] += bytes.len() as u64;
+        if !bytes.is_empty() {
+            if protocols.inner {
+                out(Message {
+                    direction,
+                    inside: None,
+                    what: Told::Inner { offset, bytes },
+                });
+            }
+            let data = StreamOut::Data {
+                direction,
+                offset,
+                bytes,
+            };
+            self.follower.take(protocols, data, room, out);
+        }
+        if end {
+            self.over[side] = true;
+            let end = StreamOut::End {
+                direction,
+                offset: self.at[side],
+            };
+            self.follower.take(protocols, end, room, out);
+        }
+    }
+
+    /// Gives up on one side.
+    fn lose(&mut self, direction: Direction, room: &mut Room) {
+        self.over[index(direction)] = true;
+        self.follower.lose(direction, room);
+    }
+}
+
+impl StreamContext<'_> {
+    pub(crate) fn start_inner(&mut self, choice: Option<ReadAs>) {
+        if choice.is_none() && !self.protocols.inner
+            || usize::from(self.depth) + 1 >= MAX_LAYERS
+            || !self.room.pool.fits(INNER)
+        {
+            return;
+        }
+        self.room.pool.add(INNER);
+        let start = |choice| Start {
+            how: How::asked(self.protocols, choice),
+            depth: self.depth + 1,
+            done: [false; 2],
+        };
+        *self.inner = Some(Box::new(Inner {
+            protocol: self.protocols.get(self.index).protocol(),
+            follower: choice.map_or(Follower::Done, |choice| Follower::Undecided(start(choice))),
+            at: [0; 2],
+            over: [false; 2],
+        }));
+    }
+
+    /// Passes on what the dissector made for its inner stream, if that is `good`.
+    fn pass_on_made(&mut self, good: bool) {
+        if self.room.made.is_empty() && !self.room.made_end {
+            return;
+        }
+        // Streams inside use the same place.
+        let mut made = std::mem::take(&mut self.room.made);
+        let end = std::mem::take(&mut self.room.made_end);
+        if let (Some(inner), true) = (&mut *self.inner, good) {
+            let direction = self.direction;
+            inner.take(self.protocols, direction, &made, end, self.room, self.out);
+        }
+        made.clear();
+        made.shrink_to(MAX_MADE);
+        self.room.made = made;
+    }
 }
 
 impl fmt::Debug for Conversation {
@@ -248,12 +406,35 @@ impl Follower {
 
     /// Whether anybody wants the bytes that this side sends.
     pub fn wants(&self, protocols: &Protocols, direction: Direction) -> bool {
-        protocols.raw
-            || match self {
-                Self::Undecided(_) => protocols.any,
-                Self::Following(conversation) => !conversation.sides[index(direction)].done,
-                Self::Done => false,
+        protocols.raw || protocols.any && self.reads(direction)
+    }
+
+    /// Whether it reads the bytes that this side sends.
+    fn reads(&self, direction: Direction) -> bool {
+        match self {
+            Self::Undecided(start) => !start.done[index(direction)],
+            Self::Following(conversation) => !conversation.sides[index(direction)].done,
+            Self::Done => false,
+        }
+    }
+
+    /// Stops reading what one side sends.
+    fn lose(&mut self, direction: Direction, room: &mut Room) {
+        match self {
+            Self::Undecided(start) => start.done[index(direction)] = true,
+            Self::Following(conversation) => {
+                let side = &mut conversation.sides[index(direction)];
+                side.clear(room);
+                side.done = true;
+                if let Some(inner) = &mut conversation.inner {
+                    inner.lose(direction, room);
+                }
+                if conversation.sides.iter().all(|side| side.done) {
+                    self.finish(room);
+                }
             }
+            Self::Done => {}
+        }
     }
 
     /// Takes in what a stream's reassembly found.
@@ -330,23 +511,27 @@ impl Follower {
         {
             let chosen = choose(protocols, start.how, bytes);
             if matches!((chosen, start.how), (None, How::Guess | How::Missing)) {
-                out(Message::Unrecognized {
+                out(Message {
                     direction: *direction,
-                    offset: *offset,
-                    bytes,
+                    inside: None,
+                    what: Told::Unrecognized {
+                        offset: *offset,
+                        bytes,
+                    },
                 });
             }
             // Perhaps nobody wants its events.
-            let chosen = chosen.filter(|index| !protocols.list[*index].1.is_empty());
+            let chosen = chosen.filter(|index| protocols.list[*index].follow);
             *self = match chosen {
                 Some(index) => Self::Following(Box::new(Conversation {
                     index,
-                    dissector: protocols.list[index].0.open(),
+                    dissector: protocols.get(index).open(),
                     sides: start.done.map(|done| Side {
                         done,
                         ..Side::default()
                     }),
                     depth: start.depth,
+                    inner: None,
                 })),
                 None => Self::Done,
             };
@@ -370,6 +555,10 @@ impl Follower {
             for side in &mut conversation.sides {
                 side.clear(room);
             }
+            if let Some(mut inner) = conversation.inner.take() {
+                inner.follower.finish(room);
+                room.pool.remove(INNER);
+            }
         }
         *self = Self::Done;
     }
@@ -385,10 +574,10 @@ fn choose(protocols: &Protocols, how: How, bytes: &[u8]) -> Option<usize> {
     };
     let mut best = (Probe::No, None);
     for index in 0..protocols.list.len() {
-        if !all && protocols.list[index].1.is_empty() {
+        if !all && !protocols.list[index].follow {
             continue;
         }
-        let probe = protocols.list[index].0.probe(bytes);
+        let probe = protocols.get(index).probe(bytes);
         if probe > best.0 {
             best = (probe, Some(index));
         }
@@ -404,7 +593,6 @@ impl Conversation {
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
     ) -> Then {
-        let (protocol, wanted) = &protocols.list[self.index];
         let (StreamOut::Data { direction, .. }
         | StreamOut::Gap { direction, .. }
         | StreamOut::End { direction, .. }) = found
@@ -422,16 +610,6 @@ impl Conversation {
         let go_on = |yes| if yes { Then::GoOn } else { Then::Stop };
         let (mut stopped, mut turned) = (false, None);
         let choice = Cell::new(None);
-        let mut emit = |event, direction, bytes: &[u8], place| {
-            out(Message::Event {
-                protocol: &**protocol,
-                event,
-                direction,
-                place,
-                bytes,
-                choice: &choice,
-            });
-        };
         let (offset, bytes) = match found {
             StreamOut::Data { offset, bytes, .. } => {
                 side.end = offset + bytes.len() as u64;
@@ -448,21 +626,25 @@ impl Conversation {
                 let lost = side.left.len() as u64 + len - skipped;
                 side.clear(room);
                 side.done = self.dissector.gap(direction, lost) == Resync::GiveUp;
+                if let Some(inner) = &mut self.inner {
+                    inner.lose(direction, room);
+                }
                 return go_on(self.sides.iter().any(|side| !side.done));
             }
             StreamOut::End { offset, .. } => (offset, &[][..]),
             _ => return Then::GoOn,
         };
         let mut context = StreamContext {
-            declared: protocol.events(),
-            wanted,
+            protocols,
             direction,
             offset,
             data: &[],
             kept: &mut side.kept,
             other_kept: &mut other.kept,
             room,
-            emit: &mut emit,
+            out: &mut *out,
+            inner: &mut self.inner,
+            depth: self.depth,
             index: self.index,
             stopped: &mut stopped,
             choice: &choice,
@@ -470,6 +652,8 @@ impl Conversation {
         };
         if matches!(found, StreamOut::End { .. }) {
             self.dissector.end(&mut context);
+            context.end_inner();
+            context.pass_on_made(true);
             side.clear(room);
             side.done = true;
             return go_on(!stopped && self.sides.iter().any(|side| !side.done));
@@ -523,21 +707,24 @@ fn read(
     let mut at = 0;
     while at < bytes.len() {
         let mut context = StreamContext {
-            declared: context.declared,
-            wanted: context.wanted,
+            protocols: context.protocols,
             direction: context.direction,
             offset: offset + at as u64,
             data: &bytes[at..],
             kept: context.kept,
             other_kept: context.other_kept,
             room: context.room,
-            emit: context.emit,
+            out: &mut *context.out,
+            inner: context.inner,
+            depth: context.depth,
             index: context.index,
             stopped: context.stopped,
             choice: context.choice,
             turned: context.turned,
         };
-        let used = dissector.data(&bytes[at..], &mut context).ok()?;
+        let used = dissector.data(&bytes[at..], &mut context);
+        context.pass_on_made(used.is_ok());
+        let used = used.ok()?;
         at = at.saturating_add(used);
         if used == 0 || *context.stopped {
             break;

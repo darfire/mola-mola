@@ -104,6 +104,8 @@ impl<T> Notice<'_, T> {
     /// - [`CONNECTION_START`], where it goes before the connection's port.
     /// - Events of protocols that make way for another one, such as a proxy's tunnel.
     ///   What comes next is left alone if no callback asks for it.
+    /// - Events of protocols that carry another one in a form of their own, such as
+    ///   encrypted. This is then about what is inside.
     ///
     /// The other protocol's events then happen as usual, for the same connection, if
     /// they are registered. [`STREAM_UNRECOGNIZED`] happens if there is no
@@ -232,6 +234,7 @@ pub struct Callbacks<S> {
     pub(crate) stream_out_of_order: Vec<Callback<S, global::OnStreamOutOfOrder>>,
     pub(crate) stream_conflict: Vec<Callback<S, global::OnStreamConflict>>,
     pub(crate) stream_unrecognized: Vec<Callback<S, global::OnStreamUnrecognized>>,
+    pub(crate) inner_data: Vec<Callback<S, global::OnInnerData>>,
     pub(crate) panicked: Vec<Callback<S, global::OnPanicked>>,
 }
 
@@ -253,6 +256,7 @@ impl<S> Default for Callbacks<S> {
             stream_out_of_order: Vec::new(),
             stream_conflict: Vec::new(),
             stream_unrecognized: Vec::new(),
+            inner_data: Vec::new(),
             panicked: Vec::new(),
         }
     }
@@ -279,6 +283,7 @@ impl<S> Callbacks<S> {
         all(&mut self.stream_out_of_order);
         all(&mut self.stream_conflict);
         all(&mut self.stream_unrecognized);
+        all(&mut self.inner_data);
         all(&mut self.panicked);
     }
 }
@@ -395,6 +400,12 @@ pub mod global {
         /// first bytes that could not be read. Does not happen for other connections
         /// whose protocol is unknown.
         STREAM_UNRECOGNIZED = OnStreamUnrecognized => Notice<'a, StreamData<'a>>, stream_unrecognized;
+        /// Happens for the next bytes of a stream that a protocol made from what it
+        /// carries, for example by decrypting it. Their offset counts from the start of
+        /// that stream, and [`Notice::origin`] says which protocol made it. Nothing has
+        /// to ask for them with [`Notice::read_as`]. The connection's own bytes are in
+        /// [`STREAM_DATA`].
+        INNER_DATA = OnInnerData => Notice<'a, StreamData<'a>>, inner_data;
         /// Happens when a callback or a dissector panicked. Registering it keeps the
         /// panic from ending the run; without it, panics go on as usual.
         ///
@@ -416,7 +427,7 @@ pub mod global {
 }
 
 pub use global::{
-    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, PACKET, PANICKED,
+    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, INNER_DATA, PACKET, PANICKED,
     STREAM_CONFLICT, STREAM_DATA, STREAM_END, STREAM_GAP, STREAM_OUT_OF_ORDER,
     STREAM_RETRANSMISSION, STREAM_UNRECOGNIZED, UNDISSECTED,
 };

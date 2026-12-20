@@ -45,9 +45,9 @@ pub use event::{
 };
 pub use events::{
     CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, DISCARDED, EventType,
-    Notice, OnLayer, PACKET, PANICKED, ProtocolEvent, STREAM_CONFLICT, STREAM_DATA, STREAM_END,
-    STREAM_GAP, STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, STREAM_UNRECOGNIZED, UNDISSECTED,
-    Undissected, global,
+    INNER_DATA, Notice, OnLayer, PACKET, PANICKED, ProtocolEvent, STREAM_CONFLICT, STREAM_DATA,
+    STREAM_END, STREAM_GAP, STREAM_OUT_OF_ORDER, STREAM_RETRANSMISSION, STREAM_UNRECOGNIZED,
+    UNDISSECTED, Undissected, global,
 };
 pub use filter::Filter;
 pub use id::{EventId, FieldId, Names, ProtocolId};

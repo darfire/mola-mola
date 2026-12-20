@@ -339,6 +339,8 @@ impl Tracker {
                 held: 0,
                 per_direction: limits.stream_buffer,
                 errors: Vec::new(),
+                made: Vec::new(),
+                made_end: false,
             },
         }
     }

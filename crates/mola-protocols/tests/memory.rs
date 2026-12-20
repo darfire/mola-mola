@@ -13,6 +13,9 @@ use mola_core::{
 };
 use mola_protocols::{flow_keys, http, registry};
 
+#[path = "common/veil.rs"]
+mod veil;
+
 struct Counting;
 
 static NOW: AtomicUsize = AtomicUsize::new(0);
@@ -74,7 +77,14 @@ const MORE: u16 = 0x2000;
 /// Some hostile traffic, packet by packet.
 type Flood = fn(u64) -> Vec<u8>;
 
-const FLOODS: [(&str, Flood); 10] = [
+/// The same as a segment to another port.
+fn veiled(connection: u64, data: &[u8]) -> Vec<u8> {
+    let mut packet = segment(connection, 1, ACK, data);
+    packet[22..24].copy_from_slice(&veil::PORT.to_be_bytes());
+    packet
+}
+
+const FLOODS: [(&str, Flood); 11] = [
     ("connections", |i| segment(i, 1, SYN, b"")),
     ("of two kinds", |i| match i / 5000 % 2 {
         0 => segment(i, 1, SYN, b""),
@@ -98,6 +108,10 @@ const FLOODS: [(&str, Flood); 10] = [
     }),
     ("half heads", |i| {
         segment(i, 1, ACK, b"GET /a-rather-long-path-that-does-not-end")
+    }),
+    ("half heads inside", |i| {
+        let head = veil::hide(b"GET /a-rather-long-path-that-does-not-end");
+        veiled(i, &[b"\x00o", &head[..]].concat())
     }),
     ("heads that grow", |i| {
         let (connection, n) = (i / 40, i % 40);
@@ -170,7 +184,10 @@ impl Capture for Source {
 }
 
 fn builder(limit: usize) -> Builder<()> {
-    Mola::new(registry())
+    let mut registry = registry();
+    veil::register(&mut registry);
+    Mola::new(registry)
+        .on(veil::OPENED, |_, opened| opened.read_as(http::HTTP))
         .on(CONNECTION_PACKET, |(), _| {})
         .on(STREAM_DATA, |_, _| {})
         .on(http::REQUEST, |_, _| {})

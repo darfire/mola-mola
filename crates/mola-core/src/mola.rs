@@ -11,17 +11,17 @@ use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::event::FieldSource;
 use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent};
 use crate::memory::{Memory, Shares};
-use crate::messages::{Message, Protocols};
+use crate::messages::{Inside, Message, Protocols, Told, Wanted};
 use crate::panics;
 use crate::plan::{Ahead, Needs, Plan};
 use crate::reassembly::{Arrival, Reassembler};
 use crate::registry::Entry;
 use crate::streams::StreamOut;
 use crate::{
-    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Discard, DissectError, EventId,
-    EventType, Field, Filter, FlowKey, Fragment, Keys, Layer, LayerContext, Next, Notice, Origin,
-    Packet, Parallel, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry,
-    Segment, Selector, Signal, Stats, StreamConflict, StreamData, StreamEnd, StreamGap,
+    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Direction, Discard, DissectError,
+    EventId, EventType, Field, Filter, FlowKey, Fragment, Keys, Layer, LayerContext, Next, Notice,
+    Origin, Packet, Parallel, Piece, ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats,
+    Registry, Segment, Selector, Signal, Stats, StreamConflict, StreamData, StreamEnd, StreamGap,
     StreamOutOfOrder, StreamRetransmission, Timestamp, Undissected, UndissectedReason,
 };
 
@@ -238,13 +238,14 @@ impl<S> Builder<S> {
             || !callbacks.stream_conflict.is_empty()
             || !callbacks.stream_end.is_empty();
         let unrecognized = !callbacks.stream_unrecognized.is_empty();
+        let inner = !callbacks.inner_data.is_empty();
         let needs = Needs {
             layers: callbacks.layer.iter().map(|(p, _)| *p).collect(),
             events: callbacks.protocol.iter().map(|(id, _)| *id).collect(),
             connections: !callbacks.connection_start.is_empty()
                 || !callbacks.connection_packet.is_empty()
                 || !callbacks.connection_end.is_empty(),
-            streams: streams || unrecognized,
+            streams: streams || unrecognized || inner,
             stop: self.stop_after,
             all: self.defragment
                 || !callbacks.undissected.is_empty()
@@ -278,10 +279,20 @@ impl<S> Builder<S> {
         let stream_protocols = self.registry.streams().iter().map(|dissector| {
             let declared = dissector.events().iter().copied();
             let wanted = declared.filter(|id| needs.events.contains(id));
-            (Arc::clone(dissector), wanted.collect())
+            let events: Vec<_> = wanted.collect();
+            Wanted {
+                follow: !events.is_empty() || inner && dissector.has_inner(),
+                protocol: Arc::clone(dissector),
+                events,
+            }
         });
         Ok(Setup {
-            stream_protocols: Protocols::new(stream_protocols.collect(), streams, unrecognized),
+            stream_protocols: Protocols::new(
+                stream_protocols.collect(),
+                streams,
+                unrecognized,
+                inner,
+            ),
             registry: self.registry,
             plan,
             callbacks,
@@ -1257,6 +1268,33 @@ impl<'a> Source<'a> {
     }
 }
 
+fn stream_data<'a>(
+    of: Connection<'_>,
+    direction: Direction,
+    offset: u64,
+    bytes: &'a [u8],
+) -> StreamData<'a> {
+    StreamData {
+        connection: of.id(),
+        direction,
+        offset,
+        bytes: Cow::Borrowed(bytes),
+    }
+}
+
+/// Where some bytes are: in a connection's own stream, or in one inside.
+fn in_stream(inside: Option<Inside>, direction: Direction, place: Range<u64>) -> Origin<'static> {
+    match inside {
+        None => Origin::Stream { direction, place },
+        Some(Inside { protocol, level }) => Origin::Inner {
+            protocol,
+            level,
+            direction,
+            place,
+        },
+    }
+}
+
 /// Passes on what happened to connections that are ending, one after another.
 fn end_connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: Out<'_>) {
     let ended = matches!(out, Out::Ended(..));
@@ -1395,31 +1433,49 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
         }
         Out::Message(
             of,
-            Message::Unrecognized {
+            Message {
                 direction,
-                offset,
-                bytes,
+                inside,
+                what: Told::Unrecognized { offset, bytes },
             },
         ) => {
             for callback in &callbacks.stream_unrecognized {
-                let what = StreamData {
-                    connection: of.id(),
-                    direction,
-                    offset,
-                    bytes: Cow::Borrowed(bytes),
-                };
-                callback.call(state, &mut at.notice(of, what));
+                let mut notice = at.notice(of, stream_data(of, direction, offset, bytes));
+                if inside.is_some() {
+                    let place = offset..offset + bytes.len() as u64;
+                    notice.origin = in_stream(inside, direction, place);
+                }
+                callback.call(state, &mut notice);
             }
         }
         Out::Message(
             of,
-            Message::Event {
-                protocol,
-                event,
+            Message {
                 direction,
-                place,
-                bytes,
-                choice,
+                inside,
+                what: Told::Inner { offset, bytes },
+            },
+        ) => {
+            for callback in &callbacks.inner_data {
+                let mut notice = at.notice(of, stream_data(of, direction, offset, bytes));
+                let place = offset..offset + bytes.len() as u64;
+                notice.origin = in_stream(inside, direction, place);
+                callback.call(state, &mut notice);
+            }
+        }
+        Out::Message(
+            of,
+            Message {
+                direction,
+                inside,
+                what:
+                    Told::Event {
+                        protocol,
+                        event,
+                        place,
+                        bytes,
+                        choice,
+                    },
             },
         ) => {
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| *of == event) {
@@ -1439,10 +1495,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
                         },
                     },
                 };
-                let origin = Origin::Stream {
-                    direction,
-                    place: place.clone(),
-                };
+                let origin = in_stream(inside, direction, place.clone());
                 callback.call(
                     state,
                     &mut Notice {
