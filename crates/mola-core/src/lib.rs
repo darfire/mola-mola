@@ -1,4 +1,5 @@
-//! The Mola-mola analysis engine: packets in, protocol events out.
+//! The Mola-mola analysis engine: packets in, protocol events out. Mola-mola stands
+//! for Minimal-Overhead Lazy Analysis, Many Observers Listening Along.
 //!
 //! This crate performs no I/O. Files, live capture and host applications all
 //! feed the same [`Mola`]. Its filter and the events that callbacks are registered
