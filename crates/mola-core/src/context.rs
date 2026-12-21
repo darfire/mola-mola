@@ -69,9 +69,10 @@ impl<C: Clone + Send + 'static> Context<C> {
     }
 
     /// Its parts, as the builder keeps them.
-    pub(crate) fn into_parts(self) -> (Source, Option<Vec<Stack>>, Callbacks<()>) {
+    /// Its parts, for context `index` of an engine.
+    pub(crate) fn into_parts(self, index: usize) -> (Source, Option<Vec<Stack>>, Callbacks<()>) {
         let source = Source {
-            ctx: Mutex::new(Box::new(Ctx::new(self.state))),
+            ctx: Mutex::new(Box::new(Ctx::of(self.state, Some(index)))),
             copy: copy::<C>,
         };
         (source, self.filter, self.callbacks)
@@ -140,5 +141,5 @@ fn copy<C: Clone + Send + 'static>(ctx: &dyn AnyCtx) -> Box<dyn AnyCtx> {
         .as_any()
         .downcast_ref::<Ctx<C>>()
         .expect("a source keeps its type");
-    Box::new(Ctx::new(ctx.state().clone()))
+    Box::new(ctx.copy())
 }

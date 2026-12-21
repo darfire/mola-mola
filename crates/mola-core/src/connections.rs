@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
-use crate::connection::{Connection, Facts, Pairs};
+use crate::connection::{Connection, Data, Facts, Pairs};
 use crate::hash::Seeded;
 use crate::memory::{ALLOCATION, Memory, Pool};
 use crate::messages::{FOLLOWING, Follower, Message, Protocols, Room};
@@ -486,6 +486,8 @@ impl Tracker {
         flow.idle = linger;
         self.count(reason);
         out(end_of(&id, &flow, reason));
+        // Nothing is reported about it any more.
+        flow.facts.data.clear();
         self.table.insert(id, flow);
         self.queue(id);
         done
@@ -519,6 +521,15 @@ impl Tracker {
             for stream in streams.iter_mut() {
                 stream.release(&mut self.buffers);
             }
+        }
+    }
+
+    /// As [`skip`](Self::skip), for the connection of number `id`, wherever it is.
+    #[cold]
+    pub fn skip_numbered(&mut self, id: ConnectionId, contexts: u64) {
+        let key = self.table.iter().find(|(_, flow)| flow.facts.id == id);
+        if let Some(key) = key.map(|(key, _)| *key) {
+            self.skip(&key, contexts);
         }
     }
 
@@ -646,6 +657,7 @@ impl Tracker {
                     bytes: [0; 2],
                     seen: 0,
                     done: 0,
+                    data: Data::default(),
                 },
                 serial: self.serial,
                 queued_at: None,

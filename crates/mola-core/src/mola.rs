@@ -186,7 +186,7 @@ impl<S> Builder<S> {
         context: Context<C>,
     ) -> (Self, ContextHandle<C>) {
         let index = self.contexts.len();
-        let (initial, filter, callbacks) = context.into_parts();
+        let (initial, filter, callbacks) = context.into_parts(index);
         self.contexts.push(initial);
         self.context_filters.push(filter);
         self.callbacks.add(callbacks, index);
@@ -581,14 +581,15 @@ impl<S> Live<S> {
     /// Applies what contexts said about connections they are done with. Returns
     /// the contexts that are done with `within`.
     #[cold]
-    fn apply_skips(&mut self, within: Option<Id>) -> u64 {
+    fn apply_skips(&mut self, within: Option<(Id, ConnectionId)>) -> u64 {
         let (state, tracker) = (&mut self.state, &mut self.tracker);
         let mut done = 0;
-        state.take_skips(|id, bit| {
-            tracker.skip(&id, bit);
-            if within == Some(id) {
+        state.take_skips(|id, bit| match within {
+            Some((key, number)) if number == id => {
+                tracker.skip(&key, bit);
                 done |= bit;
             }
+            _ => tracker.skip_numbered(id, bit),
         });
         done
     }
@@ -1258,8 +1259,7 @@ impl<S> Walk<'_, S> {
     /// Applies what contexts said about connections they are done with.
     fn apply_skips(&mut self) {
         if self.live.state.skipping {
-            let within = self.within.map(|(id, _)| id);
-            self.skipped |= self.live.apply_skips(within);
+            self.skipped |= self.live.apply_skips(self.within);
         }
     }
 
@@ -1329,7 +1329,7 @@ impl<S> Walk<'_, S> {
             }
             self.skipped |= done;
         }
-        let asked = self.within.map_or(0, |(id, _)| live.state.skips_of(&id));
+        let asked = self.within.map_or(0, |(_, id)| live.state.skips_of(id));
         let inside = self.accepted & !self.skipped & !asked;
         if events.is_empty() || inside == 0 {
             return;
@@ -1361,7 +1361,7 @@ impl<S> Walk<'_, S> {
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
                 callback.call(&mut live.state, &mut notice);
             }
-            let asked = self.within.map_or(0, |(id, _)| live.state.skips_of(&id));
+            let asked = self.within.map_or(0, |(_, id)| live.state.skips_of(id));
             live.state.active &= !asked;
             if live.state.active == 0 {
                 return;
@@ -1668,7 +1668,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_
     let to = match &out {
         Out::Ended(..) => facts.seen,
         Out::Connection(_, info, _) if info.started => contexts,
-        _ => contexts & !facts.done & !state.skips_of(of.key),
+        _ => contexts & !facts.done & !state.skips_of(facts.id),
     };
     if to == 0 {
         return;

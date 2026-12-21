@@ -5,12 +5,12 @@
 //! layers, and an [`OnStreamData`] if it provides streams.
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefMut};
 use std::fmt;
 use std::ops::{Deref, DerefMut, Range};
 
 use crate::connection::{Connection, Link};
-use crate::connections::Id;
+
 use crate::keys::Key;
 use crate::panics;
 use crate::{
@@ -194,16 +194,29 @@ type Function<S, E> =
 /// the state.
 pub struct Ctx<C> {
     state: C,
+    /// Which context it is of: 0 for the application's own, then one more than the
+    /// context's index.
+    owner: usize,
     /// Connections that the context is done with, since the engine last looked.
-    skips: Vec<Id>,
+    skips: Vec<ConnectionId>,
 }
 
 impl<C> Ctx<C> {
-    pub(crate) fn new(state: C) -> Self {
+    /// The application's own, with `None`, or that of context `index`.
+    pub(crate) fn of(state: C, index: Option<usize>) -> Self {
         Self {
             state,
+            owner: index.map_or(0, |index| index + 1),
             skips: Vec::new(),
         }
+    }
+
+    /// Another with a copy of the state, for a worker.
+    pub(crate) fn copy(&self) -> Self
+    where
+        C: Clone,
+    {
+        Self::of(self.state.clone(), self.owner.checked_sub(1))
     }
 
     pub(crate) fn into_state(self) -> C {
@@ -220,8 +233,9 @@ impl<C> Ctx<C> {
         &mut self.state
     }
 
-    /// Says that this context is done with `connection`. Once every context that saw
-    /// it is, that saves the work of following it.
+    /// Says that this context is done with a connection: `connection`, or the one
+    /// numbered so, such as a [`ConnectionId`] kept from an earlier event. Once every
+    /// context that saw it is, that saves the work of following it.
     ///
     /// From now on, nothing that it carries causes events for this context:
     /// neither its stream nor the layers inside, in this packet or later ones. Only
@@ -230,9 +244,27 @@ impl<C> Ctx<C> {
     /// contexts go on as before.
     ///
     /// Takes effect once the callbacks for the current event are done: the others for
-    /// it still run.
-    pub fn skip_connection(&mut self, connection: Connection<'_>) {
-        self.skips.push(*connection.key);
+    /// it still run. Has no effect on connections that ended or are not tracked.
+    /// Connections other than that of the current event take looking for.
+    pub fn skip_connection(&mut self, connection: impl Into<ConnectionId>) {
+        self.skips.push(connection.into());
+    }
+
+    /// What this context keeps about `connection`: one value of each type, made with
+    /// `T::default()` when first asked for. Other contexts keep their own.
+    ///
+    /// Dropped once [`CONNECTION_END`] callbacks are done with it, or at the end of
+    /// the run. Not counted in the memory limits.
+    ///
+    /// # Panics
+    ///
+    /// If what is kept about that connection, of any type or context, is still
+    /// borrowed: let the earlier one go first.
+    pub fn connection_data<'c, T: Default + Send + 'static>(
+        &self,
+        connection: Connection<'c>,
+    ) -> RefMut<'c, T> {
+        connection.facts.data.get(self.owner)
     }
 }
 
@@ -260,19 +292,19 @@ impl<C: fmt::Debug> fmt::Debug for Ctx<C> {
 
 /// The `Ctx` of a context, whatever its state.
 pub(crate) trait AnyCtx: Send {
-    fn skips(&mut self) -> &mut Vec<Id>;
-    fn queued(&self) -> &[Id];
+    fn skips(&mut self) -> &mut Vec<ConnectionId>;
+    fn queued(&self) -> &[ConnectionId];
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
 }
 
 impl<C: Send + 'static> AnyCtx for Ctx<C> {
-    fn skips(&mut self) -> &mut Vec<Id> {
+    fn skips(&mut self) -> &mut Vec<ConnectionId> {
         &mut self.skips
     }
 
-    fn queued(&self) -> &[Id] {
+    fn queued(&self) -> &[ConnectionId] {
         &self.skips
     }
 
@@ -306,7 +338,7 @@ pub(crate) struct States<S> {
 impl<S> States<S> {
     pub fn new(main: S, contexts: Vec<Slot>) -> Self {
         Self {
-            main: Ctx::new(main),
+            main: Ctx::of(main, None),
             contexts,
             active: u64::MAX,
             skipping: false,
@@ -315,16 +347,16 @@ impl<S> States<S> {
 
     /// The contexts that said they are done with this connection, since they were
     /// last taken.
-    pub fn skips_of(&self, id: &Id) -> u64 {
+    pub fn skips_of(&self, id: ConnectionId) -> u64 {
         if !self.skipping {
             return 0;
         }
         let mut bits = 0;
-        if self.main.skips.contains(id) {
+        if self.main.skips.contains(&id) {
             bits |= bit(None);
         }
         for (index, slot) in self.contexts.iter().enumerate() {
-            if slot.as_ref().is_some_and(|ctx| ctx.queued().contains(id)) {
+            if slot.as_ref().is_some_and(|ctx| ctx.queued().contains(&id)) {
                 bits |= bit(Some(index));
             }
         }
@@ -333,7 +365,7 @@ impl<S> States<S> {
 
     /// Hands over each connection that a context is done with, with its bit, and
     /// forgets them.
-    pub fn take_skips(&mut self, mut each: impl FnMut(Id, u64)) {
+    pub fn take_skips(&mut self, mut each: impl FnMut(ConnectionId, u64)) {
         if !std::mem::take(&mut self.skipping) {
             return;
         }

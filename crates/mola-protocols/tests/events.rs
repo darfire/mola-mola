@@ -347,3 +347,100 @@ fn a_new_connection_on_the_same_ports_is_not_skipped() {
     run(&mut mola, &one);
     assert_eq!(mola.finish(), ["data 0", "data 1"]);
 }
+
+#[test]
+fn connection_data_is_kept_per_context_and_type() {
+    // Counts stream data per connection, in two ways and in two contexts.
+    let report = |ctx: &mut Ctx<Log>, end: &mut Notice<'_, ConnectionEnd>| {
+        let connection = end.connection().unwrap();
+        let count = *ctx.connection_data::<usize>(connection);
+        let marks = ctx.connection_data::<String>(connection).clone();
+        ctx.push(format!("{} {count} {marks}", end.id.0));
+    };
+    let context = Context::new(Log::new())
+        .on(tcp::STREAM_DATA, |ctx, data| {
+            *ctx.connection_data::<usize>(data.connection().unwrap()) += 10;
+        })
+        .on(CONNECTION_END, report);
+    let (builder, handle) = chat()
+        .on(tcp::STREAM_DATA, |ctx: &mut Ctx<Log>, data| {
+            let connection = data.connection().unwrap();
+            *ctx.connection_data::<usize>(connection) += 1;
+            ctx.connection_data::<String>(connection).push('x');
+        })
+        .on(CONNECTION_END, report)
+        .context(context);
+    let mut mola = builder.build(Log::new()).unwrap();
+    run(&mut mola, &conversations());
+    let own = mola.take(handle);
+    assert_eq!(mola.finish(), ["0 3 xxx", "1 3 xxx"]);
+    assert_eq!(own, ["0 30 ", "1 30 "]);
+}
+
+thread_local! {
+    static DROPPED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts its drops, on this thread.
+#[derive(Default)]
+struct Counted;
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        DROPPED.set(DROPPED.get() + 1);
+    }
+}
+
+#[test]
+fn connection_data_is_dropped_after_the_end() {
+    let keep = || {
+        chat()
+            .on(tcp::STREAM_DATA, |ctx: &mut Ctx<()>, data| {
+                ctx.connection_data::<Counted>(data.connection().unwrap());
+            })
+            .on(CONNECTION_END, |ctx, end| {
+                // Still there for the end.
+                let before = DROPPED.get();
+                ctx.connection_data::<Counted>(end.connection().unwrap());
+                assert_eq!(DROPPED.get(), before);
+            })
+            .build(())
+            .unwrap()
+    };
+    // Both are reset, and linger a little.
+    let mut mola = keep();
+    run(&mut mola, &conversations());
+    assert_eq!(DROPPED.get(), 2);
+    mola.finish();
+    assert_eq!(DROPPED.get(), 2);
+    // Or the run ends first.
+    let mut mola = keep();
+    run(&mut mola, &conversations()[..8]);
+    assert_eq!(DROPPED.get(), 2);
+    mola.finish();
+    assert_eq!(DROPPED.get(), 4);
+}
+
+#[test]
+fn a_connection_can_be_skipped_by_its_number() {
+    // Once the second starts, the first is not wanted.
+    let (builder, handle) = chat().context(
+        Context::new((None, Log::new()))
+            .on(CONNECTION_START, |ctx, start| {
+                let (first, _) = ctx.state_mut();
+                match *first {
+                    None => *first = start.connection_id(),
+                    Some(first) => ctx.skip_connection(first),
+                }
+            })
+            .on(tcp::STREAM_DATA, |ctx, data| {
+                ctx.1.push(format!("data {}", data.connection.0));
+            }),
+    );
+    let mut mola = builder.build(()).unwrap();
+    run(&mut mola, &conversations());
+    assert_eq!(mola.connection_stats().skipped, 1);
+    let (_, log) = mola.take(handle);
+    assert!(!log.is_empty());
+    assert!(log.iter().all(|line| line == "data 1"), "{log:?}");
+}

@@ -867,3 +867,32 @@ fn packets_that_no_context_takes_are_not_distributed() {
         "a context without a filter takes all"
     );
 }
+
+#[test]
+fn workers_keep_their_own_connection_data() {
+    // Packets of each connection, as each worker counts them.
+    let count = || {
+        Context::new(Vec::new())
+            .on(PACKET, |ctx: &mut Ctx<Vec<(u64, u64)>>, packet| {
+                if let Some(connection) = packet.connection() {
+                    *ctx.connection_data::<u64>(connection) += 1;
+                }
+            })
+            .on(CONNECTION_END, |ctx, end| {
+                let packets = *ctx.connection_data::<u64>(end.connection().unwrap());
+                ctx.push((end.packets.iter().sum(), packets));
+            })
+    };
+    let frames = traffic();
+    let packets = packets(&frames);
+    for workers in [1, 3] {
+        let (builder, handle) = Mola::new(mola_protocols::registry()).context(count());
+        let parallel = builder
+            .parallel(workers, mola_protocols::flow_keys())
+            .unwrap();
+        parallel.run(packets.iter().copied(), |_| ()).unwrap();
+        let counts = parallel.take(handle).concat();
+        assert!(counts.len() > 50);
+        assert!(counts.iter().all(|(all, seen)| all == seen), "{counts:?}");
+    }
+}
