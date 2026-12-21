@@ -47,10 +47,10 @@ pub use event::{
     StreamRetransmission, UndissectedReason, Value,
 };
 pub use events::{
-    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, DISCARDED, EventType,
-    Notice, OnLayer, OnStreamConflict, OnStreamData, OnStreamEnd, OnStreamGap, OnStreamOutOfOrder,
-    OnStreamRetransmission, PACKET, PANICKED, ProtocolEvent, STREAM_UNRECOGNIZED, UNDISSECTED,
-    Undissected, global,
+    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, Ctx, DISCARDED,
+    EventType, Notice, OnLayer, OnStreamConflict, OnStreamData, OnStreamEnd, OnStreamGap,
+    OnStreamOutOfOrder, OnStreamRetransmission, PACKET, PANICKED, ProtocolEvent,
+    STREAM_UNRECOGNIZED, UNDISSECTED, Undissected, global,
 };
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
 pub use keys::Keys;

@@ -8,13 +8,13 @@
 //! ```
 //! use std::collections::HashMap;
 //!
-//! use mola_core::Mola;
+//! use mola_core::{Ctx, Mola};
 //! use mola_protocols::{icmpv6, registry};
 //!
 //! // Who has which address.
 //! Mola::new(registry()).on(
 //!     icmpv6::NEIGHBOR_ADVERTISEMENT,
-//!     |neighbors: &mut HashMap<String, String>, message| {
+//!     |neighbors: &mut Ctx<HashMap<String, String>>, message| {
 //!         if let (Some(address), Some(mac)) =
 //!             (message.value(icmpv6::TARGET), message.value(icmpv6::TARGET_MAC))
 //!         {

@@ -72,7 +72,7 @@ fn packets(datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
 
 fn builder() -> Builder<u64> {
     Mola::new(registry())
-        .on(CONNECTION_END, |ends: &mut u64, _| *ends += 1)
+        .on(CONNECTION_END, |ends: &mut Ctx<u64>, _| **ends += 1)
         .on(tcp::STREAM_DATA, |_, _| {})
         .on(dns::QUERY, |_, _| {})
         .on(tls::RECORD, |_, _| {})

@@ -112,7 +112,7 @@ type Log = Vec<String>;
 #[test]
 fn protocols_report_their_own_events() {
     let mut mola = chat()
-        .on(HELLO, |log: &mut Log, event| {
+        .on(HELLO, |log: &mut Ctx<Log>, event| {
             let name = event.value(NAME).unwrap();
             let bytes = std::str::from_utf8(event.bytes).unwrap();
             log.push(format!(
@@ -141,7 +141,7 @@ fn protocol_events_respect_the_filter() {
             .layer(ipv4::IPV4)
             .layer(tcp::TCP)
             .test(tcp::port(PORT))])
-        .on(BYE, |log: &mut Log, event| {
+        .on(BYE, |log: &mut Ctx<Log>, event| {
             log.push(format!("bye {}", event.packet));
         })
         .on(ethernet::LAYER, |log, layer| {
@@ -159,7 +159,7 @@ fn protocol_events_respect_the_filter() {
 #[test]
 fn unknown_events_are_refused() {
     let error = Mola::new(registry())
-        .on(HELLO, |_: &mut (), _| {})
+        .on(HELLO, |_: &mut Ctx<()>, _| {})
         .build(())
         .err();
     assert_eq!(error, Some(BuildError::UnknownEvent(HELLO)));
@@ -190,15 +190,17 @@ fn conversations() -> Vec<Vec<u8>> {
 #[test]
 fn a_skipped_connection_only_ends() {
     let mut mola = chat()
-        .on(CONNECTION_START, |log: &mut Log, start| {
+        .on(CONNECTION_START, |log: &mut Ctx<Log>, start| {
             log.push(format!("start {}", start.connection_id().unwrap().0));
         })
-        .on(tcp::STREAM_DATA, |log, data| {
+        .on(tcp::STREAM_DATA, |log: &mut Ctx<Log>, data| {
             let id = data.connection_id().unwrap();
             assert_eq!(id, data.connection);
             log.push(format!("data {} at {}", id.0, data.offset));
             if id.0 == 0 {
-                data.skip_connection();
+                if let Some(connection) = data.connection() {
+                    log.skip_connection(connection);
+                }
             }
         })
         .on(tcp::STREAM_DATA, |log, _| log.push("same event".into()))
@@ -247,8 +249,8 @@ fn a_skipped_connection_only_ends() {
 fn any_event_can_skip_its_connection() {
     // Each skips the first connection, at its second packet.
     let second = |id: u64| id == 3;
-    let base = || chat().on(CONNECTION_END, |_: &mut Log, _| {});
-    let hello = |log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>| {
+    let base = || chat().on(CONNECTION_END, |_: &mut Ctx<Log>, _| {});
+    let hello = |log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>| {
         log.push(format!("hello {}", event.packet));
     };
     let check = |builder: Builder<Log>, want: &[&str]| {
@@ -257,17 +259,12 @@ fn any_event_can_skip_its_connection() {
         assert_eq!(mola.connection_stats().skipped, 1);
         assert_eq!(mola.finish(), want);
     };
-    // From the layer that carries the connection, or one below in the packet.
-    let layer = base().on(tcp::LAYER, move |_, layer| {
-        if second(layer.packet) {
-            layer.skip_connection();
-        }
-    });
-    check(layer.on(HELLO, hello), &["hello 4", "hello 6"]);
     // From the protocol inside: the packet's other events stop too.
-    let inside = base().on(HELLO, hello).on(HELLO, move |_, event| {
+    let inside = base().on(HELLO, hello).on(HELLO, move |ctx, event| {
         if second(event.packet) {
-            event.skip_connection();
+            if let Some(connection) = event.connection() {
+                ctx.skip_connection(connection);
+            }
         }
     });
     check(inside, &["hello 3", "hello 4", "hello 6"]);
@@ -276,7 +273,9 @@ fn any_event_can_skip_its_connection() {
         let number = event.packet.number;
         if second(number) {
             assert_eq!(event.connection_id(), Some(ConnectionId(0)));
-            event.skip_connection();
+            if let Some(connection) = event.connection() {
+                log.skip_connection(connection);
+            }
         }
         log.push(format!("packet {number} {}", event.layers().count()));
     });
@@ -297,12 +296,11 @@ fn any_event_can_skip_its_connection() {
 }
 
 #[test]
-fn skipping_does_nothing_without_tracking() {
+fn events_without_tracking_have_no_connection() {
     let mut mola = chat()
-        .on(HELLO, |count: &mut usize, event| {
-            assert_eq!(event.connection_id(), None);
-            event.skip_connection();
-            *count += 1;
+        .on(HELLO, |count: &mut Ctx<usize>, event| {
+            assert!(event.connection().is_none());
+            **count += 1;
         })
         .build(0)
         .unwrap();
@@ -312,11 +310,35 @@ fn skipping_does_nothing_without_tracking() {
 }
 
 #[test]
+fn a_skip_waits_for_the_other_callbacks_of_the_event() {
+    let mut mola = chat()
+        .on(tcp::STREAM_DATA, |log: &mut Ctx<Log>, data| {
+            log.push(format!("skip at {}", data.offset));
+            if let Some(connection) = data.connection() {
+                log.skip_connection(connection);
+            }
+        })
+        .on(tcp::STREAM_DATA, |log, data| {
+            log.push(format!("then at {}", data.offset));
+        })
+        .on(HELLO, |log, _| log.push("hello".to_owned()))
+        .build(Log::new())
+        .unwrap();
+    let one: Vec<_> = conversations().into_iter().step_by(2).collect();
+    run(&mut mola, &one);
+    assert_eq!(mola.connection_stats().skipped, 1);
+    // Nor does what the data carries reach anyone.
+    assert_eq!(mola.finish(), ["skip at 0", "then at 0"]);
+}
+
+#[test]
 fn a_new_connection_on_the_same_ports_is_not_skipped() {
     let mut mola = chat()
-        .on(tcp::STREAM_DATA, |log: &mut Log, data| {
+        .on(tcp::STREAM_DATA, |log: &mut Ctx<Log>, data| {
             log.push(format!("data {}", data.connection.0));
-            data.skip_connection();
+            if let Some(connection) = data.connection() {
+                log.skip_connection(connection);
+            }
         })
         .build(Log::new())
         .unwrap();

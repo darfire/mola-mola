@@ -17,14 +17,14 @@ use super::{Fields, Value, array, varint};
 /// Reading a message is lazy: only what is looked at gets decoded.
 ///
 /// ```no_run
-/// use mola_core::Mola;
+/// use mola_core::{Ctx, Mola};
 /// use mola_protocols::protobuf::Schema;
 /// use mola_protocols::{grpc, http2, registry};
 ///
 /// let schema = Schema::open("api.pb")?;
 /// Mola::new(registry())
 ///     .on(http2::STREAM_START, |_, stream| stream.read_as(grpc::GRPC))
-///     .on(grpc::MESSAGE, move |log: &mut Vec<String>, event| {
+///     .on(grpc::MESSAGE, move |log: &mut Ctx<Vec<String>>, event| {
 ///         let method = event.value(grpc::METHOD).map(|method| method.to_string());
 ///         if let Some(method) = method.and_then(|method| schema.method(&method)) {
 ///             // The other side sends answers.

@@ -170,7 +170,7 @@ type Log = Vec<String>;
 
 /// Logs panics.
 fn told(registry: Registry) -> Builder<Log> {
-    Mola::new(registry).on(PANICKED, |log: &mut Log, panic| {
+    Mola::new(registry).on(PANICKED, |log: &mut Ctx<Log>, panic| {
         let by = panic.protocol.map_or("callback", |p| p.name());
         log.push(format!("{} {by}: {}", panic.packet, panic.message));
     })
@@ -188,7 +188,7 @@ fn logged(builder: Builder<Log>, datas: &[Vec<u8>]) -> Log {
 #[test]
 fn panics_go_on_unless_wanted() {
     let mut mola = Mola::new(with_bad())
-        .on(PACKET, |(), _| panic!("on purpose"))
+        .on(PACKET, |_, _| panic!("on purpose"))
         .build(())
         .unwrap();
     let datas = [datagram(1, b"x")];
@@ -199,7 +199,7 @@ fn panics_go_on_unless_wanted() {
 #[test]
 fn other_callbacks_still_run() {
     let builder = told(registry())
-        .on(udp::LAYER, |log: &mut Log, layer| {
+        .on(udp::LAYER, |log: &mut Ctx<Log>, layer| {
             log.push(format!("{} before", layer.packet));
             assert!(layer.packet != 2, "no {}", layer.packet);
             log.push(format!("{} after", layer.packet));
@@ -227,7 +227,9 @@ fn a_panic_when_told_of_one_is_left_alone() {
     let builder = told(registry())
         .on(PACKET, |_, _| std::panic::panic_any(5))
         .on(PANICKED, |_, _| panic!("again"))
-        .on(PANICKED, |log: &mut Log, _| log.push("last".to_owned()));
+        .on(PANICKED, |log: &mut Ctx<Log>, _| {
+            log.push("last".to_owned())
+        });
     let datas = [datagram(1, b"x"), datagram(1, b"x")];
     let expected = ["1 callback: ", "last", "2 callback: ", "last"];
     assert_eq!(logged(builder, &datas), expected);
@@ -252,7 +254,7 @@ fn a_dissector_that_panics_loses_one_packet() {
         datagram(1, b"fine"),
     ];
     let builder = told(with_bad())
-        .on(OnLayer::new(BAD), |log: &mut Log, layer| {
+        .on(OnLayer::new(BAD), |log: &mut Ctx<Log>, layer| {
             log.push(format!("{} {:?}", layer.packet, layer.error));
         })
         .on(MESSAGE, |log, message| {
@@ -278,7 +280,7 @@ fn a_probe_that_panics_means_no() {
     // To a port that says nothing.
     let mut data = datagram(1, b"probe");
     data[22..24].copy_from_slice(&[0x1b, 0x5b]);
-    let builder = told(with_bad()).on(UNDISSECTED, |log: &mut Log, rest| {
+    let builder = told(with_bad()).on(UNDISSECTED, |log: &mut Ctx<Log>, rest| {
         log.push(format!("{:?}", rest.reason));
     });
     assert_eq!(
@@ -302,7 +304,7 @@ fn a_stream_dissector_that_panics_is_left_out_of_that_connection() {
         segment(3, 10, ACK | FIN, b"three\n"),
     ];
     let builder = told(with_bad())
-        .on(MESSAGE, |log: &mut Log, message| {
+        .on(MESSAGE, |log: &mut Ctx<Log>, message| {
             let text = message.value(TEXT).unwrap();
             let client = message.connection().unwrap().initiator();
             log.push(format!("{} {client} {text}", message.packet));
@@ -334,7 +336,7 @@ fn nothing_is_held_for_ever() {
             stream_memory: 4000,
             ..ConnectionLimits::default()
         })
-        .on(PANICKED, |panics: &mut [u64; 2], _| panics[0] += 1)
+        .on(PANICKED, |panics: &mut Ctx<[u64; 2]>, _| panics[0] += 1)
         .on(tcp::STREAM_DATA, |_, _| panic!("data"))
         .on(tcp::STREAM_GAP, |_, _| panic!("gap"))
         .on(tcp::STREAM_OUT_OF_ORDER, |_, _| panic!("early"))
@@ -382,7 +384,7 @@ fn workers_and_the_distributor_go_on() {
         datas.push(datagram(client, b"fine"));
     }
     let builder = || {
-        told(with_bad()).on(MESSAGE, |log: &mut Log, message| {
+        told(with_bad()).on(MESSAGE, |log: &mut Ctx<Log>, message| {
             assert!(message.packet % 10 != 0, "tenth");
             log.push(format!("{} fine", message.packet));
         })
@@ -417,8 +419,9 @@ fn workers_and_the_distributor_go_on() {
 fn state_can_be_borrowed() {
     let name = String::from("borrowed");
     let mut mola = Mola::new(registry())
-        .on(PACKET, |names: &mut Vec<&str>, _| {
-            names.extend(names.first().copied())
+        .on(PACKET, |names: &mut Ctx<Vec<&str>>, _| {
+            let first = names.first().copied();
+            names.extend(first);
         })
         .on(PANICKED, |_, _| {})
         .build(vec![name.as_str()])

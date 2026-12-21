@@ -7,10 +7,10 @@
 //! ```
 //! use std::collections::HashMap;
 //!
-//! use mola_core::Mola;
+//! use mola_core::{Ctx, Mola};
 //! use mola_protocols::{dhcp, registry};
 //!
-//! Mola::new(registry()).on(dhcp::ACK, |leases: &mut HashMap<String, String>, ack| {
+//! Mola::new(registry()).on(dhcp::ACK, |leases: &mut Ctx<HashMap<String, String>>, ack| {
 //!     if let (Some(address), Some(machine)) =
 //!         (ack.value(dhcp::YOUR_IP), ack.value(dhcp::CLIENT_MAC))
 //!     {

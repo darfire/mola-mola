@@ -79,7 +79,7 @@ impl Streams {
 
     fn builder() -> Builder<Self> {
         Mola::new(mola_protocols::registry())
-            .on(tcp::STREAM_DATA, |streams: &mut Self, data| {
+            .on(tcp::STREAM_DATA, |streams: &mut Ctx<Self>, data| {
                 let len = data.bytes.len() as u64;
                 let text = streams.follow(data.connection, data.direction, data.offset, len);
                 text.push_str(std::str::from_utf8(&data.bytes).unwrap());

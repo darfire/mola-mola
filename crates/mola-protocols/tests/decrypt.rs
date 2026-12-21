@@ -128,7 +128,7 @@ fn side(origin: &Origin<'_>) -> char {
 }
 
 /// Logs an event with some of its fields.
-fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn log(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let mut line = format!("{} {}", side(&event.origin), event.id.name());
     for id in [
         tls::SERVER_NAME,
@@ -147,7 +147,7 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
 }
 
 /// Logs decrypted bytes. Those that follow each other are put together.
-fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
+fn log_data(log: &mut Ctx<Log>, data: &mut Notice<'_, StreamData<'_>>) {
     assert!(matches!(data.origin, Origin::Inner { .. }));
     assert_eq!(data.path().to_string(), "tcp > tls");
     let start = format!("{} ", side(&data.origin));
@@ -259,7 +259,7 @@ fn the_encrypted_part_of_the_handshake() {
             .on(tls::CLIENT_HELLO, log)
             .on(tls::ENCRYPTED_EXTENSIONS, log)
             .on(tls::CERTIFICATE, log)
-            .on(tls::CERTIFICATE, |log: &mut Log, message| {
+            .on(tls::CERTIFICATE, |log: &mut Ctx<Log>, message| {
                 let der = message.value(tls::CERTIFICATE_DER).unwrap();
                 let Value::Bytes(der) = der.borrowed() else {
                     panic!("not bytes");
@@ -412,7 +412,7 @@ fn http2_inside() {
     let recording = recording(include_str!("data/http2_tls.txt"));
     let builder = knowing(&recording.keys)
         .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
-        .on(http::REQUEST, |log: &mut Log, request| {
+        .on(http::REQUEST, |log: &mut Ctx<Log>, request| {
             let target = request.value(http::TARGET).unwrap();
             log.push(format!("{} {target}", request.path()));
         });

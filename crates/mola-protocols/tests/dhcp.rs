@@ -59,13 +59,13 @@ fn shown(packet: &[u8], from: &str) -> Vec<String> {
 fn kinds(data: &[u8]) -> Vec<&'static str> {
     let mut builder = Mola::new(registry());
     for id in [dhcp::DISCOVER, dhcp::ACK, dhcp::INFORM] {
-        builder = builder.on(id, move |seen: &mut Vec<_>, e| {
+        builder = builder.on(id, move |seen: &mut Ctx<Vec<_>>, e| {
             assert_eq!(e.value(dhcp::ID), Some(0x1234u32.into()));
             seen.push(id.name());
         });
     }
     for id in [dhcpv6::SOLICIT, dhcpv6::REPLY, dhcpv6::INFORMATION_REQUEST] {
-        builder = builder.on(id, move |seen: &mut Vec<_>, e| {
+        builder = builder.on(id, move |seen: &mut Ctx<Vec<_>>, e| {
             assert_eq!(e.value(dhcpv6::ID), Some(0x1234u32.into()));
             seen.push(id.name());
         });

@@ -79,7 +79,7 @@ fn run<S>(mola: &mut Mola<S>, datas: &[Vec<u8>]) {
 fn passing(stacks: impl IntoIterator<Item = Stack>, datas: &[Vec<u8>]) -> Vec<u64> {
     let mut mola = Mola::new(registry())
         .filter(stacks)
-        .on(PACKET, |seen: &mut Vec<u64>, event| {
+        .on(PACKET, |seen: &mut Ctx<Vec<u64>>, event| {
             seen.push(event.packet.number);
         })
         .build(Vec::new())
@@ -91,7 +91,7 @@ fn passing(stacks: impl IntoIterator<Item = Stack>, datas: &[Vec<u8>]) -> Vec<u6
 #[test]
 fn callbacks_share_the_state_and_run_in_order() {
     let mut mola = Mola::new(registry())
-        .on(PACKET, |log: &mut Vec<String>, event| {
+        .on(PACKET, |log: &mut Ctx<Vec<String>>, event| {
             log.push(format!("packet {}", event.packet.number));
         })
         .on(arp::LAYER, |log, layer| {
@@ -113,7 +113,7 @@ fn callbacks_share_the_state_and_run_in_order() {
 #[test]
 fn packet_layers_are_found_on_demand() {
     let mut mola = Mola::new(registry())
-        .on(PACKET, |seen: &mut Vec<String>, event| {
+        .on(PACKET, |seen: &mut Ctx<Vec<String>>, event| {
             let names: Vec<_> = event.layers().map(|l| l.protocol.name()).collect();
             seen.push(names.join(" "));
             // Asking again starts over, and stopping early is fine.
@@ -191,7 +191,7 @@ fn filters_tell_tunnels_apart() {
     // Layers found before the filter was decided are still reported, in order.
     let mut mola = Mola::new(registry())
         .filter([tunneled])
-        .on(udp::LAYER, |log: &mut Vec<&str>, _| log.push("udp"))
+        .on(udp::LAYER, |log: &mut Ctx<Vec<&str>>, _| log.push("udp"))
         .on(ethernet::LAYER, |log, _| log.push("ethernet"))
         .on(vxlan::LAYER, |log, _| log.push("vxlan"))
         .on(tcp::LAYER, |log, _| log.push("tcp"))
@@ -232,7 +232,7 @@ fn fragments_are_judged_once_whole() {
     assert_eq!(passing([ip().test(address)], &datas), [1, 2, 3, 4, 5, 6]);
     let mut mola = Mola::new(registry())
         .filter([udp().test(udp::port(55))])
-        .on(ipv4::LAYER, |log: &mut Vec<String>, layer| {
+        .on(ipv4::LAYER, |log: &mut Ctx<Vec<String>>, layer| {
             log.push(format!("{} ip", layer.packet));
         })
         .on(udp::LAYER, |log, layer| {
@@ -255,7 +255,7 @@ fn fragments_are_judged_once_whole() {
 
 #[test]
 fn packets_alone_are_not_put_together_unless_asked() {
-    let count = |log: &mut Vec<usize>, event: &mut PacketEvent<'_>| {
+    let count = |log: &mut Ctx<Vec<usize>>, event: &mut PacketEvent<'_>| {
         log.push(event.layers().count());
     };
     let mut alone = Mola::new(registry())
@@ -329,10 +329,10 @@ fn only_needed_layers_are_parsed() {
         let seen = mola.finish();
         (PARSED.load(Ordering::Relaxed) - before, seen)
     };
-    let count = |seen: &mut usize, _: &mut Notice<'_, Layer<'_>>| *seen += 1;
+    let count = |seen: &mut Ctx<usize>, _: &mut Notice<'_, Layer<'_>>| **seen += 1;
     let mola = || Mola::new(with_counted());
     assert_eq!(parsed(mola()), (0, 0), "nothing registered");
-    let packets = |seen: &mut usize, _: &mut PacketEvent<'_>| *seen += 1;
+    let packets = |seen: &mut Ctx<usize>, _: &mut PacketEvent<'_>| **seen += 1;
     assert_eq!(parsed(mola().on(PACKET, packets)), (0, 2));
     assert_eq!(parsed(mola().on(arp::LAYER, count)), (0, 1));
     assert_eq!(parsed(mola().on(ipv4::LAYER, count)), (0, 1));
@@ -364,7 +364,7 @@ fn connections_and_streams_are_followed_only_if_asked() {
     assert_eq!(layers.connection_stats(), ConnectionStats::default());
 
     let mut connections = Mola::new(registry())
-        .on(CONNECTION_START, |log: &mut Vec<String>, start| {
+        .on(CONNECTION_START, |log: &mut Ctx<Vec<String>>, start| {
             let (from, port) = (start.key(ipv4::SRC), start.key(tcp::DST_PORT));
             let show = |v: Option<Value<'_>>| v.map_or("-".into(), |v| v.to_string());
             let protocol = start.connection.protocol;
@@ -389,7 +389,7 @@ fn connections_and_streams_are_followed_only_if_asked() {
     );
 
     let mut streams = Mola::new(registry())
-        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+        .on(tcp::STREAM_DATA, |bytes: &mut Ctx<Vec<u8>>, data| {
             bytes.extend(&*data.bytes);
         })
         .build(Vec::new())
@@ -416,7 +416,7 @@ fn filtered_packets_never_join_a_connection() {
         .layer(tcp::TCP);
     let mut mola = Mola::new(registry())
         .filter([tcp.test(tcp::port(443))])
-        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+        .on(tcp::STREAM_DATA, |bytes: &mut Ctx<Vec<u8>>, data| {
             bytes.extend(&*data.bytes);
         })
         .build(Vec::new())
@@ -429,7 +429,7 @@ fn filtered_packets_never_join_a_connection() {
 #[test]
 fn leftovers_are_reported() {
     let mut mola = Mola::new(registry())
-        .on(UNDISSECTED, |log: &mut Vec<String>, rest| {
+        .on(UNDISSECTED, |log: &mut Ctx<Vec<String>>, rest| {
             log.push(format!("{} {}", rest.reason, rest.len));
         })
         .on(DISCARDED, |log, discard| {
@@ -477,11 +477,11 @@ fn mistakes_are_found_when_building() {
 fn contexts_have_their_own_state_and_run_in_order() {
     let datas = [arp_request(), over_ip(6, &tcp(5, 80, 0, 0x10, b"hi"))];
     let log = |name: &'static str| {
-        move |log: &mut Vec<String>, event: &mut PacketEvent<'_>| {
+        move |log: &mut Ctx<Vec<String>>, event: &mut PacketEvent<'_>| {
             log.push(format!("{name} {}", event.packet.number));
         }
     };
-    let ports = Context::new(Vec::new()).on(tcp::LAYER, |ports: &mut Vec<u16>, layer| {
+    let ports = Context::new(Vec::new()).on(tcp::LAYER, |ports: &mut Ctx<Vec<u16>>, layer| {
         if let Some(Value::Unsigned(port)) = layer.value(tcp::DST_PORT) {
             ports.push(port as u16);
         }
@@ -559,7 +559,8 @@ fn each_worker_has_a_copy_of_each_context() {
         .map(|i| over_ip(6, &tcp(1000 + i, 80, 0, 0x10, b"")))
         .collect();
     let seen = Arc::new(AtomicUsize::new(0));
-    let context = Context::new((0usize, Arc::clone(&seen))).on(PACKET, |(own, all), _| {
+    let context = Context::new((0usize, Arc::clone(&seen))).on(PACKET, |ctx, _| {
+        let (own, all) = ctx.state_mut();
         *own += 1;
         all.fetch_add(1, Ordering::Relaxed);
     });
@@ -580,7 +581,7 @@ fn each_worker_has_a_copy_of_each_context() {
 
 /// A context that notes the numbers of the packets it sees.
 fn numbers(filter: Option<Vec<Stack>>) -> Context<Vec<u64>> {
-    let context = Context::new(Vec::new()).on(PACKET, |seen: &mut Vec<u64>, event| {
+    let context = Context::new(Vec::new()).on(PACKET, |seen: &mut Ctx<Vec<u64>>, event| {
         seen.push(event.packet.number);
     });
     match filter {
@@ -602,7 +603,7 @@ fn each_context_has_its_own_filter() {
     let dns = ip().layer(udp::UDP).test(udp::port(53));
     let streams = Context::new(Vec::new())
         .filter([https.clone()])
-        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+        .on(tcp::STREAM_DATA, |bytes: &mut Ctx<Vec<u8>>, data| {
             bytes.extend(&*data.bytes)
         });
     // The application's own filter, without callbacks, keeps nothing from the others.
@@ -653,7 +654,7 @@ fn filtered_contexts_follow_only_their_connections() {
     let starts = |port: u16| {
         Context::new(0usize)
             .filter([tcp().test(tcp::port(port))])
-            .on(CONNECTION_START, |count: &mut usize, _| *count += 1)
+            .on(CONNECTION_START, |count: &mut Ctx<usize>, _| **count += 1)
     };
     let (builder, web) = Mola::new(registry()).context(starts(443));
     let (builder, ssh) = builder.context(starts(22));
@@ -699,10 +700,12 @@ struct Seen {
 
 fn watcher(skip_after: Option<usize>) -> Context<Seen> {
     Context::new(Seen::default())
-        .on(tcp::STREAM_DATA, move |seen: &mut Seen, data| {
+        .on(tcp::STREAM_DATA, move |seen: &mut Ctx<Seen>, data| {
             seen.bytes.extend(&*data.bytes);
             if skip_after.is_some_and(|after| seen.bytes.len() >= after) {
-                data.skip_connection();
+                if let Some(connection) = data.connection() {
+                    seen.skip_connection(connection);
+                }
             }
         })
         .on(CONNECTION_END, |seen, _| seen.ends += 1)
@@ -713,9 +716,11 @@ fn watcher(skip_after: Option<usize>) -> Context<Seen> {
 fn a_skip_is_for_its_own_context() {
     // The application's own callbacks skip; a context keeps the stream.
     let (builder, all) = Mola::new(registry())
-        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+        .on(tcp::STREAM_DATA, |bytes: &mut Ctx<Vec<u8>>, data| {
             bytes.extend(&*data.bytes);
-            data.skip_connection();
+            if let Some(connection) = data.connection() {
+                bytes.skip_connection(connection);
+            }
         })
         .context(watcher(None));
     let (builder, early) = builder.context(watcher(Some(2)));

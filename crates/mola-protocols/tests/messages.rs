@@ -60,7 +60,7 @@ fn run_all(builder: fn() -> Builder<Log>, parts: &[Part]) -> Log {
     found
 }
 
-fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn log(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let (Origin::Stream { direction, .. } | Origin::Inner { direction, .. }) = event.origin else {
         panic!("{:?}", event.origin);
     };
@@ -304,7 +304,7 @@ fn websocket_in_http2() {
                     stream.read_as(websocket::WEBSOCKET);
                 }
             })
-            .on(websocket::TEXT, |found: &mut Log, text| {
+            .on(websocket::TEXT, |found: &mut Ctx<Log>, text| {
                 found.push(text.path().to_string());
                 log(found, text);
             })
@@ -324,7 +324,7 @@ fn calls() -> Builder<Log> {
         .on(grpc::MESSAGE, log)
         .on(grpc::COMPRESSED, log)
         .on(grpc::TOO_LONG, log)
-        .on(http::END, |found: &mut Log, end| {
+        .on(http::END, |found: &mut Ctx<Log>, end| {
             let status = http::header(end, "grpc-status");
             found.extend(status.map(|status| format!("status {status}")));
         })

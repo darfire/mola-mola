@@ -39,7 +39,7 @@ fn packets(port: u16, parts: &[Part<'_>], size: usize) -> Vec<Vec<u8>> {
 
 type Log = Vec<String>;
 
-fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn log(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let Origin::Stream { direction, place } = &event.origin else {
         panic!("not from a stream: {:?}", event.origin);
     };
@@ -52,7 +52,7 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     log.push(format!("{side}{} {}{target}", place.start, event.id));
 }
 
-fn unrecognized(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
+fn unrecognized(log: &mut Ctx<Log>, data: &mut Notice<'_, StreamData<'_>>) {
     let text = String::from_utf8_lossy(&data.bytes);
     log.push(format!("{} unrecognized {text}", data.offset));
 }
@@ -237,7 +237,7 @@ fn connections_can_be_read_as_something_else() {
 fn a_panic_in_a_callback_is_caught() {
     let builder = guessing()
         .on(STREAM_UNRECOGNIZED, |_, _| panic!("on purpose"))
-        .on(PANICKED, |log: &mut Log, what| {
+        .on(PANICKED, |log: &mut Ctx<Log>, what| {
             log.push(what.message.clone())
         });
     let parts = [Client(CONNECT), Server(YES), Client(b"hi")];

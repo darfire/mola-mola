@@ -151,7 +151,7 @@ fn services_are_found_by_port() {
         };
         let mut mola = Mola::new(registry)
             .on(PACKET, |last, packet| {
-                *last = packet.layers().last().map(|layer| layer.protocol);
+                **last = packet.layers().last().map(|layer| layer.protocol);
             })
             .build(None)
             .unwrap();

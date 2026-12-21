@@ -132,7 +132,7 @@ fn run_parallel(
 fn modes() -> [(&'static str, Builder<()>); 5] {
     let setup = || Mola::new(mola_protocols::registry());
     let each_layer = |look: fn(&Layer<'_>)| {
-        setup().defragment().on(PACKET, move |(), packet| {
+        setup().defragment().on(PACKET, move |_, packet| {
             packet.layers().for_each(|layer| look(&layer));
         })
     };
@@ -161,13 +161,13 @@ fn modes() -> [(&'static str, Builder<()>); 5] {
         ),
         (
             "connections",
-            setup().on(CONNECTION_PACKET, |(), connection| {
+            setup().on(CONNECTION_PACKET, |_, connection| {
                 black_box(&connection.what);
             }),
         ),
         (
             "streams",
-            setup().on(tcp::STREAM_DATA, |(), data| {
+            setup().on(tcp::STREAM_DATA, |_, data| {
                 black_box(&data.bytes);
             }),
         ),

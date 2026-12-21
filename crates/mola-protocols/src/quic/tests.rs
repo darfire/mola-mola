@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mola_core::{
-    Builder, Checksums, ConnectionLimits, Guess, LinkType, Mola, Notice, Packet, Stats,
+    Builder, Checksums, ConnectionLimits, Ctx, Guess, LinkType, Mola, Notice, Packet, Stats,
 };
 
 use super::keys::PacketKeys;
@@ -47,7 +47,7 @@ fn hello(name: &str) -> Vec<u8> {
 /// The names that these datagrams ask for, each with the packet's type.
 fn names(datagrams: &[Vec<u8>]) -> Vec<String> {
     let mut mola = Mola::new(crate::registry())
-        .on(PACKET, |log: &mut Vec<String>, packet| {
+        .on(PACKET, |log: &mut Ctx<Vec<String>>, packet| {
             log.extend(packet.value(PACKET_TYPE).map(|kind| kind.to_string()));
         })
         .on(tls::CLIENT_HELLO, |log, hello| {
@@ -286,7 +286,7 @@ fn events(keys: Known) -> Builder<Log> {
         let stream = notice.stream_id().map(|id| format!(" {id}"));
         stream.unwrap_or_default()
     }
-    let mut builder = Mola::new(registry).on(STREAM_DATA, move |log: &mut Log, data| {
+    let mut builder = Mola::new(registry).on(STREAM_DATA, move |log: &mut Ctx<Log>, data| {
         let text = match data.bytes.len() {
             ..20 => String::from_utf8_lossy(&data.bytes).into_owned(),
             len => format!("{len} bytes"),
@@ -304,7 +304,7 @@ fn events(keys: Known) -> Builder<Log> {
         STOP_SENDING,
         CLOSE,
     ] {
-        builder = builder.on(event, move |log: &mut Log, notice| {
+        builder = builder.on(event, move |log: &mut Ctx<Log>, notice| {
             let mola_core::Origin::Stream { direction, .. } = notice.origin else {
                 panic!("not in a connection");
             };

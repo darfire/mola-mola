@@ -4,7 +4,7 @@
 //! last message says in `grpc-status` how the call went.
 //!
 //! ```
-//! use mola_core::Mola;
+//! use mola_core::{Ctx, Mola};
 //! use mola_protocols::{grpc, http, http2, registry};
 //!
 //! Mola::new(registry())
@@ -14,7 +14,7 @@
 //!             stream.read_as(grpc::GRPC);
 //!         }
 //!     })
-//!     .on(grpc::MESSAGE, |calls: &mut Vec<String>, message| {
+//!     .on(grpc::MESSAGE, |calls: &mut Ctx<Vec<String>>, message| {
 //!         if let Some(method) = message.value(grpc::METHOD) {
 //!             calls.push(format!("{method}: {} bytes", message.bytes.len()));
 //!         }

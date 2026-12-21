@@ -79,11 +79,11 @@ fn place<T>(notice: &Notice<'_, T>, is_event: bool) -> String {
     format!("{side}{level}:{}", place.start)
 }
 
-fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn log(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     log.push(format!("{} {}", place(event, true), event.id.name()));
 }
 
-fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
+fn log_data(log: &mut Ctx<Log>, data: &mut Notice<'_, StreamData<'_>>) {
     let text = String::from_utf8_lossy(&data.bytes);
     log.push(format!("{} {text}", place(data, false)));
 }
@@ -187,7 +187,7 @@ fn the_bytes_themselves() {
         .on(PANICKED, |_, _| {});
     assert_eq!(run(catching, &parts), expected);
     // The connection's own bytes are something else.
-    let raw = new().on(tcp::STREAM_DATA, |log: &mut Log, data| {
+    let raw = new().on(tcp::STREAM_DATA, |log: &mut Ctx<Log>, data| {
         log.push(data.bytes.len().to_string());
     });
     assert_eq!(run(raw, &parts), ["5", "10", "8", "10"]);
@@ -274,12 +274,12 @@ fn in_a_tunnel() {
 }
 
 /// With the number of the stream.
-fn log_numbered(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn log_numbered(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let (id, place) = (event.stream_id(), place(event, true));
     log.push(format!("{id:?} {place} {}", event.id.name()));
 }
 
-fn log_numbered_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
+fn log_numbered_data(log: &mut Ctx<Log>, data: &mut Notice<'_, StreamData<'_>>) {
     let text = String::from_utf8_lossy(&data.bytes);
     log.push(format!(
         "{:?} {} {text}",
@@ -478,7 +478,7 @@ fn lost_bytes_end_that_side_of_all() {
 fn only_what_is_asked_for_is_followed() {
     // Veil would find a mistake in this.
     let parts = [Client(OPEN), Client(b"\x01xy")];
-    let count = |log: &mut Log, _: &mut Notice<'_, StreamData<'_>>| log.push("data".into());
+    let count = |log: &mut Ctx<Log>, _: &mut Notice<'_, StreamData<'_>>| log.push("data".into());
     let (found, stats) = run_on(PORT, new().on(tcp::STREAM_DATA, count), &parts, 1400);
     assert_eq!((found.len(), stats.errors), (2, vec![]));
     let (found, stats) = run_on(PORT, new().on(veil::STREAM_DATA, count), &parts, 1400);
@@ -551,7 +551,7 @@ fn paths_have_every_protocol() {
     let parts = [Client(connect), Server(agreed), Client(b"\0\0\0\0")];
     let builder = new()
         .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
-        .on(STREAM_UNRECOGNIZED, |log: &mut Log, data| {
+        .on(STREAM_UNRECOGNIZED, |log: &mut Ctx<Log>, data| {
             let path = data.path();
             assert!(path.contains(http::HTTP) && !path.contains(VEIL));
             let first = path.iter().next().map(|entry| entry.protocol);
@@ -582,7 +582,7 @@ fn earlier_protocols_do_not_use_up_memory() {
             stream_memory: 16 << 10,
             ..ConnectionLimits::default()
         })
-        .on(http::TUNNEL, |log: &mut Log, tunnel| {
+        .on(http::TUNNEL, |log: &mut Ctx<Log>, tunnel| {
             log.push("tunnel".into());
             tunnel.read_as(Guess);
         })

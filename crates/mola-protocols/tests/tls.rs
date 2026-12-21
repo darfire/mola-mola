@@ -90,7 +90,7 @@ fn finished() -> Vec<u8> {
 
 type Log = Vec<String>;
 
-fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn log(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let Origin::Stream { direction, place } = &event.origin else {
         panic!("not from a stream: {:?}", event.origin);
     };
@@ -257,7 +257,7 @@ fn messages_spread_over_records() {
 #[test]
 fn fields_of_hellos() {
     let mut mola = Mola::new(registry())
-        .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
+        .on(tls::CLIENT_HELLO, |log: &mut Ctx<Log>, hello| {
             assert_eq!(hello.bytes, client_hello());
             assert_eq!(hello.value(tls::VERSION), Some(0x0303u16.into()));
             assert_eq!(hello.value(tls::RANDOM), Some([7u8; 32][..].into()));
@@ -473,7 +473,7 @@ fn damaged_data_does_no_harm() {
         }
         let mut mola = Mola::new(registry());
         for event in ALL {
-            mola = mola.on(event, |log: &mut Log, event| {
+            mola = mola.on(event, |log: &mut Ctx<Log>, event| {
                 event.layer.visit_fields(|field| {
                     std::hint::black_box(field.value());
                 });
@@ -490,7 +490,7 @@ fn damaged_data_does_no_harm() {
 #[test]
 fn a_certificate_knows_whose_it_is() {
     let mut mola = Mola::new(registry())
-        .on(tls::CERTIFICATE, |log: &mut Log, event| {
+        .on(tls::CERTIFICATE, |log: &mut Ctx<Log>, event| {
             let Origin::Stream { direction, .. } = event.origin else {
                 panic!("not from a stream");
             };

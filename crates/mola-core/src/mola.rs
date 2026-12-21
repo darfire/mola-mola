@@ -9,9 +9,7 @@ use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::context::Source as Initial;
 use crate::event::FieldSource;
-use crate::events::{
-    Callback, Callbacks, ConnectionStart, ProtocolEvent, Skip, Skips, Slot, States, bit,
-};
+use crate::events::{Callback, Callbacks, ConnectionStart, Ctx, ProtocolEvent, Slot, States, bit};
 use crate::keys::Key;
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
@@ -45,7 +43,7 @@ pub const MAX_LAYERS: usize = 32;
 /// # use mola_core::*;
 /// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
 /// let mut mola = Mola::new(registry)
-///     .on(PACKET, |bytes: &mut usize, event| *bytes += event.packet.data.len())
+///     .on(PACKET, |bytes: &mut Ctx<usize>, event| **bytes += event.packet.data.len())
 ///     .build(0)?;
 /// for packet in packets {
 ///     mola.process(packet);
@@ -169,13 +167,13 @@ impl<S> Builder<S> {
         self
     }
 
-    /// Calls `callback` on each `event`, with the application's state. Any number
+    /// Calls `callback` on each `event`, with a [`Ctx`] for the application's state. Any number
     /// can be registered, also for the same event, which then calls them in this
     /// order.
     pub fn on<E: EventType>(
         mut self,
         event: E,
-        callback: impl for<'a, 'b> Fn(&'b mut S, &'b mut E::Data<'a>) + Send + Sync + 'static,
+        callback: impl for<'a, 'b> Fn(&'b mut Ctx<S>, &'b mut E::Data<'a>) + Send + Sync + 'static,
     ) -> Self {
         event.register(Callback::new(Box::new(callback)), &mut self.callbacks);
         self
@@ -481,12 +479,12 @@ impl<S> Mola<S> {
 
     /// The application's state.
     pub fn state(&self) -> &S {
-        &self.live.state.main
+        self.live.state.main.state()
     }
 
     /// The application's state, for changing it between packets.
     pub fn state_mut(&mut self) -> &mut S {
-        &mut self.live.state.main
+        self.live.state.main.state_mut()
     }
 
     /// The state of a context.
@@ -496,8 +494,8 @@ impl<S> Mola<S> {
     /// If it was [taken](Self::take), or the handle is of another engine.
     pub fn state_of<C: 'static>(&self, context: ContextHandle<C>) -> &C {
         let slot = self.live.state.contexts.get(context.index);
-        let state = slot.and_then(Option::as_ref).expect(TAKEN);
-        state.downcast_ref().expect(OTHER)
+        let ctx = slot.and_then(Option::as_ref).expect(TAKEN);
+        ctx.as_any().downcast_ref::<Ctx<C>>().expect(OTHER).state()
     }
 
     /// The state of a context, for changing it between packets.
@@ -507,8 +505,11 @@ impl<S> Mola<S> {
     /// As [`state_of`](Self::state_of).
     pub fn state_of_mut<C: 'static>(&mut self, context: ContextHandle<C>) -> &mut C {
         let slot = self.live.state.contexts.get_mut(context.index);
-        let state = slot.and_then(Option::as_mut).expect(TAKEN);
-        state.downcast_mut().expect(OTHER)
+        let ctx = slot.and_then(Option::as_mut).expect(TAKEN);
+        ctx.as_any_mut()
+            .downcast_mut::<Ctx<C>>()
+            .expect(OTHER)
+            .state_mut()
     }
 
     /// Takes the state of a context, which ends it: its callbacks are not called
@@ -519,15 +520,13 @@ impl<S> Mola<S> {
     /// As [`state_of`](Self::state_of).
     pub fn take<C: 'static>(&mut self, context: ContextHandle<C>) -> C {
         let slot = self.live.state.contexts.get_mut(context.index);
-        let state = slot.and_then(Option::take).expect(TAKEN);
-        match state.downcast() {
-            Ok(state) => *state,
-            Err(state) => {
-                // Back as it was.
-                self.live.state.contexts[context.index] = Some(state);
-                panic!("{OTHER}");
-            }
-        }
+        let slot = slot.filter(|slot| slot.is_some()).expect(TAKEN);
+        assert!(
+            slot.as_ref().is_some_and(|ctx| ctx.as_any().is::<Ctx<C>>()),
+            "{OTHER}"
+        );
+        let ctx = slot.take().expect("checked").into_any();
+        ctx.downcast::<Ctx<C>>().expect("checked").into_state()
     }
 
     /// Everything counted so far. Takes longer than looking at one part, such as
@@ -576,7 +575,22 @@ impl<S> Setup<S> {
 impl<S> Live<S> {
     /// The state, and those of the contexts.
     pub fn into_states(self) -> (S, Vec<Slot>) {
-        (self.state.main, self.state.contexts)
+        (self.state.main.into_state(), self.state.contexts)
+    }
+
+    /// Applies what contexts said about connections they are done with. Returns
+    /// the contexts that are done with `within`.
+    #[cold]
+    fn apply_skips(&mut self, within: Option<Id>) -> u64 {
+        let (state, tracker) = (&mut self.state, &mut self.tracker);
+        let mut done = 0;
+        state.take_skips(|id, bit| {
+            tracker.skip(&id, bit);
+            if within == Some(id) {
+                done |= bit;
+            }
+        });
+        done
     }
 
     /// For one of `workers`, which get equal shares of the limits and never give
@@ -656,7 +670,6 @@ impl<S> Live<S> {
                     what: what.clone(),
                     connection: Link::None,
                     path: Path::NOWHERE,
-                    skip: None,
                     choice: None,
                 };
                 callback.call(&mut self.state, &mut notice);
@@ -696,7 +709,6 @@ impl<S> Live<S> {
             all: setup.plan.all,
             lower: None,
             within: None,
-            skip: Skip::default(),
             skipped: 0,
         };
         let whole = Buffer {
@@ -741,7 +753,6 @@ impl<S> Live<S> {
                 timestamp: Some(now),
                 pieces: None,
                 keys: &[],
-                skip: &Skip::default(),
                 contexts: None,
             };
             live.tracker
@@ -769,7 +780,7 @@ impl<S> Live<S> {
 
     pub fn finish(mut self, setup: &Setup<S>) -> S {
         self.end(setup);
-        self.state.main
+        self.state.main.into_state()
     }
 
     /// Ends what is still open.
@@ -780,7 +791,6 @@ impl<S> Live<S> {
             timestamp: None,
             pieces: None,
             keys: &[],
-            skip: &Skip::default(),
             contexts: None,
         };
         let state = &mut live.state;
@@ -878,8 +888,6 @@ struct Walk<'w, S> {
     lower: Option<Place>,
     /// The last connection reported.
     within: Option<(Id, ConnectionId)>,
-    /// Where callbacks say that their context is done with the connection.
-    skip: Skip,
     /// The contexts for which the rest of the packet belongs to a connection that
     /// they are done with.
     skipped: u64,
@@ -1242,20 +1250,16 @@ impl<S> Walk<'_, S> {
                 Step::Undissected { .. } => self.report_rest(index, buffer),
                 Step::Layer { .. } => self.report_layer(index, buffer, keys),
             }
-            let asked = self.skip.take();
-            if asked != 0 {
-                self.skip(asked);
-            }
+            self.apply_skips();
         }
         self.reported = self.live.steps.len();
     }
 
-    /// Notes that these contexts are done with the connection.
-    #[cold]
-    fn skip(&mut self, contexts: u64) {
-        if let Some((id, _)) = &self.within {
-            self.live.tracker.skip(id, contexts);
-            self.skipped |= contexts;
+    /// Applies what contexts said about connections they are done with.
+    fn apply_skips(&mut self) {
+        if self.live.state.skipping {
+            let within = self.within.map(|(id, _)| id);
+            self.skipped |= self.live.apply_skips(within);
         }
     }
 
@@ -1273,7 +1277,6 @@ impl<S> Walk<'_, S> {
                 what: *what,
                 connection: Link::within(&live.tracker, &self.within),
                 path: Path::NOWHERE,
-                skip: Some(&self.skip),
                 choice: None,
             };
             for callback in callbacks {
@@ -1300,12 +1303,10 @@ impl<S> Walk<'_, S> {
         let wanted = &setup.layer_callbacks[place.entry];
         if !wanted.is_empty() {
             let mut notice = layer(entry, buffer, *place, *error, self.packet);
-            // Its own connection, if it is to have one, is not known yet. Asking
-            // to skip still works, below.
+            // Its own connection, if it is to have one, is not known yet.
             if track.is_none() {
                 notice.connection = Link::within(&live.tracker, &self.within);
             }
-            notice.skip = Some(&self.skip);
             for index in wanted {
                 callbacks.layer[*index].1.call(&mut live.state, &mut notice);
             }
@@ -1322,14 +1323,14 @@ impl<S> Walk<'_, S> {
                 place,
                 track,
                 keys,
-                &self.skip,
             );
             if within.is_some() {
                 self.within = within;
             }
             self.skipped |= done;
         }
-        let inside = self.accepted & !self.skipped & !self.skip.asked();
+        let asked = self.within.map_or(0, |(id, _)| live.state.skips_of(&id));
+        let inside = self.accepted & !self.skipped & !asked;
         if events.is_empty() || inside == 0 {
             return;
         }
@@ -1355,13 +1356,13 @@ impl<S> Walk<'_, S> {
                 },
                 connection: Link::within(&live.tracker, &self.within),
                 path: Path::NOWHERE,
-                skip: Some(&self.skip),
                 choice: None,
             };
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
                 callback.call(&mut live.state, &mut notice);
             }
-            live.state.active &= !self.skip.asked();
+            let asked = self.within.map_or(0, |(id, _)| live.state.skips_of(&id));
+            live.state.active &= !asked;
             if live.state.active == 0 {
                 return;
             }
@@ -1383,17 +1384,13 @@ impl<S> Walk<'_, S> {
             selectors: &mut live.selectors,
             keys: &mut live.keys,
             connection: Link::within(&live.tracker, &self.within),
-            skip: &self.skip,
         };
         // About the packet, so for every context that took it.
         live.state.active = self.accepted;
         for callback in callbacks {
             callback.call(&mut live.state, &mut event);
         }
-        let asked = self.skip.take();
-        if asked != 0 {
-            self.skip(asked);
-        }
+        self.apply_skips();
     }
 }
 
@@ -1517,7 +1514,6 @@ fn layer<'a>(
         },
         connection: Link::None,
         path: Path::NOWHERE,
-        skip: None,
         choice: None,
     }
 }
@@ -1535,7 +1531,6 @@ fn follow<S>(
     place: &Place,
     track: &Track,
     keys: &[Key<'_>],
-    skip: &Skip,
 ) -> (Option<(Id, ConnectionId)>, u64) {
     let entries = setup.registry.entries();
     let entry = &entries[place.entry];
@@ -1573,7 +1568,6 @@ fn follow<S>(
         timestamp: packet.timestamp,
         pieces: buffer.at(place.depth).pieces,
         keys,
-        skip,
         contexts: Some(state.active),
     };
     let id = (entry.protocol, key);
@@ -1588,7 +1582,6 @@ fn follow<S>(
             connection(&setup.callbacks, state, &at, out);
         } else {
             let alone = Source {
-                skip: &Skip::default(),
                 contexts: None,
                 ..at
             };
@@ -1605,8 +1598,6 @@ struct Source<'a> {
     timestamp: Option<Timestamp>,
     pieces: Option<&'a [Piece]>,
     keys: &'a [Key<'a>],
-    /// Where callbacks say that their context is done with the connection.
-    skip: &'a Skip,
     /// The contexts that the packet is for, if a packet of this connection
     /// caused it.
     contexts: Option<u64>,
@@ -1624,7 +1615,6 @@ impl<'a> Source<'a> {
             what,
             connection: Link::Known(connection),
             path: Path::connection(connection.protocol()),
-            skip: Some(self.skip),
             choice: None,
         }
     }
@@ -1665,12 +1655,7 @@ fn end_connection<S>(
     at: &Source<'_>,
     out: Out<'_>,
 ) {
-    let ended = matches!(out, Out::Ended(..));
     connection(callbacks, state, at, out);
-    if ended {
-        // Skipping applied to this one only.
-        at.skip.take();
-    }
 }
 
 /// Passes on what happened to a connection, to the contexts it is for. Once a
@@ -1683,7 +1668,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_
     let to = match &out {
         Out::Ended(..) => facts.seen,
         Out::Connection(_, info, _) if info.started => contexts,
-        _ => contexts & !facts.done & !at.skip.asked(),
+        _ => contexts & !facts.done & !state.skips_of(of.key),
     };
     if to == 0 {
         return;
@@ -1892,7 +1877,6 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                         what,
                         connection: Link::Known(of),
                         path,
-                        skip: Some(at.skip),
                         choice: Some(choice),
                     },
                 );
@@ -1926,7 +1910,6 @@ fn discarded<S>(
             what,
             connection: Link::None,
             path: Path::NOWHERE,
-            skip: None,
             choice: None,
         };
         callback.call(state, &mut notice);
@@ -1944,7 +1927,6 @@ pub struct PacketEvent<'a> {
     selectors: &'a mut Vec<Selector>,
     keys: &'a mut Vec<Vec<Key<'static>>>,
     connection: Link<'a>,
-    skip: &'a Skip,
 }
 
 impl PacketEvent<'_> {
@@ -1957,12 +1939,6 @@ impl PacketEvent<'_> {
     /// That connection; see [`Notice::connection`].
     pub fn connection(&self) -> Option<Connection<'_>> {
         self.connection.get()
-    }
-
-    /// Says that the application is done with that connection. See
-    /// [`Notice::skip_connection`].
-    pub fn skip_connection(&self) {
-        self.skip.ask();
     }
 
     /// The packet's layers, outermost first. They are found as you ask for them,
@@ -1995,15 +1971,8 @@ impl PacketEvent<'_> {
             registry: self.registry,
             plan: self.plan,
             connection: self.connection,
-            skip: self.skip,
             source,
         }
-    }
-}
-
-impl Skips for PacketEvent<'_> {
-    fn skip(&self) -> Option<&Skip> {
-        Some(self.skip)
     }
 }
 
@@ -2013,7 +1982,6 @@ pub struct Layers<'a> {
     registry: &'a Registry,
     plan: &'a Plan,
     connection: Link<'a>,
-    skip: &'a Skip,
     source: Found<'a>,
 }
 
@@ -2040,7 +2008,6 @@ impl<'a> Iterator for Layers<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let mut notice = self.find_next()?;
         notice.connection = self.connection;
-        notice.skip = Some(self.skip);
         Some(notice)
     }
 }

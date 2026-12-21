@@ -19,9 +19,9 @@ use crate::plan::{Needs, Plan};
 use crate::stack::Matching;
 use crate::stats::{Board, Metrics};
 use crate::{
-    BuildError, Capture, CaptureRun, ContextHandle, Field, FieldId, Fragment, FragmentKey, Keys,
-    Layer, LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext,
-    ProtocolId, Registry, Selector, Stack, Timestamp, Value,
+    BuildError, Capture, CaptureRun, ContextHandle, Ctx, Field, FieldId, Fragment, FragmentKey,
+    Keys, Layer, LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet,
+    ProbeContext, ProtocolId, Registry, Selector, Stack, Timestamp, Value,
 };
 
 /// Which fields decide the worker that a packet goes to. Packets with the same
@@ -917,9 +917,10 @@ impl<S> Parallel<S> {
         let states: Vec<_> = slots
             .map(|slot| slot.and_then(Option::take).expect(TAKEN))
             .collect();
-        let typed = states
-            .into_iter()
-            .map(|state| state.downcast::<C>().map(|state| *state));
+        let typed = states.into_iter().map(|ctx| {
+            let ctx = ctx.into_any().downcast::<Ctx<C>>();
+            ctx.map(|ctx| ctx.into_state())
+        });
         typed
             .collect::<Result<_, _>>()
             .unwrap_or_else(|_| panic!("{OTHER}"))

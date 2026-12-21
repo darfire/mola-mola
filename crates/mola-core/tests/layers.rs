@@ -121,7 +121,7 @@ fn registry() -> Registry {
 }
 
 fn mola() -> Builder<Vec<Found>> {
-    let keep = |found: &mut Vec<Found>, layer: &mut Notice<'_, Layer<'_>>| {
+    let keep = |found: &mut Ctx<Vec<Found>>, layer: &mut Notice<'_, Layer<'_>>| {
         assert_eq!(layer.packet, 7);
         found.push(Found::Layer(layer.what.clone().into_owned()));
     };
@@ -202,7 +202,7 @@ fn payloads_can_be_left_alone() {
     assert_eq!(protocols(&found), [OUTER], "and nothing left over");
 
     let count = |builder: Builder<usize>| {
-        let builder = builder.on(PACKET, |count, packet| *count += packet.layers().count());
+        let builder = builder.on(PACKET, |count, packet| **count += packet.layers().count());
         run_with(builder, 0, data)
     };
     assert_eq!(count(Mola::new(registry())), 2);
