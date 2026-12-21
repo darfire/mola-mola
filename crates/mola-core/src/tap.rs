@@ -32,7 +32,12 @@ pub const MAX_TAPS: usize = 64;
 /// ```
 ///
 /// Callbacks of all taps run in the order they were registered in, those of
-/// [`Builder::on`](crate::Builder::on) included.
+/// [`Builder::on`](crate::Builder::on) included. A callback that
+/// [skips](crate::Connection::skip) a connection skips it for its own tap only.
+/// In a [parallel](crate::Parallel) run, each worker has its own copy of each tap's
+/// state, and [`Parallel::take`](crate::Parallel::take) gives them all back.
+///
+/// The `taps` example of `mola-cli` runs two on one capture.
 pub struct Tap<C> {
     state: C,
     filter: Option<Vec<Stack>>,
