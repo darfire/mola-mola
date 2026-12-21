@@ -6,7 +6,9 @@
 //!   [`GOAWAY`] for what is in some of them.
 //! - Streams: [`STREAM_START`] and [`STREAM_END`], and [`STREAM_DATA`] for what they
 //!   carry. Callbacks for the first can say how to [read](mola_core::Notice::read_as)
-//!   it.
+//!   it. Callbacks can also [skip](mola_core::Stream::skip) a stream: then its data is left
+//!   alone once nobody wants it, while its headers are still read, as later ones may
+//!   refer to them.
 //! - Messages: [`http::REQUEST`], [`http::RESPONSE`], [`http::BODY`] and [`http::END`],
 //!   the same as for HTTP/1.1.
 //!

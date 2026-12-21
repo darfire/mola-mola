@@ -59,9 +59,9 @@ pub const RETRY: EventId = EventId::new(QUIC, "retry");
 /// [`Notice::stream_id`](mola_core::Notice::stream_id) says which one this and the other
 /// events are about.
 ///
-/// A callback can say how to [read](mola_core::Notice::read_as) what the stream carries.
-/// For this and all that follows, the connection's secrets must be known: see
-/// [`Quic::with_keys`].
+/// A callback can say how to [read](mola_core::Notice::read_as) what the stream carries,
+/// or [skip](mola_core::Stream::skip) it. For this and all that follows, the connection's
+/// secrets must be known: see [`Quic::with_keys`].
 #[cfg(feature = "decrypt")]
 pub const STREAM_START: EventId = EventId::new(QUIC, "stream_start");
 /// A stream is over: whoever could send in it is done. If one side [cut it off](RESET), the

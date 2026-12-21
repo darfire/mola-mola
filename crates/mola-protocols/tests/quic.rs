@@ -346,6 +346,51 @@ mod streams {
     }
 
     #[test]
+    fn a_skipped_stream_goes_quiet() {
+        let keys = KeyLog::new();
+        keys.add(include_str!("data/quic_keys.txt"));
+        let mut registry = registry();
+        registry.register_stream(quic::Quic::with_keys(keys));
+        type Seen = (BTreeMap<u64, usize>, Log);
+        let mut mola = Mola::new(registry)
+            .on(quic::STREAM_START, |seen: &mut Seen, start| {
+                let id = start.stream_id().unwrap();
+                seen.1.push(format!("start {id}"));
+                if id == 0 {
+                    start.stream().unwrap().skip();
+                }
+            })
+            .on(quic::STREAM_END, |seen, end| {
+                seen.1.push(format!("end {}", end.stream_id().unwrap()));
+            })
+            .on(quic::STREAM_DATA, |seen, data| {
+                *seen.0.entry(data.stream_id().unwrap()).or_default() += data.bytes.len();
+            })
+            .build(Seen::default())
+            .unwrap();
+        for (reply, data) in parts() {
+            mola.process(&Packet {
+                number: 0,
+                timestamp: None,
+                link_type: LinkType::IPV4,
+                interface: 0,
+                original_len: 28 + data.len() as u32,
+                checksums: Checksums::Unknown,
+                data: &packet((40000, 443), reply, &data),
+            });
+        }
+        let stats = mola.stats().connections;
+        let (bytes, log) = mola.finish();
+        assert!(!bytes.contains_key(&0), "{bytes:?}");
+        assert_eq!(bytes.get(&8), Some(&(1257 * 2)));
+        assert!(log.contains(&"start 0".to_owned()));
+        assert!(!log.contains(&"end 0".to_owned()), "{log:?}");
+        assert!(log.contains(&"end 8".to_owned()), "{log:?}");
+        assert_eq!(stats.streams_skipped, 1);
+        assert_eq!(stats.buffered_bytes, 0);
+    }
+
+    #[test]
     fn recorded_streams() {
         let (streams, log) = find(&parts());
         // As the programs at both ends say.

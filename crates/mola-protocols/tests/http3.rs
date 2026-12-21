@@ -173,6 +173,46 @@ mod recorded {
         assert!(find(&parts(), http::HTTP.into()).is_empty());
     }
 
+    #[test]
+    fn a_skipped_stream_goes_quiet() {
+        let keys = KeyLog::new();
+        keys.add(include_str!("data/http3_keys.txt"));
+        let mut registry = registry();
+        registry.register_stream(quic::Quic::with_keys(keys));
+        type Seen = BTreeMap<u64, Vec<String>>;
+        let note = |seen: &mut Seen, id: u64, what: &str| {
+            seen.entry(id).or_default().push(what.to_owned());
+        };
+        let builder = Mola::new(registry)
+            .on(tls::DECRYPTED, |_: &mut Seen, inside| inside.read_as(Guess))
+            .on(http3::STREAM_START, move |seen, start| {
+                let id = start.stream_id().unwrap();
+                note(seen, id, "start");
+                if id == 0 {
+                    start.stream().unwrap().skip();
+                }
+            })
+            .on(http::RESPONSE, move |seen, response| {
+                note(seen, response.stream_id().unwrap(), "response");
+            })
+            // So that the streams are followed.
+            .on(http3::STREAM_DATA, move |seen, data| {
+                note(seen, data.stream_id().unwrap(), "data");
+            });
+        let (seen, stats) = run(builder, Seen::new(), 443, &parts());
+        assert_eq!(seen[&0], ["start"]);
+        let answered = |lines: &Vec<String>| lines.iter().any(|line| line == "response");
+        let others = said()
+            .into_iter()
+            .filter(|((id, server), _)| *server && *id != 0);
+        let others: Vec<_> = others.map(|((id, _), _)| id).collect();
+        assert!(!others.is_empty());
+        for id in others {
+            assert!(answered(&seen[&id]), "{id}: {:?}", seen[&id]);
+        }
+        assert_eq!(stats.connections.streams_skipped, 1);
+    }
+
     /// Whatever is missing, damaged or out of order, what is complete is right.
     #[test]
     fn lost_and_damaged() {
@@ -587,4 +627,45 @@ fn memory() {
         );
         assert!(stats.connections.buffered_bytes == 0);
     }
+}
+
+#[test]
+fn a_skipped_stream_goes_quiet() {
+    let exchange = |stream| {
+        [
+            client(stream, END, &frame(HEADERS, GET)),
+            server(stream, OPEN, &frame(HEADERS, FINE)),
+            server(stream, END, &frame(DATA, b"hi")),
+        ]
+    };
+    let parts: Vec<_> = exchange(0).into_iter().chain(exchange(4)).collect();
+    let skipping = messages()
+        .on(http3::STREAM_START, |_, start| {
+            if start.stream_id() == Some(0) {
+                start.stream().unwrap().skip();
+            }
+        })
+        // So that the streams are followed.
+        .on(http3::STREAM_DATA, |log: &mut Log, data| {
+            let text = String::from_utf8_lossy(&data.bytes);
+            log.push(format!("{} data {text}", data.stream_id().unwrap()));
+        });
+    let (log, stats) = run(skipping, Log::new(), PORT, &parts);
+    assert_eq!(
+        log,
+        [
+            ">0 stream_start [:method: GET] [:path: /]",
+            ">4 stream_start [:method: GET] [:path: /]",
+            ">4 request GET /",
+            ">4 end",
+            "<4 response 200",
+            "4 data hi",
+            "<4 body hi",
+            "<4 end",
+            "<4 stream_end",
+        ]
+    );
+    assert!(stats.errors.is_empty());
+    // Nobody wants it, so it is not followed any more.
+    assert_eq!(stats.connections.streams_skipped, 1);
 }

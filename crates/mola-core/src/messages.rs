@@ -1093,10 +1093,16 @@ impl Follower {
         if protocols.get(conversation.index).protocol() != first.protocol {
             return false;
         }
-        let Ok(at) = conversation.inner.find(first.stream) else {
-            return false;
+        let streams = &mut conversation.inner;
+        let inner = match (streams.find(first.stream), first.stream) {
+            (Ok(at), _) => &mut streams.list[at].1,
+            // Who reads all of them together has no number of its own.
+            (Err(_), None) => match &mut streams.together {
+                Some(together) => together,
+                None => return false,
+            },
+            (Err(_), Some(_)) => return false,
         };
-        let inner = &mut conversation.inner.list[at].1;
         if !rest.is_empty() {
             return inner.follower.release(protocols, rest, room);
         }
