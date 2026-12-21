@@ -1,10 +1,11 @@
 //! Several analyses on one stream of packets, each with its own state.
 
+use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
-use crate::events::{AnyCtx, Callback, Callbacks, Ctx};
+use crate::events::{Callback, Callbacks};
 use crate::{EventType, Stack};
 
 /// The most contexts in one engine, the application's own state included.
@@ -16,9 +17,9 @@ pub const MAX_CONTEXTS: usize = 64;
 /// ```
 /// # use mola_core::*;
 /// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
-/// let sizes = Context::new(0usize).on(PACKET, |bytes, event| **bytes += event.packet.data.len());
+/// let sizes = Context::new(0usize).on(PACKET, |bytes, event| *bytes += event.packet.data.len());
 /// let (builder, bytes) = Mola::new(registry)
-///     .on(PACKET, |count: &mut Ctx<u64>, _| **count += 1)
+///     .on(PACKET, |count: &mut u64, _| *count += 1)
 ///     .context(sizes);
 /// let mut mola = builder.build(0)?;
 /// for packet in packets {
@@ -57,22 +58,21 @@ impl<C: Clone + Send + 'static> Context<C> {
         self
     }
 
-    /// Calls `callback` on each `event`, with a [`Ctx`](crate::Ctx) for this context's state. As
+    /// Calls `callback` on each `event`, with this context's state. As
     /// [`Builder::on`](crate::Builder::on) does otherwise.
     pub fn on<E: EventType>(
         mut self,
         event: E,
-        callback: impl for<'a, 'b> Fn(&'b mut Ctx<C>, &'b mut E::Data<'a>) + Send + Sync + 'static,
+        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut E::Data<'a>) + Send + Sync + 'static,
     ) -> Self {
         event.register(Callback::of_context(callback), &mut self.callbacks);
         self
     }
 
     /// Its parts, as the builder keeps them.
-    /// Its parts, for context `index` of an engine.
-    pub(crate) fn into_parts(self, index: usize) -> (Source, Option<Vec<Stack>>, Callbacks<()>) {
+    pub(crate) fn into_parts(self) -> (Source, Option<Vec<Stack>>, Callbacks<()>) {
         let source = Source {
-            ctx: Mutex::new(Box::new(Ctx::of(self.state, Some(index)))),
+            state: Mutex::new(Box::new(self.state)),
             copy: copy::<C>,
         };
         (source, self.filter, self.callbacks)
@@ -117,29 +117,26 @@ impl<C> fmt::Debug for ContextHandle<C> {
 
 /// The state that a context starts with, in each worker.
 pub(crate) struct Source {
-    ctx: Mutex<Box<dyn AnyCtx>>,
-    copy: fn(&dyn AnyCtx) -> Box<dyn AnyCtx>,
+    state: Mutex<Box<dyn Any + Send>>,
+    copy: fn(&(dyn Any + Send)) -> Box<dyn Any + Send>,
 }
 
 impl Source {
     /// The state itself, for a single engine.
-    pub fn into_state(self) -> Box<dyn AnyCtx> {
-        self.ctx
+    pub fn into_state(self) -> Box<dyn Any + Send> {
+        self.state
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A copy, for a worker.
-    pub fn copy(&self) -> Box<dyn AnyCtx> {
-        let ctx = self.ctx.lock().unwrap_or_else(PoisonError::into_inner);
-        (self.copy)(&**ctx)
+    pub fn copy(&self) -> Box<dyn Any + Send> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.copy)(&**state)
     }
 }
 
-fn copy<C: Clone + Send + 'static>(ctx: &dyn AnyCtx) -> Box<dyn AnyCtx> {
-    let ctx = ctx
-        .as_any()
-        .downcast_ref::<Ctx<C>>()
-        .expect("a source keeps its type");
-    Box::new(ctx.copy())
+fn copy<C: Clone + Send + 'static>(state: &(dyn Any + Send)) -> Box<dyn Any + Send> {
+    let state = state.downcast_ref::<C>().expect("a source keeps its type");
+    Box::new(state.clone())
 }

@@ -2,7 +2,7 @@
 //!
 //! ```
 //! use mola_core::bench::Benchmark;
-//! use mola_core::{Checksums, Ctx, LinkType, Mola, PACKET, Packet, Registry};
+//! use mola_core::{Checksums, LinkType, Mola, PACKET, Packet, Registry};
 //!
 //! let packets = [Packet {
 //!     number: 1,
@@ -14,7 +14,7 @@
 //!     data: b"abc",
 //! }];
 //! let mut mola = Mola::new(Registry::new())
-//!     .on(PACKET, |layers: &mut Ctx<usize>, packet| **layers += packet.layers().count())
+//!     .on(PACKET, |layers: &mut usize, packet| *layers += packet.layers().count())
 //!     .build(0)?;
 //! # let quick = std::time::Duration::from_millis(1);
 //! let report = Benchmark::new()

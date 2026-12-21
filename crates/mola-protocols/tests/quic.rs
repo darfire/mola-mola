@@ -69,7 +69,7 @@ fn run<'a>(builder: Builder<Log>, port: u16, parts: impl IntoIterator<Item = &'a
 
 /// The type of each packet, and whose.
 fn packets() -> Builder<Log> {
-    Mola::new(registry()).on(quic::PACKET, |log: &mut Ctx<Log>, packet| {
+    Mola::new(registry()).on(quic::PACKET, |log: &mut Log, packet| {
         let Origin::Stream { direction, .. } = packet.origin else {
             panic!("not in a connection");
         };
@@ -98,7 +98,7 @@ fn every_packet() {
 
 #[test]
 fn identifiers() {
-    let builder = Mola::new(registry()).on(quic::PACKET, |log: &mut Ctx<Log>, packet| {
+    let builder = Mola::new(registry()).on(quic::PACKET, |log: &mut Log, packet| {
         let mut line = String::new();
         for id in [quic::DESTINATION_ID, quic::SOURCE_ID, quic::TOKEN] {
             let value = packet.value(id).map(|value| value.to_string());
@@ -185,7 +185,7 @@ mod hellos {
 
     fn hellos() -> Builder<Log> {
         Mola::new(registry())
-            .on(tls::CLIENT_HELLO, |log: &mut Ctx<Log>, hello| {
+            .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
                 let path: Vec<_> = hello.path().iter().map(|p| p.protocol.name()).collect();
                 assert_eq!(path, ["udp", "quic", "tls"]);
                 let name = hello.value(tls::SERVER_NAME).unwrap().to_string();
@@ -299,14 +299,13 @@ mod streams {
         keys.add(include_str!("data/quic_keys.txt"));
         let mut registry = registry();
         registry.register_stream(quic::Quic::with_keys(keys));
-        let mut builder =
-            Mola::new(registry).on(quic::STREAM_DATA, |found: &mut Ctx<Found>, data| {
-                let from_server = data.direction == Direction::FromResponder;
-                let key = (data.stream_id().unwrap(), from_server);
-                let all = found.0.entry(key).or_default();
-                assert_eq!(all.len() as u64, data.offset);
-                all.extend(&data.bytes[..]);
-            });
+        let mut builder = Mola::new(registry).on(quic::STREAM_DATA, |found: &mut Found, data| {
+            let from_server = data.direction == Direction::FromResponder;
+            let key = (data.stream_id().unwrap(), from_server);
+            let all = found.0.entry(key).or_default();
+            assert_eq!(all.len() as u64, data.offset);
+            all.extend(&data.bytes[..]);
+        });
         for event in [
             quic::STREAM_START,
             quic::STREAM_END,
@@ -317,7 +316,7 @@ mod streams {
             tls::ENCRYPTED_EXTENSIONS,
             tls::KEYS_MISSING,
         ] {
-            builder = builder.on(event, move |found: &mut Ctx<Found>, notice| {
+            builder = builder.on(event, move |found: &mut Found, notice| {
                 let id = notice.stream_id().map(|id| format!(" {id}"));
                 let error = notice.value(quic::APPLICATION_ERROR);
                 let error = error.map(|error| format!(" ({error})"));

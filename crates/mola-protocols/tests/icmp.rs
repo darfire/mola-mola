@@ -55,7 +55,7 @@ fn events(link_type: LinkType, packet: &[u8]) -> Vec<String> {
         icmpv6::NEIGHBOR_ADVERTISEMENT,
         icmpv6::REDIRECT,
     ] {
-        builder = builder.on(id, |log: &mut Ctx<Vec<String>>, event| {
+        builder = builder.on(id, |log: &mut Vec<String>, event| {
             log.push(event.id.to_string());
         });
     }

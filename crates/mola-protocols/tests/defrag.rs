@@ -371,7 +371,7 @@ fn fragments_cut_short_by_the_capture_are_left_apart() {
 #[test]
 fn reassembly_allocates_nothing_once_warmed_up() {
     let mut mola = Mola::new(mola_protocols::registry())
-        .on(udp::LAYER, |count, _| **count += 1)
+        .on(udp::LAYER, |count, _| *count += 1)
         .build(0)
         .unwrap();
     let mut sets = Vec::new();

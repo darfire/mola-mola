@@ -9,7 +9,9 @@ use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::context::Source as Initial;
 use crate::event::FieldSource;
-use crate::events::{Callback, Callbacks, ConnectionStart, Ctx, ProtocolEvent, Slot, States, bit};
+use crate::events::{
+    Asking, Asks, Callback, Callbacks, ConnectionStart, ProtocolEvent, Slot, States, bit,
+};
 use crate::keys::Key;
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
@@ -43,7 +45,7 @@ pub const MAX_LAYERS: usize = 32;
 /// # use mola_core::*;
 /// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
 /// let mut mola = Mola::new(registry)
-///     .on(PACKET, |bytes: &mut Ctx<usize>, event| **bytes += event.packet.data.len())
+///     .on(PACKET, |bytes: &mut usize, event| *bytes += event.packet.data.len())
 ///     .build(0)?;
 /// for packet in packets {
 ///     mola.process(packet);
@@ -167,13 +169,13 @@ impl<S> Builder<S> {
         self
     }
 
-    /// Calls `callback` on each `event`, with a [`Ctx`] for the application's state. Any number
+    /// Calls `callback` on each `event`, with the application's state. Any number
     /// can be registered, also for the same event, which then calls them in this
     /// order.
     pub fn on<E: EventType>(
         mut self,
         event: E,
-        callback: impl for<'a, 'b> Fn(&'b mut Ctx<S>, &'b mut E::Data<'a>) + Send + Sync + 'static,
+        callback: impl for<'a, 'b> Fn(&'b mut S, &'b mut E::Data<'a>) + Send + Sync + 'static,
     ) -> Self {
         event.register(Callback::new(Box::new(callback)), &mut self.callbacks);
         self
@@ -186,7 +188,7 @@ impl<S> Builder<S> {
         context: Context<C>,
     ) -> (Self, ContextHandle<C>) {
         let index = self.contexts.len();
-        let (initial, filter, callbacks) = context.into_parts(index);
+        let (initial, filter, callbacks) = context.into_parts();
         self.contexts.push(initial);
         self.context_filters.push(filter);
         self.callbacks.add(callbacks, index);
@@ -479,12 +481,12 @@ impl<S> Mola<S> {
 
     /// The application's state.
     pub fn state(&self) -> &S {
-        self.live.state.main.state()
+        &self.live.state.main
     }
 
     /// The application's state, for changing it between packets.
     pub fn state_mut(&mut self) -> &mut S {
-        self.live.state.main.state_mut()
+        &mut self.live.state.main
     }
 
     /// The state of a context.
@@ -494,8 +496,8 @@ impl<S> Mola<S> {
     /// If it was [taken](Self::take), or the handle is of another engine.
     pub fn state_of<C: 'static>(&self, context: ContextHandle<C>) -> &C {
         let slot = self.live.state.contexts.get(context.index);
-        let ctx = slot.and_then(Option::as_ref).expect(TAKEN);
-        ctx.as_any().downcast_ref::<Ctx<C>>().expect(OTHER).state()
+        let state = slot.and_then(Option::as_ref).expect(TAKEN);
+        state.downcast_ref().expect(OTHER)
     }
 
     /// The state of a context, for changing it between packets.
@@ -505,11 +507,8 @@ impl<S> Mola<S> {
     /// As [`state_of`](Self::state_of).
     pub fn state_of_mut<C: 'static>(&mut self, context: ContextHandle<C>) -> &mut C {
         let slot = self.live.state.contexts.get_mut(context.index);
-        let ctx = slot.and_then(Option::as_mut).expect(TAKEN);
-        ctx.as_any_mut()
-            .downcast_mut::<Ctx<C>>()
-            .expect(OTHER)
-            .state_mut()
+        let state = slot.and_then(Option::as_mut).expect(TAKEN);
+        state.downcast_mut().expect(OTHER)
     }
 
     /// Takes the state of a context, which ends it: its callbacks are not called
@@ -520,13 +519,15 @@ impl<S> Mola<S> {
     /// As [`state_of`](Self::state_of).
     pub fn take<C: 'static>(&mut self, context: ContextHandle<C>) -> C {
         let slot = self.live.state.contexts.get_mut(context.index);
-        let slot = slot.filter(|slot| slot.is_some()).expect(TAKEN);
-        assert!(
-            slot.as_ref().is_some_and(|ctx| ctx.as_any().is::<Ctx<C>>()),
-            "{OTHER}"
-        );
-        let ctx = slot.take().expect("checked").into_any();
-        ctx.downcast::<Ctx<C>>().expect("checked").into_state()
+        let state = slot.and_then(Option::take).expect(TAKEN);
+        match state.downcast() {
+            Ok(state) => *state,
+            Err(state) => {
+                // Back as it was.
+                self.live.state.contexts[context.index] = Some(state);
+                panic!("{OTHER}");
+            }
+        }
     }
 
     /// Everything counted so far. Takes longer than looking at one part, such as
@@ -575,22 +576,20 @@ impl<S> Setup<S> {
 impl<S> Live<S> {
     /// The state, and those of the contexts.
     pub fn into_states(self) -> (S, Vec<Slot>) {
-        (self.state.main.into_state(), self.state.contexts)
+        (self.state.main, self.state.contexts)
     }
 
     /// Applies what contexts said about connections they are done with. Returns
     /// the contexts that are done with `within`.
     #[cold]
-    fn apply_skips(&mut self, within: Option<(Id, ConnectionId)>) -> u64 {
-        let (state, tracker) = (&mut self.state, &mut self.tracker);
+    fn apply_skips(&mut self, within: Option<Id>) -> u64 {
         let mut done = 0;
-        state.take_skips(|id, bit| match within {
-            Some((key, number)) if number == id => {
-                tracker.skip(&key, bit);
+        for (key, bit) in self.tracker.asks().take() {
+            self.tracker.skip(&key, bit);
+            if within == Some(key) {
                 done |= bit;
             }
-            _ => tracker.skip_numbered(id, bit),
-        });
+        }
         done
     }
 
@@ -781,7 +780,7 @@ impl<S> Live<S> {
 
     pub fn finish(mut self, setup: &Setup<S>) -> S {
         self.end(setup);
-        self.state.main.into_state()
+        self.state.main
     }
 
     /// Ends what is still open.
@@ -1258,8 +1257,9 @@ impl<S> Walk<'_, S> {
 
     /// Applies what contexts said about connections they are done with.
     fn apply_skips(&mut self) {
-        if self.live.state.skipping {
-            self.skipped |= self.live.apply_skips(self.within);
+        if self.live.tracker.asks().any() {
+            let within = self.within.map(|(key, _)| key);
+            self.skipped |= self.live.apply_skips(within);
         }
     }
 
@@ -1329,7 +1329,7 @@ impl<S> Walk<'_, S> {
             }
             self.skipped |= done;
         }
-        let asked = self.within.map_or(0, |(_, id)| live.state.skips_of(id));
+        let asked = asked_of(&live.tracker, &self.within);
         let inside = self.accepted & !self.skipped & !asked;
         if events.is_empty() || inside == 0 {
             return;
@@ -1361,7 +1361,7 @@ impl<S> Walk<'_, S> {
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
                 callback.call(&mut live.state, &mut notice);
             }
-            let asked = self.within.map_or(0, |(_, id)| live.state.skips_of(id));
+            let asked = asked_of(&live.tracker, &self.within);
             live.state.active &= !asked;
             if live.state.active == 0 {
                 return;
@@ -1668,7 +1668,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_
     let to = match &out {
         Out::Ended(..) => facts.seen,
         Out::Connection(_, info, _) if info.started => contexts,
-        _ => contexts & !facts.done & !state.skips_of(facts.id),
+        _ => contexts & !facts.done & !of.asks.of(of.key),
     };
     if to == 0 {
         return;
@@ -1916,6 +1916,16 @@ fn discarded<S>(
     }
 }
 
+/// The contexts that said they are done with the packet's connection, since that
+/// was last applied.
+fn asked_of(tracker: &Tracker, within: &Option<(Id, ConnectionId)>) -> u64 {
+    let asks = tracker.asks();
+    match within {
+        Some((key, _)) if asks.any() => asks.of(key),
+        _ => 0,
+    }
+}
+
 /// A packet that passed the filter. See [`PACKET`](crate::PACKET).
 pub struct PacketEvent<'a> {
     /// The packet.
@@ -1927,6 +1937,12 @@ pub struct PacketEvent<'a> {
     selectors: &'a mut Vec<Selector>,
     keys: &'a mut Vec<Vec<Key<'static>>>,
     connection: Link<'a>,
+}
+
+impl Asking for PacketEvent<'_> {
+    fn asks(&self) -> Option<&Asks> {
+        self.connection.asks()
+    }
 }
 
 impl PacketEvent<'_> {

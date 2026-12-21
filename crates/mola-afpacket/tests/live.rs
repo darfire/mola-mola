@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mola_afpacket::{AfPacket, Block, Settings};
 use mola_core::{
-    CONNECTION_END, Capture, Captured, Checksums, ConnectionLimits, Ctx, EndReason, LinkType, Mola,
+    CONNECTION_END, Capture, Captured, Checksums, ConnectionLimits, EndReason, LinkType, Mola,
     PacketBlock, Until,
 };
 use mola_protocols::{tcp, udp};
@@ -255,7 +255,7 @@ fn workers_follow_connections_until_stopped() {
                 linger: Duration::from_millis(1),
                 ..ConnectionLimits::default()
             })
-            .on(tcp::LAYER, |found: &mut Ctx<(usize, Vec<EndReason>)>, _| {
+            .on(tcp::LAYER, |found: &mut (usize, Vec<EndReason>), _| {
                 found.0 += 1;
             })
             .on(CONNECTION_END, |found, end| found.1.push(end.reason))
@@ -286,7 +286,7 @@ fn fragments_are_put_together() {
     from.send_to(&[7; 65_507], to.local_addr().unwrap())
         .unwrap();
     let mut mola = Mola::new(mola_protocols::registry())
-        .on(udp::LAYER, |found: &mut Ctx<Vec<(u64, usize)>>, layer| {
+        .on(udp::LAYER, |found: &mut Vec<(u64, usize)>, layer| {
             found.push((layer.packet, layer.len));
         })
         .build(Vec::new())
@@ -343,7 +343,7 @@ fn the_kernel_says_which_checksums_are_unfinished() {
     unsafe { close(raw) };
 
     let mut mola = Mola::new(mola_protocols::registry())
-        .on(udp::BAD_CHECKSUM, |found: &mut Ctx<usize>, _| **found += 1)
+        .on(udp::BAD_CHECKSUM, |found: &mut usize, _| *found += 1)
         .build(0)
         .unwrap();
     mola.process(&packet);

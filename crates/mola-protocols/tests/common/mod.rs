@@ -42,7 +42,7 @@ fn keep<T>(events: &mut Vec<Event>, notice: &Notice<'_, T>, kind: EventKind) {
 /// Keeps what is found in packets: layers, leftovers and discarded payloads.
 pub fn keep_layers(registry: Registry) -> Builder<Vec<Event>> {
     let mut builder = Mola::new(registry.clone())
-        .on(UNDISSECTED, |events: &mut Ctx<Vec<Event>>, e| {
+        .on(UNDISSECTED, |events: &mut Vec<Event>, e| {
             let Undissected {
                 reason,
                 offset,
@@ -123,7 +123,7 @@ pub fn run(data: &[u8]) -> Vec<EventKind> {
 pub fn passes(stack: Stack, link_type: LinkType, data: &[u8]) -> bool {
     let mut mola = Mola::new(mola_protocols::registry())
         .filter([stack])
-        .on(PACKET, |passed, _| **passed = true)
+        .on(PACKET, |passed, _| *passed = true)
         .build(false)
         .unwrap();
     mola.process(&packet(link_type, data));

@@ -5,7 +5,7 @@
 //! HTTP/1.1 or in HTTP/2:
 //!
 //! ```
-//! use mola_core::{Ctx, Mola};
+//! use mola_core::Mola;
 //! use mola_protocols::{http, http2, registry, websocket};
 //!
 //! Mola::new(registry())
@@ -19,7 +19,7 @@
 //!             stream.read_as(websocket::WEBSOCKET);
 //!         }
 //!     })
-//!     .on(websocket::TEXT, |messages: &mut Ctx<Vec<String>>, text| {
+//!     .on(websocket::TEXT, |messages: &mut Vec<String>, text| {
 //!         messages.push(String::from_utf8_lossy(text.bytes).into_owned());
 //!     });
 //! ```

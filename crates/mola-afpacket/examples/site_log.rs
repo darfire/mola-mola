@@ -40,7 +40,7 @@ mod linux {
 
     use mola_afpacket::{AfPacket, Settings};
     use mola_core::{
-        BuildError, CONNECTION_END, Capture, CaptureStats, Captured, Connection, ConnectionId, Ctx,
+        BuildError, CONNECTION_END, Capture, CaptureStats, Captured, Connection, ConnectionId,
         Direction, Mola, Notice, Origin, Parallel, ProtocolEvent, Timestamp, Value,
     };
     use mola_protocols::keys::KeyLog;
@@ -166,7 +166,7 @@ mod linux {
         registry.register_stream(tls::Tls::with_keys(Arc::clone(&keys)));
         registry.register_stream(quic::Quic::with_keys(keys));
         Mola::new(registry)
-            .on(tls::CLIENT_HELLO, |log: &mut Ctx<Log>, hello| {
+            .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
                 if let Some(id) = hello.connection_id() {
                     let name = hello.value(tls::SERVER_NAME);
                     let name = name.map_or("(no name)".to_owned(), |name| clean(&name.to_string()));
@@ -195,11 +195,11 @@ mod linux {
             .on(CONNECTION_END, |log, end| {
                 log.open.remove(&end.id);
             })
-            .on(http::REQUEST, |ctx, request| {
+            .on(http::REQUEST, |_, request| {
                 if let Some(host) = http::header(request, "host") {
                     show(request, &clean(&host.to_string()), "HTTP", "not encrypted");
                     if let Some(connection) = request.connection() {
-                        ctx.skip_connection(connection);
+                        connection.skip();
                     }
                 }
             })
@@ -207,7 +207,7 @@ mod linux {
             .parallel(1, flow_keys())
     }
 
-    fn certificate(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+    fn certificate(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
         // The client can have one too.
         let from_server = match event.origin {
             Origin::Stream { direction, .. } | Origin::Inner { direction, .. } => {
@@ -221,7 +221,7 @@ mod linux {
         };
         // Nothing else about this connection matters.
         if let Some(connection) = event.connection() {
-            log.skip_connection(connection);
+            connection.skip();
         }
         // The server's own comes first.
         let authority = match event.value(tls::CERTIFICATE_DER) {
@@ -238,12 +238,12 @@ mod linux {
         }
     }
 
-    fn no_certificate(log: &mut Ctx<Log>, event: &Notice<'_, ProtocolEvent<'_>>, why: &str) {
+    fn no_certificate(log: &mut Log, event: &Notice<'_, ProtocolEvent<'_>>, why: &str) {
         let Some(site) = event.connection_id().and_then(|id| log.open.remove(&id)) else {
             return;
         };
         if let Some(connection) = event.connection() {
-            log.skip_connection(connection);
+            connection.skip();
         }
         let authority = match log.authorities.get(&site.name) {
             Some(authority) => format!("{authority} (from before: {why})"),

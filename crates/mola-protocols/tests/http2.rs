@@ -166,7 +166,7 @@ fn start<T>(event: &Notice<'_, T>) -> String {
     format!("{}{}", side(direction), event.stream_id().unwrap())
 }
 
-fn log(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let mut line = format!("{} {}", start(event), event.id.name());
     for id in [
         http::METHOD,
@@ -189,7 +189,7 @@ fn log(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     log.push(line);
 }
 
-fn log_data(log: &mut Ctx<Log>, data: &mut Notice<'_, StreamData<'_>>) {
+fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     let text = String::from_utf8_lossy(&data.bytes);
     log.push(format!("{} data {text}", start(data)));
 }
@@ -264,11 +264,11 @@ fn paths_and_fields() {
         http::header(event, name).map(|value| value.to_string())
     };
     let builder = Mola::new(registry())
-        .on(http2::STREAM_START, move |count: &mut Ctx<usize>, event| {
+        .on(http2::STREAM_START, move |count: &mut usize, event| {
             check(event, "tcp > http2[1]");
             assert_eq!(header(event, ":path").unwrap(), "/a");
             assert_eq!(header(event, ":authority").unwrap(), "a.example");
-            **count += 1;
+            *count += 1;
         })
         .on(http::REQUEST, move |count, event| {
             check(event, "tcp > http2[1] > http");
@@ -277,13 +277,13 @@ fn paths_and_fields() {
             assert_eq!(event.value(http::VERSION).unwrap().to_string(), "2");
             assert_eq!(header(event, "Host").unwrap(), "a.example");
             assert_eq!(event.protocol, http::HTTP);
-            **count += 1;
+            *count += 1;
         })
         .on(http::RESPONSE, move |count, event| {
             check(event, "tcp > http2[1] > http");
             assert_eq!(event.bytes, b"HTTP/2 200\r\n\r\n");
             assert_eq!(event.value(http::VERSION).unwrap().to_string(), "2");
-            **count += 1;
+            *count += 1;
         });
     let mut mola = builder.build(0).unwrap();
     process(&mut mola, &exchange(), 1400);
@@ -576,7 +576,7 @@ fn streams_are_read_as_asked() {
                     stream.read_as(Guess);
                 }
             })
-            .on(http::REQUEST, |log: &mut Ctx<Log>, request| {
+            .on(http::REQUEST, |log: &mut Log, request| {
                 let target = request.value(http::TARGET).unwrap();
                 log.push(format!("{} {target}", request.path()));
             })
@@ -700,11 +700,11 @@ fn headers_stay_apart() {
     ]);
     let mut parts = opening().to_vec();
     parts.push(client(&[frame(HEADERS, LAST, 1, &block)]));
-    let check = |count: &mut Ctx<usize>, event: &mut Notice<'_, ProtocolEvent<'_>>| {
+    let check = |count: &mut usize, event: &mut Notice<'_, ProtocolEvent<'_>>| {
         assert_eq!(http::header(event, "host"), None);
         let value = http::header(event, "a").unwrap().to_string();
         assert_eq!(value, "b  host: evil");
-        **count += 1;
+        *count += 1;
     };
     let mut mola = Mola::new(registry())
         .on(http::REQUEST, check)
@@ -725,7 +725,7 @@ fn headers_that_expand() {
     let mut parts = opening().to_vec();
     parts.push(client(&[frame(HEADERS, LAST, 1, &block)]));
     parts.push(client(&[frame(HEADERS, LAST, 3, &get("/next"))]));
-    let builder = Mola::new(registry()).on(http::REQUEST, |log: &mut Ctx<Log>, request| {
+    let builder = Mola::new(registry()).on(http::REQUEST, |log: &mut Log, request| {
         log.push((request.bytes.len() < 60_000).to_string());
     });
     let (found, stats) = run_in(builder, &parts, 1400);

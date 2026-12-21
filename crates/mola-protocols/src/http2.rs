@@ -55,7 +55,7 @@ pub const GOAWAY: EventId = EventId::new(HTTP2, "goaway");
 /// or a protocol of your own:
 ///
 /// ```
-/// use mola_core::{Ctx, Guess, Mola};
+/// use mola_core::{Guess, Mola};
 /// use mola_protocols::{http, http2, registry, tls};
 ///
 /// Mola::new(registry())
@@ -64,7 +64,7 @@ pub const GOAWAY: EventId = EventId::new(HTTP2, "goaway");
 ///             stream.read_as(Guess);
 ///         }
 ///     })
-///     .on(tls::CLIENT_HELLO, |tunneled: &mut Ctx<usize>, _| **tunneled += 1);
+///     .on(tls::CLIENT_HELLO, |tunneled: &mut usize, _| *tunneled += 1);
 /// ```
 pub const STREAM_START: EventId = EventId::new(HTTP2, "stream_start");
 /// A stream is over: both sides sent all they had, or one of them gave up on it. Then the

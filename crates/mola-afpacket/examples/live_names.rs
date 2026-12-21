@@ -25,7 +25,7 @@ mod linux {
     use std::time::Duration;
 
     use mola_afpacket::AfPacket;
-    use mola_core::{Ctx, FieldId, Metrics, Mola, Notice, ProtocolEvent, Until};
+    use mola_core::{FieldId, Metrics, Mola, Notice, ProtocolEvent, Until};
     use mola_protocols::{dns, flow_keys, registry, tls};
 
     const WORKERS: usize = 2;
@@ -64,14 +64,14 @@ mod linux {
         }
         let mut capture = Until::new(capture, stop);
         let parallel = Mola::new(registry())
-            .on(dns::QUERY, |_: &mut Ctx<()>, query| {
+            .on(dns::QUERY, |(), query| {
                 show(query, "dns", dns::QUESTION_NAME);
             })
-            .on(tls::CLIENT_HELLO, |ctx, hello| {
+            .on(tls::CLIENT_HELLO, |(), hello| {
                 show(hello, "tls", tls::SERVER_NAME);
                 // Nothing else about this connection matters.
                 if let Some(connection) = hello.connection() {
-                    ctx.skip_connection(connection);
+                    connection.skip();
                 }
             })
             .parallel(WORKERS, flow_keys())?;

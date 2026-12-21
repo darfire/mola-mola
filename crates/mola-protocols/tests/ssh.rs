@@ -50,7 +50,7 @@ fn events() -> Builder<Log> {
         ssh::ENCRYPTED,
         ssh::DISCONNECT,
     ] {
-        builder = builder.on(event, |log: &mut Ctx<Log>, event| {
+        builder = builder.on(event, |log: &mut Log, event| {
             let Origin::Stream { direction, .. } = event.origin else {
                 panic!("{:?}", event.origin);
             };
@@ -225,7 +225,7 @@ fn damage_does_no_harm() {
 
 #[test]
 fn only_versions() {
-    let builder = Mola::new(registry()).on(ssh::VERSION, |log: &mut Ctx<Log>, version| {
+    let builder = Mola::new(registry()).on(ssh::VERSION, |log: &mut Log, version| {
         log.push(version.value(ssh::SOFTWARE).unwrap().to_string());
     });
     let (found, stats) = run(builder, 22, &recording(), 1400);

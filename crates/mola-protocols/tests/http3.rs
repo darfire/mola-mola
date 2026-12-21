@@ -116,16 +116,15 @@ mod recorded {
         keys.add(include_str!("data/http3_keys.txt"));
         let mut registry = registry();
         registry.register_stream(quic::Quic::with_keys(keys));
-        let mut builder =
-            Mola::new(registry).on(tls::DECRYPTED, move |_: &mut Ctx<All>, inside| {
-                assert_eq!(inside.path().to_string(), "udp > quic > tls");
-                // If the server's answer is missing, it could also be the other one.
-                let chosen = inside.value(tls::ALPN);
-                assert!(chosen == Some("h3".into()) || chosen.is_none() && how != Guess);
-                let name = inside.value(tls::SERVER_NAME).unwrap().to_string();
-                assert_eq!(name, "host13.example.org");
-                inside.read_as(how);
-            });
+        let mut builder = Mola::new(registry).on(tls::DECRYPTED, move |_: &mut All, inside| {
+            assert_eq!(inside.path().to_string(), "udp > quic > tls");
+            // If the server's answer is missing, it could also be the other one.
+            let chosen = inside.value(tls::ALPN);
+            assert!(chosen == Some("h3".into()) || chosen.is_none() && how != Guess);
+            let name = inside.value(tls::SERVER_NAME).unwrap().to_string();
+            assert_eq!(name, "host13.example.org");
+            inside.read_as(how);
+        });
         for event in [http::REQUEST, http::RESPONSE, http::END] {
             builder = builder.on(event, move |all, notice| {
                 let id = notice.stream_id().unwrap();
@@ -296,7 +295,7 @@ fn messages() -> Builder<Log> {
         http::END,
         http3::STREAM_END,
     ] {
-        builder = builder.on(event, move |log: &mut Ctx<Log>, notice| {
+        builder = builder.on(event, move |log: &mut Log, notice| {
             let mut line = name(event, notice);
             if event == http::BODY {
                 line += &format!(" {}", String::from_utf8_lossy(notice.bytes));
@@ -483,7 +482,7 @@ fn cut_off() {
 #[test]
 fn frames() {
     let builder = bundled()
-        .on(http3::FRAME, |log: &mut Ctx<Log>, frame| {
+        .on(http3::FRAME, |log: &mut Log, frame| {
             let value = |id| frame.value(id).unwrap().to_string();
             let line = name(http3::FRAME, frame);
             log.push(format!(
@@ -544,7 +543,7 @@ fn inside() {
     ];
     let builder = bundled()
         .on(http3::STREAM_START, |_, start| start.read_as(grpc::GRPC))
-        .on(http3::STREAM_DATA, |log: &mut Ctx<Log>, data| {
+        .on(http3::STREAM_DATA, |log: &mut Log, data| {
             log.push(format!("{} at {}", data.bytes.len(), data.offset));
         })
         .on(grpc::MESSAGE, |log, message| {

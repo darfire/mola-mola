@@ -7,7 +7,7 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use mola_core::{Ctx, Guess, Mola};
+//! use mola_core::{Guess, Mola};
 //! use mola_protocols::keys::KeyLog;
 //! use mola_protocols::{http, quic, registry, tls};
 //!
@@ -18,7 +18,7 @@
 //! Mola::new(registry)
 //!     // HTTP/1.1 and HTTP/2 over TLS too.
 //!     .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
-//!     .on(http::REQUEST, |paths: &mut Ctx<Vec<String>>, request| {
+//!     .on(http::REQUEST, |paths: &mut Vec<String>, request| {
 //!         paths.extend(request.value(http::TARGET).map(|path| path.to_string()));
 //!     });
 //! ```

@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
 use mola_core::{
-    Builder, Capture, Ctx, DISCARDED, Discard, Field, Layer, Mola, OnLayer, Origin, PACKET, Packet,
+    Builder, Capture, DISCARDED, Discard, Field, Layer, Mola, OnLayer, Origin, PACKET, Packet,
     Piece, ProtocolId, Registry, UNDISSECTED, Undissected, UndissectedReason, Until, Value,
 };
 use mola_io::{CaptureReader, ChunkReader};
@@ -70,7 +70,7 @@ trait Print: 'static {
 fn events<S: Print>(registry: &Registry, stops: Vec<ProtocolId>) -> Builder<S> {
     let mut builder = Mola::new(registry.clone())
         .stop_after(stops)
-        .on(UNDISSECTED, |state: &mut Ctx<S>, rest| {
+        .on(UNDISSECTED, |state: &mut S, rest| {
             state.at(rest.packet).undissected(&rest.origin, &rest.what);
         })
         .on(DISCARDED, |state, discard| {

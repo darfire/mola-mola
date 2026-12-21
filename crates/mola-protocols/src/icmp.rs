@@ -8,10 +8,10 @@
 //! There is an event for each common kind of message:
 //!
 //! ```
-//! use mola_core::{Ctx, Mola};
+//! use mola_core::Mola;
 //! use mola_protocols::{icmp, registry};
 //!
-//! Mola::new(registry()).on(icmp::UNREACHABLE, |log: &mut Ctx<Vec<String>>, error| {
+//! Mola::new(registry()).on(icmp::UNREACHABLE, |log: &mut Vec<String>, error| {
 //!     // Such as "port unreachable"
 //!     log.extend(error.value(icmp::REASON).map(|reason| reason.to_string()));
 //! });

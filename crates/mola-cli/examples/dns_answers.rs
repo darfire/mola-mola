@@ -15,8 +15,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use mola_core::{
-    BuildError, CONNECTION_END, ConnectionId, Ctx, Mola, Notice, Parallel, ProtocolEvent,
-    Timestamp, Value,
+    BuildError, CONNECTION_END, ConnectionId, Mola, Notice, Parallel, ProtocolEvent, Timestamp,
+    Value,
 };
 use mola_io::ChunkReader;
 use mola_protocols::dns::{self, Section};
@@ -77,7 +77,7 @@ fn main() -> ExitCode {
 
 fn matcher(workers: usize) -> Result<Parallel<Found>, BuildError> {
     Mola::new(registry())
-        .on(dns::QUERY, |found: &mut Ctx<Found>, query| {
+        .on(dns::QUERY, |found: &mut Found, query| {
             if let (Some(connection), Some(asked)) = (query.connection_id(), asked(query)) {
                 let open = found.open.entry(connection).or_default();
                 // A client that gets no answer may send the same again.

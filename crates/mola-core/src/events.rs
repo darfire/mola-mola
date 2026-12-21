@@ -5,11 +5,11 @@
 //! layers, and an [`OnStreamData`] if it provides streams.
 
 use std::any::Any;
-use std::cell::{Cell, RefMut};
-use std::fmt;
-use std::ops::{Deref, DerefMut, Range};
+use std::cell::{Cell, RefCell};
+use std::ops::{Deref, Range};
 
 use crate::connection::{Connection, Link};
+use crate::connections::Id;
 
 use crate::keys::Key;
 use crate::panics;
@@ -46,7 +46,7 @@ impl<T> Notice<'_, T> {
     /// ```
     /// # use mola_core::*;
     /// # fn example(registry: Registry) -> Builder<Vec<String>> {
-    /// Mola::new(registry).on(CONNECTION_END, |log: &mut Ctx<Vec<String>>, end| {
+    /// Mola::new(registry).on(CONNECTION_END, |log: &mut Vec<String>, end| {
     ///     if let Some(connection) = end.connection() {
     ///         let (from, to) = (connection.initiator(), connection.responder());
     ///         log.push(format!("{from} to {to}: {:?}", connection.bytes()));
@@ -187,206 +187,83 @@ impl<'a> Deref for ProtocolEvent<'a> {
 /// Workers share callbacks, so they cannot change what they capture; they change
 /// the state of their context, `S`.
 type Function<S, E> =
-    dyn for<'a, 'b> Fn(&'b mut Ctx<S>, &'b mut <E as EventType>::Data<'a>) + Send + Sync;
+    dyn for<'a, 'b> Fn(&'b mut S, &'b mut <E as EventType>::Data<'a>) + Send + Sync;
 
-/// What a callback works with: the state of its [context](crate::Context), or the
-/// application's own, and what it says about connections. Gives direct access to
-/// the state.
-pub struct Ctx<C> {
-    state: C,
-    /// Which context it is of: 0 for the application's own, then one more than the
-    /// context's index.
-    owner: usize,
-    /// Connections that the context is done with, since the engine last looked.
-    skips: Vec<ConnectionId>,
+/// Which contexts are done with which connections, as callbacks say.
+#[derive(Debug)]
+pub struct Asks {
+    /// The bit of the context whose callback runs now: the application's own,
+    /// unless a callback of another context runs.
+    current: Cell<u64>,
+    /// Connections that contexts are done with, since the engine last looked.
+    skips: RefCell<Vec<(Id, u64)>>,
 }
 
-impl<C> Ctx<C> {
-    /// The application's own, with `None`, or that of context `index`.
-    pub(crate) fn of(state: C, index: Option<usize>) -> Self {
+impl Default for Asks {
+    fn default() -> Self {
         Self {
-            state,
-            owner: index.map_or(0, |index| index + 1),
-            skips: Vec::new(),
+            current: Cell::new(bit(None)),
+            skips: RefCell::new(Vec::new()),
         }
     }
+}
 
-    /// Another with a copy of the state, for a worker.
-    pub(crate) fn copy(&self) -> Self
-    where
-        C: Clone,
-    {
-        Self::of(self.state.clone(), self.owner.checked_sub(1))
+impl Asks {
+    /// The context of the callback that runs now is done with this connection.
+    pub(crate) fn skip(&self, key: Id) {
+        self.skips.borrow_mut().push((key, self.current.get()));
     }
 
-    pub(crate) fn into_state(self) -> C {
-        self.state
+    /// Whether any context said so, since the last time they were taken.
+    pub(crate) fn any(&self) -> bool {
+        !self.skips.borrow().is_empty()
     }
 
-    /// The state.
-    pub fn state(&self) -> &C {
-        &self.state
+    /// The contexts that are done with this connection, since the last time they
+    /// were taken.
+    pub(crate) fn of(&self, key: &Id) -> u64 {
+        let skips = self.skips.borrow();
+        let ours = skips.iter().filter(|(skipped, _)| skipped == key);
+        ours.fold(0, |bits, (_, bit)| bits | bit)
     }
 
-    /// The state, to change it.
-    pub fn state_mut(&mut self) -> &mut C {
-        &mut self.state
-    }
-
-    /// Says that this context is done with a connection: `connection`, or the one
-    /// numbered so, such as a [`ConnectionId`] kept from an earlier event. Once every
-    /// context that saw it is, that saves the work of following it.
-    ///
-    /// From now on, nothing that it carries causes events for this context:
-    /// neither its stream nor the layers inside, in this packet or later ones. Only
-    /// [`CONNECTION_END`] still happens. So do events about the layers up to the
-    /// connection's own, and [`PACKET`], since those are about packets. Other
-    /// contexts go on as before.
-    ///
-    /// Takes effect once the callbacks for the current event are done: the others for
-    /// it still run. Has no effect on connections that ended or are not tracked.
-    /// Connections other than that of the current event take looking for.
-    pub fn skip_connection(&mut self, connection: impl Into<ConnectionId>) {
-        self.skips.push(connection.into());
-    }
-
-    /// What this context keeps about `connection`: one value of each type, made with
-    /// `T::default()` when first asked for. Other contexts keep their own.
-    ///
-    /// Dropped once [`CONNECTION_END`] callbacks are done with it, or at the end of
-    /// the run. Not counted in the memory limits.
-    ///
-    /// # Panics
-    ///
-    /// If what is kept about that connection, of any type or context, is still
-    /// borrowed: let the earlier one go first.
-    pub fn connection_data<'c, T: Default + Send + 'static>(
-        &self,
-        connection: Connection<'c>,
-    ) -> RefMut<'c, T> {
-        connection.facts.data.get(self.owner)
+    /// The connections that contexts are done with, and forgets them.
+    pub(crate) fn take(&self) -> Vec<(Id, u64)> {
+        self.skips.take()
     }
 }
 
-impl<C> Deref for Ctx<C> {
-    type Target = C;
+/// What callbacks get, as far as saying whose they are goes.
+pub trait Asking {
+    #[doc(hidden)]
+    fn asks(&self) -> Option<&Asks>;
+}
 
-    fn deref(&self) -> &C {
-        &self.state
+impl<T> Asking for Notice<'_, T> {
+    fn asks(&self) -> Option<&Asks> {
+        self.connection.asks()
     }
 }
 
-impl<C> DerefMut for Ctx<C> {
-    fn deref_mut(&mut self) -> &mut C {
-        &mut self.state
-    }
-}
-
-impl<C: fmt::Debug> fmt::Debug for Ctx<C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Ctx")
-            .field("state", &self.state)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The `Ctx` of a context, whatever its state.
-pub(crate) trait AnyCtx: Send {
-    fn skips(&mut self) -> &mut Vec<ConnectionId>;
-    fn queued(&self) -> &[ConnectionId];
-    fn as_any(&self) -> &dyn Any;
-    fn as_any_mut(&mut self) -> &mut dyn Any;
-    fn into_any(self: Box<Self>) -> Box<dyn Any>;
-}
-
-impl<C: Send + 'static> AnyCtx for Ctx<C> {
-    fn skips(&mut self) -> &mut Vec<ConnectionId> {
-        &mut self.skips
-    }
-
-    fn queued(&self) -> &[ConnectionId] {
-        &self.skips
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-
-    fn into_any(self: Box<Self>) -> Box<dyn Any> {
-        self
-    }
-}
-
-/// The `Ctx` of a [context](crate::Context), or nothing once its state was taken.
-pub(crate) type Slot = Option<Box<dyn AnyCtx>>;
+/// The state of a [context](crate::Context), or nothing once it was taken.
+pub(crate) type Slot = Option<Box<dyn Any + Send>>;
 
 /// The states of a run: the application's own, and one for each context.
 pub(crate) struct States<S> {
-    pub main: Ctx<S>,
+    pub main: S,
     pub contexts: Vec<Slot>,
     /// The contexts whose callbacks are called now, a bit each: the application's
     /// own first.
     pub active: u64,
-    /// Whether a context said that it is done with a connection.
-    pub skipping: bool,
 }
 
 impl<S> States<S> {
     pub fn new(main: S, contexts: Vec<Slot>) -> Self {
         Self {
-            main: Ctx::of(main, None),
+            main,
             contexts,
             active: u64::MAX,
-            skipping: false,
         }
-    }
-
-    /// The contexts that said they are done with this connection, since they were
-    /// last taken.
-    pub fn skips_of(&self, id: ConnectionId) -> u64 {
-        if !self.skipping {
-            return 0;
-        }
-        let mut bits = 0;
-        if self.main.skips.contains(&id) {
-            bits |= bit(None);
-        }
-        for (index, slot) in self.contexts.iter().enumerate() {
-            if slot.as_ref().is_some_and(|ctx| ctx.queued().contains(&id)) {
-                bits |= bit(Some(index));
-            }
-        }
-        bits
-    }
-
-    /// Hands over each connection that a context is done with, with its bit, and
-    /// forgets them.
-    pub fn take_skips(&mut self, mut each: impl FnMut(ConnectionId, u64)) {
-        if !std::mem::take(&mut self.skipping) {
-            return;
-        }
-        for id in self.main.skips.drain(..) {
-            each(id, bit(None));
-        }
-        for (index, slot) in self.contexts.iter_mut().enumerate() {
-            if let Some(ctx) = slot {
-                for id in ctx.skips().drain(..) {
-                    each(id, bit(Some(index)));
-                }
-            }
-        }
-    }
-
-    /// Notes whether any context said that it is done with a connection.
-    fn note_skips(&mut self) {
-        let contexts = self.contexts.iter().flatten();
-        let any =
-            !self.main.skips.is_empty() || contexts.into_iter().any(|c| !c.queued().is_empty());
-        self.skipping |= any;
     }
 }
 
@@ -428,14 +305,11 @@ impl<S, E: EventType> Callback<S, E> {
 
     /// A callback of a context, with a state of type `C`.
     pub(crate) fn of_context<C: 'static>(
-        function: impl for<'a, 'b> Fn(&'b mut Ctx<C>, &'b mut E::Data<'a>) + Send + Sync + 'static,
+        function: impl for<'a, 'b> Fn(&'b mut C, &'b mut E::Data<'a>) + Send + Sync + 'static,
     ) -> Self {
         let function = move |slot: &mut Slot, data: &mut E::Data<'_>| {
-            let ctx = slot
-                .as_mut()
-                .and_then(|ctx| ctx.as_any_mut().downcast_mut::<Ctx<C>>());
-            if let Some(ctx) = ctx {
-                function(ctx, data);
+            if let Some(state) = slot.as_mut().and_then(|state| state.downcast_mut::<C>()) {
+                function(state, data);
             }
         };
         Self {
@@ -474,14 +348,17 @@ impl<S, E: EventType> Callback<S, E> {
     #[inline]
     fn call_now(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
         match &self.function {
-            Of::Main(function) => {
-                function(&mut states.main, data);
-                states.skipping |= !states.main.skips.is_empty();
-            }
+            Of::Main(function) => function(&mut states.main, data),
             Of::Context(function) => {
-                let slot = &mut states.contexts[self.context];
-                function(slot, data);
-                states.skipping |= slot.as_ref().is_some_and(|ctx| !ctx.queued().is_empty());
+                // Only events with a connection can skip it, so the others pay
+                // nothing.
+                if let Some(asks) = data.asks() {
+                    asks.current.set(self.bit);
+                }
+                function(&mut states.contexts[self.context], data);
+                if let Some(asks) = data.asks() {
+                    asks.current.set(bit(None));
+                }
             }
         }
     }
@@ -490,8 +367,10 @@ impl<S, E: EventType> Callback<S, E> {
     #[inline(never)]
     fn call_caught(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
         panics::guard(None, || self.call_now(states, data));
-        // In case it panicked after asking.
-        states.note_skips();
+        // In case it panicked before saying whose callbacks run.
+        if let Some(asks) = data.asks() {
+            asks.current.set(bit(None));
+        }
     }
 }
 
@@ -653,7 +532,7 @@ mod sealed {
 /// A kind of event, for [`Builder::on`](crate::Builder::on).
 pub trait EventType: Copy + sealed::Sealed + 'static {
     /// What callbacks get.
-    type Data<'a>;
+    type Data<'a>: Asking;
 
     #[doc(hidden)]
     fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>);

@@ -63,7 +63,7 @@ fn conversation(port: u16, parts: &[Part<'_>], size: usize) -> Vec<Vec<u8>> {
 type Log = Vec<String>;
 
 /// Logs an event. Pieces of one body are put together.
-fn log(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let Origin::Stream { direction, place } = &event.origin else {
         panic!("not from a stream: {:?}", event.origin);
     };
@@ -261,7 +261,7 @@ fn unclear_lengths_are_reported() {
 #[test]
 fn headers_can_be_looked_up() {
     let mut mola = Mola::new(registry())
-        .on(http::REQUEST, |log: &mut Ctx<Log>, request| {
+        .on(http::REQUEST, |log: &mut Log, request| {
             for name in ["host", "X-Long", "x-twice", "none"] {
                 let value = http::header(request, name).map(|value| value.to_string());
                 log.push(format!("{value:?}"));
@@ -434,14 +434,14 @@ fn only_what_is_wanted() {
         Server(b"HTTP/1.1 201 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
         Server(b"HTTP/1.1 202 OK\r\n\r\n"),
     ];
-    let builder = Mola::new(registry()).on(http::RESPONSE, |log: &mut Ctx<Log>, response| {
+    let builder = Mola::new(registry()).on(http::RESPONSE, |log: &mut Log, response| {
         log.push(response.value(http::STATUS).unwrap().to_string());
     });
     let (found, stats) = run_with(builder, &conversation(80, &parts, 1000));
     assert_eq!(found, ["200", "201", "202"]);
     assert_eq!(stats.connections.buffered_bytes, 0);
     // Ends of bodies can be had without the bodies.
-    let builder = Mola::new(registry()).on(http::END, |log: &mut Ctx<Log>, end| {
+    let builder = Mola::new(registry()).on(http::END, |log: &mut Log, end| {
         log.push(end.packet.to_string());
     });
     let (found, _) = run_with(builder, &conversation(80, &parts, 1000));

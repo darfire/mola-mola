@@ -64,7 +64,7 @@ pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
 /// [`Notice::read_as`](mola_core::Notice::read_as):
 ///
 /// ```
-/// use mola_core::{Ctx, Guess, Mola};
+/// use mola_core::{Guess, Mola};
 /// use mola_protocols::keys::KeyLog;
 /// use mola_protocols::{http, registry, tls};
 ///
@@ -73,7 +73,7 @@ pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
 /// registry.register_stream(tls::Tls::with_keys(keys));
 /// Mola::new(registry)
 ///     .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
-///     .on(http::REQUEST, |paths: &mut Ctx<Vec<String>>, request| {
+///     .on(http::REQUEST, |paths: &mut Vec<String>, request| {
 ///         paths.extend(request.value(http::TARGET).map(|path| path.to_string()));
 ///     });
 /// ```

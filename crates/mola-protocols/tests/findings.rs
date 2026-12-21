@@ -52,7 +52,7 @@ fn at<T>(notice: &Notice<'_, T>, direction: Direction) -> String {
 
 fn everything() -> Builder<Log> {
     Mola::new(registry())
-        .on(tcp::STREAM_RETRANSMISSION, |log: &mut Ctx<Log>, e| {
+        .on(tcp::STREAM_RETRANSMISSION, |log: &mut Log, e| {
             log.push(format!(
                 "{}: {} again at {}",
                 at(e, e.direction),
@@ -128,28 +128,28 @@ fn one_finding_alone_is_enough_to_follow_streams() {
     };
     let mola = || Mola::new(registry());
     assert_eq!(
-        count(mola().on(tcp::STREAM_RETRANSMISSION, |n, _| **n += 1)),
+        count(mola().on(tcp::STREAM_RETRANSMISSION, |n, _| *n += 1)),
         (1, 2)
     );
     assert_eq!(
-        count(mola().on(tcp::STREAM_OUT_OF_ORDER, |n, _| **n += 1)),
+        count(mola().on(tcp::STREAM_OUT_OF_ORDER, |n, _| *n += 1)),
         (1, 2)
     );
     assert_eq!(
-        count(mola().on(tcp::STREAM_CONFLICT, |n, _| **n += 1)),
+        count(mola().on(tcp::STREAM_CONFLICT, |n, _| *n += 1)),
         (1, 1)
     );
     // This one is about a packet, and follows nothing.
-    assert_eq!(count(mola().on(tcp::ZERO_WINDOW, |n, _| **n += 1)), (0, 1));
+    assert_eq!(count(mola().on(tcp::ZERO_WINDOW, |n, _| *n += 1)), (0, 1));
 }
 
 #[test]
 fn findings_can_skip_the_connection_and_workers_agree() {
     let datas = conversation();
     let mut mola = everything()
-        .on(tcp::STREAM_RETRANSMISSION, |ctx, e| {
+        .on(tcp::STREAM_RETRANSMISSION, |_, e| {
             if let Some(connection) = e.connection() {
-                ctx.skip_connection(connection);
+                connection.skip();
             }
         })
         .build(Log::new())

@@ -93,7 +93,7 @@ fn builder() -> Builder<Vec<String>> {
         icmp::BAD_CHECKSUM,
         icmpv6::BAD_CHECKSUM,
     ] {
-        builder = builder.on(id, |log: &mut Ctx<Vec<String>>, event| {
+        builder = builder.on(id, |log: &mut Vec<String>, event| {
             assert_eq!(event.bytes.len(), 2);
             log.push(event.id.to_string());
         });
@@ -332,7 +332,7 @@ fn workers_agree() {
         .map(|(number, data)| packet(number, data, Checksums::Unknown))
         .collect();
     let mola = Mola::new(registry())
-        .on(tcp::BAD_CHECKSUM, |log: &mut Ctx<Vec<u64>>, event| {
+        .on(tcp::BAD_CHECKSUM, |log: &mut Vec<u64>, event| {
             log.push(event.packet);
         })
         .parallel(3, flow_keys())
@@ -383,7 +383,7 @@ fn forged_segments_stay_out_of_the_stream() {
         (true, ["bad 2", "bad 4", "GET /secret", " HTTP"]),
     ] {
         let builder = Mola::new(registry())
-            .on(tcp::STREAM_DATA, |log: &mut Ctx<Vec<String>>, data| {
+            .on(tcp::STREAM_DATA, |log: &mut Vec<String>, data| {
                 log.push(String::from_utf8_lossy(&data.bytes).into_owned());
             })
             .on(tcp::BAD_CHECKSUM, |log, e| {
@@ -422,7 +422,7 @@ fn nothing_inside_is_looked_at() {
     let tunnel = v4(17, &udp_to(&V4, 4789, &vxlan));
     let run = |data: &[u8], verify| {
         let builder = Mola::new(registry())
-            .on(dns::QUERY, |log: &mut Ctx<Vec<String>>, _| {
+            .on(dns::QUERY, |log: &mut Vec<String>, _| {
                 log.push("query".into())
             })
             .on(CONNECTION_START, |log, _| log.push("connection".into()));
@@ -468,17 +468,16 @@ fn layers_found_on_demand_agree() {
         (cut, "ipv4 tcp"),
     ] {
         let builder = || {
-            Mola::new(registry()).verify_checksums().on(
-                PACKET,
-                |log: &mut Ctx<Vec<String>>, packet| {
+            Mola::new(registry())
+                .verify_checksums()
+                .on(PACKET, |log: &mut Vec<String>, packet| {
                     let names = packet.layers().map(|layer| {
                         let wrong = layer.error == Some(DissectError::BadChecksum);
                         format!("{}{}", layer.protocol, if wrong { "!" } else { "" })
                     });
                     let names: Vec<_> = names.collect();
                     log.push(names.join(" "));
-                },
-            )
+                })
         };
         assert_eq!(run(&[packet], builder()), [expected]);
         // Found before the callback asks. Only then do fragments wait for the rest.
@@ -518,11 +517,11 @@ fn forged_fragments_change_nothing() {
         .map(|(number, data)| packet(number, data, Checksums::Unknown))
         .collect();
     let count = |workers, verify: bool| {
-        let builder = Mola::new(registry()).on(udp::LAYER, |found: &mut Ctx<u64>, layer| {
-            **found += u64::from(layer.error.is_none() && layer.len == 108);
+        let builder = Mola::new(registry()).on(udp::LAYER, |found: &mut u64, layer| {
+            *found += u64::from(layer.error.is_none() && layer.len == 108);
         });
         // Some are complete, but with what was forged.
-        let builder = builder.on(udp::BAD_CHECKSUM, |found, _| **found -= 1);
+        let builder = builder.on(udp::BAD_CHECKSUM, |found, _| *found -= 1);
         let builder = match verify {
             true => builder.verify_checksums(),
             false => builder,
@@ -547,7 +546,7 @@ fn what_cannot_be_checked_is_let_through() {
     let mut data = segment(1, ACK, b"hello", false);
     let count = |data: &[u8], checksums| {
         let builder = Mola::new(registry())
-            .on(tcp::STREAM_DATA, |log: &mut Ctx<Vec<String>>, _| {
+            .on(tcp::STREAM_DATA, |log: &mut Vec<String>, _| {
                 log.push("data".into());
             })
             .verify_checksums();

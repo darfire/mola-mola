@@ -341,7 +341,7 @@ fn timeouts_happen_on_a_quiet_link() {
                 idle: Some(Duration::from_millis(500)),
                 ..ConnectionLimits::default()
             })
-            .on(CONNECTION_END, |ends: &mut Ctx<Vec<EndReason>>, end| {
+            .on(CONNECTION_END, |ends: &mut Vec<EndReason>, end| {
                 ends.push(end.reason);
             })
             .parallel(workers, mola_protocols::flow_keys())
@@ -402,8 +402,8 @@ fn a_panicking_worker_ends_the_run_with_an_error() {
     let frames = traffic();
     let packets = packets(&frames);
     let result = Mola::new(mola_protocols::registry())
-        .on(PACKET, |worker: &mut Ctx<usize>, event| {
-            if **worker == 1 && event.packet.number > 100 {
+        .on(PACKET, |worker: &mut usize, event| {
+            if *worker == 1 && event.packet.number > 100 {
                 panic!("on purpose");
             }
         })
@@ -662,7 +662,7 @@ fn stack_keys_that_cannot_compile_are_refused() {
 /// at fixed offsets.
 fn distributed(filter: &[Stack], packets: &[Packet<'_>], fast: bool) -> Vec<u64> {
     let states = Mola::new(mola_protocols::registry())
-        .on(PACKET, |seen: &mut Ctx<Vec<u64>>, event| {
+        .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number);
         })
         .parallel(3, mola_protocols::flow_keys())
@@ -723,7 +723,7 @@ fn only_matching_packets_are_distributed() {
         // The same as the filter of a single engine.
         let mut mola = Mola::new(mola_protocols::registry())
             .filter(filter.clone())
-            .on(PACKET, |seen: &mut Ctx<Vec<u64>>, event| {
+            .on(PACKET, |seen: &mut Vec<u64>, event| {
                 seen.push(event.packet.number);
             })
             .build(Vec::new())
@@ -806,7 +806,7 @@ fn a_cut_first_fragment_is_judged_as_it_is() {
 fn noting(filter: Stack) -> Context<Vec<u64>> {
     Context::new(Vec::new())
         .filter([filter])
-        .on(PACKET, |seen: &mut Ctx<Vec<u64>>, event| {
+        .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number)
         })
 }
@@ -852,7 +852,7 @@ fn packets_that_no_context_takes_are_not_distributed() {
         let web = noting(ip().layer(tcp::TCP).test(tcp::port(443)));
         let (mut builder, _) = Mola::new(mola_protocols::registry()).context(web);
         if everything {
-            let count = Context::new(0u64).on(PACKET, |count, _| **count += 1);
+            let count = Context::new(0u64).on(PACKET, |count, _| *count += 1);
             builder = builder.context(count).0;
         }
         let parallel = builder.parallel(2, mola_protocols::flow_keys()).unwrap();
@@ -866,33 +866,4 @@ fn packets_that_no_context_takes_are_not_distributed() {
         0,
         "a context without a filter takes all"
     );
-}
-
-#[test]
-fn workers_keep_their_own_connection_data() {
-    // Packets of each connection, as each worker counts them.
-    let count = || {
-        Context::new(Vec::new())
-            .on(PACKET, |ctx: &mut Ctx<Vec<(u64, u64)>>, packet| {
-                if let Some(connection) = packet.connection() {
-                    *ctx.connection_data::<u64>(connection) += 1;
-                }
-            })
-            .on(CONNECTION_END, |ctx, end| {
-                let packets = *ctx.connection_data::<u64>(end.connection().unwrap());
-                ctx.push((end.packets.iter().sum(), packets));
-            })
-    };
-    let frames = traffic();
-    let packets = packets(&frames);
-    for workers in [1, 3] {
-        let (builder, handle) = Mola::new(mola_protocols::registry()).context(count());
-        let parallel = builder
-            .parallel(workers, mola_protocols::flow_keys())
-            .unwrap();
-        parallel.run(packets.iter().copied(), |_| ()).unwrap();
-        let counts = parallel.take(handle).concat();
-        assert!(counts.len() > 50);
-        assert!(counts.iter().all(|(all, seen)| all == seen), "{counts:?}");
-    }
 }

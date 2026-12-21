@@ -302,7 +302,7 @@ fn with_secrets(mut registry: mola_core::Registry) -> Builder<()> {
         keys.add(line);
     }
     registry.register_stream(tls::Tls::with_keys(keys));
-    Mola::new(registry).on(tls::DECRYPTED, |_, inside| {
+    Mola::new(registry).on(tls::DECRYPTED, |(), inside| {
         DECRYPTED.fetch_add(1, Ordering::Relaxed);
         inside.read_as(http::HTTP);
     })
@@ -319,7 +319,7 @@ fn builder(limit: usize) -> Builder<()> {
     veil::register(&mut registry);
     with_secrets(registry)
         .on(veil::OPENED, |_, opened| opened.read_as(http::HTTP))
-        .on(CONNECTION_PACKET, |_, _| {})
+        .on(CONNECTION_PACKET, |(), _| {})
         .on(tcp::STREAM_DATA, |_, _| {})
         .on(http::REQUEST, |_, request| {
             if request.path().contains(http2::HTTP2) {

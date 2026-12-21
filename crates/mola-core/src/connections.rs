@@ -5,7 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
 
-use crate::connection::{Connection, Data, Facts, Pairs};
+use crate::connection::{Connection, Facts, Pairs};
+use crate::events::Asks;
 use crate::hash::Seeded;
 use crate::memory::{ALLOCATION, Memory, Pool};
 use crate::messages::{FOLLOWING, Follower, Message, Protocols, Room};
@@ -282,6 +283,8 @@ pub(crate) struct Tracker {
     buffers: Buffers,
     protocols: Protocols,
     room: Room,
+    /// Where callbacks say which connections they are done with.
+    asks: Asks,
 }
 
 /// How often silent connections are looked for, in capture time. Timeouts are
@@ -359,6 +362,7 @@ impl Tracker {
                 inner_streams: limits.inner_streams,
                 inner_refused: 0,
             },
+            asks: Asks::default(),
         }
     }
 
@@ -426,6 +430,7 @@ impl Tracker {
         let connection = Connection {
             key: &id,
             facts: &flow.facts,
+            asks: &self.asks,
         };
         let skipped = flow.skipped;
         let done = if skipped { u64::MAX } else { flow.facts.done };
@@ -485,17 +490,24 @@ impl Tracker {
         // Remembered a little longer, for its last packets.
         flow.idle = linger;
         self.count(reason);
-        out(end_of(&id, &flow, reason));
-        // Nothing is reported about it any more.
-        flow.facts.data.clear();
+        out(end_of(&id, &flow, reason, &self.asks));
         self.table.insert(id, flow);
         self.queue(id);
         done
     }
 
+    /// Where callbacks say which connections they are done with.
+    pub fn asks(&self) -> &Asks {
+        &self.asks
+    }
+
     pub fn get<'a>(&'a self, key: &'a Id) -> Option<Connection<'a>> {
         let facts = &self.table.get(key)?.facts;
-        Some(Connection { key, facts })
+        Some(Connection {
+            key,
+            facts,
+            asks: &self.asks,
+        })
     }
 
     /// How many streams each stream protocol gave up on, by its place in the list.
@@ -521,15 +533,6 @@ impl Tracker {
             for stream in streams.iter_mut() {
                 stream.release(&mut self.buffers);
             }
-        }
-    }
-
-    /// As [`skip`](Self::skip), for the connection of number `id`, wherever it is.
-    #[cold]
-    pub fn skip_numbered(&mut self, id: ConnectionId, contexts: u64) {
-        let key = self.table.iter().find(|(_, flow)| flow.facts.id == id);
-        if let Some(key) = key.map(|(key, _)| *key) {
-            self.skip(&key, contexts);
         }
     }
 
@@ -593,7 +596,7 @@ impl Tracker {
         }
         self.flush(id, &mut flow, out);
         self.count(reason);
-        out(end_of(id, &flow, reason));
+        out(end_of(id, &flow, reason, &self.asks));
     }
 
     /// Passes on what a connection's streams still hold, with gaps for the
@@ -602,6 +605,7 @@ impl Tracker {
         let connection = Connection {
             key: id,
             facts: &flow.facts,
+            asks: &self.asks,
         };
         if let Some(streams) = &mut flow.streams {
             for (stream, direction) in streams
@@ -657,7 +661,6 @@ impl Tracker {
                     bytes: [0; 2],
                     seen: 0,
                     done: 0,
-                    data: Data::default(),
                 },
                 serial: self.serial,
                 queued_at: None,
@@ -772,7 +775,7 @@ fn observe(flow: &mut Flow, seen: &Seen, started: bool) -> (ConnectionInfo, Opti
     (info, reason.filter(|_| !flow.ended))
 }
 
-fn end_of<'a>(key: &'a Id, flow: &'a Flow, reason: EndReason) -> Out<'a> {
+fn end_of<'a>(key: &'a Id, flow: &'a Flow, reason: EndReason, asks: &'a Asks) -> Out<'a> {
     let end = ConnectionEnd {
         id: flow.facts.id,
         protocol: key.0,
@@ -783,7 +786,7 @@ fn end_of<'a>(key: &'a Id, flow: &'a Flow, reason: EndReason) -> Out<'a> {
         bytes: flow.facts.bytes,
     };
     let facts = &flow.facts;
-    Out::Ended(Connection { key, facts }, end)
+    Out::Ended(Connection { key, facts, asks }, end)
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 
-use mola_core::{BuildError, CONNECTION_END, ConnectionId, Ctx, Mola, Parallel, Value};
+use mola_core::{BuildError, CONNECTION_END, ConnectionId, Mola, Parallel, Value};
 use mola_io::ChunkReader;
 use mola_protocols::{flow_keys, registry, tls};
 
@@ -47,7 +47,7 @@ fn main() -> ExitCode {
 
 fn harvester(workers: usize) -> Result<Parallel<Found>, BuildError> {
     Mola::new(registry())
-        .on(tls::CLIENT_HELLO, |found: &mut Ctx<Found>, hello| {
+        .on(tls::CLIENT_HELLO, |found: &mut Found, hello| {
             let Some(id) = hello.connection_id() else {
                 return;
             };
@@ -77,7 +77,7 @@ fn harvester(workers: usize) -> Result<Parallel<Found>, BuildError> {
             }
             // Nothing else about this connection matters.
             if let Some(connection) = hello.connection() {
-                found.skip_connection(connection);
+                connection.skip();
             }
         })
         // For those that the server never accepted.

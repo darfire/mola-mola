@@ -18,8 +18,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use mola_core::{
-    BuildError, CONNECTION_START, Ctx, Field, Mola, Notice, Origin, PACKET, PacketEvent,
-    ProtocolEvent, UNDISSECTED, UndissectedReason, Value,
+    BuildError, CONNECTION_START, Field, Mola, Notice, Origin, PACKET, PacketEvent, ProtocolEvent,
+    UNDISSECTED, UndissectedReason, Value,
 };
 use mola_io::CaptureReader;
 use mola_protocols::{dns, registry, tcp, tls};
@@ -72,7 +72,7 @@ fn analyzer(only: Option<u64>) -> Result<Mola<Tree>, BuildError> {
         // After everything else about the packet, so that the notes are complete.
         .on(PACKET, packet)
         .defragment()
-        .on(UNDISSECTED, |tree: &mut Ctx<Tree>, rest| {
+        .on(UNDISSECTED, |tree: &mut Tree, rest| {
             let range = rest.offset..rest.offset + rest.len;
             let reason = match rest.reason {
                 // A stream's protocol may still read it, with what came before.
@@ -131,7 +131,7 @@ impl Tree {
 }
 
 /// Adds a message found in a stream. It may have started in earlier packets.
-fn message(tree: &mut Ctx<Tree>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn message(tree: &mut Tree, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     if tree.only.is_some_and(|number| number != event.packet) {
         return;
     }
@@ -151,7 +151,7 @@ fn message(tree: &mut Ctx<Tree>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     event.visit_fields(|f| field(&mut tree.notes, &f));
 }
 
-fn packet(tree: &mut Ctx<Tree>, event: &mut PacketEvent<'_>) {
+fn packet(tree: &mut Tree, event: &mut PacketEvent<'_>) {
     let packet = event.packet;
     let notes = std::mem::take(&mut tree.notes);
     if tree.only.is_some_and(|number| number != packet.number) {

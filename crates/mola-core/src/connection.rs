@@ -1,11 +1,10 @@
 //! What callbacks can ask about a connection.
 
-use std::any::{Any, TypeId};
-use std::cell::{RefCell, RefMut};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::connections::{Id, Tracker};
+use crate::events::Asks;
 use crate::{ConnectionId, Direction, FieldId, ProtocolId, Timestamp, Value};
 
 /// Fields that swap places in the reply direction.
@@ -27,46 +26,6 @@ pub(crate) struct Facts {
     pub seen: u64,
     /// Those that are done with it.
     pub done: u64,
-    /// What callbacks keep about it.
-    pub data: Data,
-}
-
-/// What callbacks keep about a connection: one value for each context and type.
-#[derive(Default)]
-pub(crate) struct Data(RefCell<Vec<Kept>>);
-
-/// A value that a context keeps: whose it is, its type, and itself.
-type Kept = (usize, TypeId, Box<dyn Any + Send>);
-
-impl Data {
-    /// The value of type `T` of context `owner`, made if there is none.
-    pub fn get<T: Default + Send + 'static>(&self, owner: usize) -> RefMut<'_, T> {
-        let slots = self.0.borrow_mut();
-        RefMut::map(slots, |slots| {
-            let at = slots
-                .iter()
-                .position(|(of, kind, _)| *of == owner && *kind == TypeId::of::<T>());
-            let at = at.unwrap_or_else(|| {
-                slots.push((owner, TypeId::of::<T>(), Box::new(T::default())));
-                slots.len() - 1
-            });
-            slots[at].2.downcast_mut().expect("kept by its type")
-        })
-    }
-
-    /// Drops it all.
-    pub fn clear(&mut self) {
-        let slots = self.0.get_mut();
-        // Gives the room back too: most connections never have any.
-        *slots = Vec::new();
-    }
-}
-
-impl fmt::Debug for Data {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self.0.try_borrow().map(|slots| slots.len());
-        f.debug_struct("Data").field("values", &count.ok()).finish()
-    }
 }
 
 /// A connection as it is now: the current packet is counted, later ones are not.
@@ -77,18 +36,29 @@ impl fmt::Debug for Data {
 pub struct Connection<'a> {
     pub(crate) key: &'a Id,
     pub(crate) facts: &'a Facts,
-}
-
-impl From<Connection<'_>> for ConnectionId {
-    fn from(connection: Connection<'_>) -> Self {
-        connection.id()
-    }
+    pub(crate) asks: &'a Asks,
 }
 
 impl<'a> Connection<'a> {
     /// Its number.
     pub fn id(&self) -> ConnectionId {
         self.facts.id
+    }
+
+    /// Says that the callback's [context](crate::Context) is done with this
+    /// connection. Once every context that saw it is, that saves the work of
+    /// following it.
+    ///
+    /// From now on, nothing that it carries causes events for that context: neither
+    /// its stream nor the layers inside, in this packet or later ones. Only
+    /// [`CONNECTION_END`](crate::CONNECTION_END) still happens. So do events about
+    /// the layers up to the connection's own, and [`PACKET`](crate::PACKET), since
+    /// those are about packets. Other contexts go on as before.
+    ///
+    /// Takes effect once the callbacks for the current event are done: the others for
+    /// it still run.
+    pub fn skip(&self) {
+        self.asks.skip(*self.key);
     }
 
     /// The protocol that carries it, such as TCP.
@@ -244,6 +214,15 @@ impl<'a> Link<'a> {
             Self::None => None,
             Self::Known(connection) => Some(connection.id()),
             Self::Within(_, (_, id)) => Some(*id),
+        }
+    }
+
+    /// Where callbacks say what they are done with, if there is a connection.
+    pub fn asks(&self) -> Option<&'a Asks> {
+        match self {
+            Self::None => None,
+            Self::Known(connection) => Some(connection.asks),
+            Self::Within(tracker, _) => Some(tracker.asks()),
         }
     }
 

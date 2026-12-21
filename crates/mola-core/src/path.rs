@@ -16,8 +16,8 @@ use crate::ProtocolId;
 /// # use mola_core::*;
 /// # fn example(registry: Registry, tls: ProtocolId, request: EventId) -> Builder<usize> {
 /// // Those that were encrypted.
-/// Mola::new(registry).on(request, move |count: &mut Ctx<usize>, event| {
-///     **count += usize::from(event.path().contains(tls));
+/// Mola::new(registry).on(request, move |count: &mut usize, event| {
+///     *count += usize::from(event.path().contains(tls));
 /// })
 /// # }
 /// ```

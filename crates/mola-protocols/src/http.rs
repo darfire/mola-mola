@@ -55,12 +55,12 @@ pub const UNCLEAR_LENGTH: EventId = EventId::new(HTTP, "unclear_length");
 /// such as for TLS, do not see anything of tunnels otherwise.
 ///
 /// ```
-/// use mola_core::{Ctx, Guess, Mola};
+/// use mola_core::{Guess, Mola};
 /// use mola_protocols::{http, registry, tls};
 ///
 /// Mola::new(registry())
 ///     .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
-///     .on(tls::CLIENT_HELLO, |names: &mut Ctx<Vec<String>>, hello| {
+///     .on(tls::CLIENT_HELLO, |names: &mut Vec<String>, hello| {
 ///         names.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
 ///     });
 /// ```
@@ -110,10 +110,10 @@ fields! {
 /// Upper and lower case mean the same.
 ///
 /// ```
-/// use mola_core::{Ctx, Mola};
+/// use mola_core::Mola;
 /// use mola_protocols::{http, registry};
 ///
-/// Mola::new(registry()).on(http::REQUEST, |hosts: &mut Ctx<Vec<String>>, request| {
+/// Mola::new(registry()).on(http::REQUEST, |hosts: &mut Vec<String>, request| {
 ///     if let Some(host) = http::header(request, "host") {
 ///         hosts.push(host.to_string());
 ///     }

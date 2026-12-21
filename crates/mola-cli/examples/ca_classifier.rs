@@ -13,8 +13,8 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use mola_core::{
-    BuildError, CONNECTION_END, ConnectionId, Ctx, Mola, Notice, Origin, Parallel, ProtocolEvent,
-    Stack, Value,
+    BuildError, CONNECTION_END, ConnectionId, Mola, Notice, Origin, Parallel, ProtocolEvent, Stack,
+    Value,
 };
 use mola_io::ChunkReader;
 use mola_protocols::x509::{Certificate, Name};
@@ -61,7 +61,7 @@ fn main() -> ExitCode {
 fn classifier(workers: usize) -> Result<Parallel<Found>, BuildError> {
     Mola::new(registry())
         .filter([https()])
-        .on(tls::CLIENT_HELLO, |found: &mut Ctx<Found>, hello| {
+        .on(tls::CLIENT_HELLO, |found: &mut Found, hello| {
             if let Some(id) = hello.connection_id() {
                 let name = hello.value(tls::SERVER_NAME);
                 found.open.entry(id).or_default().name = name.map(|n| clean(&n.to_string()));
@@ -116,14 +116,14 @@ fn sender(event: &Notice<'_, ProtocolEvent<'_>>) -> Option<String> {
     (sender.port() == Some(443)).then(|| sender.to_string())
 }
 
-fn certificate(found: &mut Ctx<Found>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn certificate(found: &mut Found, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     // The client can have one too.
     let (Some(server), Some(id)) = (sender(event), event.connection_id()) else {
         return;
     };
     // Nothing else about this connection matters.
     if let Some(connection) = event.connection() {
-        found.skip_connection(connection);
+        connection.skip();
     }
     let name = found.open.remove(&id).and_then(|handshake| handshake.name);
     // The server's own comes first.

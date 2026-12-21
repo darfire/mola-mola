@@ -158,7 +158,7 @@ fn packets(datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
 
 type Log = Vec<String>;
 
-fn log(log: &mut Ctx<Log>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let Origin::Stream { direction, place } = &event.origin else {
         panic!("not from a stream: {:?}", event.origin);
     };
@@ -245,7 +245,7 @@ fn fields_are_found_when_asked_for() {
     let mut registry = registry();
     registry.register_stream(Notes);
     let mut mola = Mola::new(registry)
-        .on(NOTE, |log: &mut Ctx<Log>, note| {
+        .on(NOTE, |log: &mut Log, note| {
             assert_eq!(note.value(LENGTH), Some(2u8.into()));
             assert_eq!(note.value(tcp::SRC_PORT), None);
             let text = note.field(TEXT).unwrap();
@@ -348,7 +348,7 @@ fn a_connection_is_left_alone_once_nothing_more_comes() {
         assert_eq!(mola.finish(), ["1 client note 0..3 a"], "{why}");
 
         // Unless the application wants the streams too.
-        let bytes = |log: &mut Ctx<Log>, data: &mut Notice<'_, StreamData<'_>>| {
+        let bytes = |log: &mut Log, data: &mut Notice<'_, StreamData<'_>>| {
             log.push(format!("{} bytes", data.bytes.len()));
         };
         let mut mola = notes()
@@ -391,7 +391,7 @@ fn only_wanted_protocols_are_followed() {
         .register_stream(Notes)
         .bind(tcp::service(PORT), NOTES);
     let mut mola = Mola::new(registry)
-        .on(udp::LAYER, |_, _| {})
+        .on(udp::LAYER, |(), _| {})
         .build(())
         .unwrap();
     let datas = [ask(0, b"\x02nhi")];
@@ -431,10 +431,10 @@ fn a_callback_can_skip_the_connection() {
         .register_stream(Notes)
         .bind(tcp::service(PORT), NOTES);
     let mut mola = Mola::new(registry)
-        .on(NOTE, |log: &mut Ctx<Log>, note| {
+        .on(NOTE, |log: &mut Log, note| {
             log.push(format!("{}", note.value(TEXT).unwrap()));
             if let Some(connection) = note.connection() {
-                log.skip_connection(connection);
+                connection.skip();
             }
         })
         .on(CONNECTION_END, |log, _| log.push("end".into()))

@@ -309,12 +309,9 @@ fn workers_number_connections_apart() {
         .collect();
     let packets = packets(&datas);
     let counts = Mola::new(mola_protocols::registry())
-        .on(
-            CONNECTION_PACKET,
-            |counts: &mut Ctx<HashMap<_, _>>, info| {
-                *counts.entry(info.id).or_insert(0) += 1;
-            },
-        )
+        .on(CONNECTION_PACKET, |counts: &mut HashMap<_, _>, info| {
+            *counts.entry(info.id).or_insert(0) += 1;
+        })
         .parallel(4, mola_protocols::flow_keys())
         .unwrap()
         .run(packets.iter().copied(), |_| HashMap::new())
@@ -361,7 +358,7 @@ fn describe(connection: Option<Connection<'_>>) -> String {
 #[test]
 fn events_know_their_connection() {
     let mut mola = Mola::new(mola_protocols::registry())
-        .on(CONNECTION_START, |log: &mut Ctx<Log>, start| {
+        .on(CONNECTION_START, |log: &mut Log, start| {
             let connection = start.connection().unwrap();
             assert_eq!(Some(connection.id()), start.connection_id());
             assert_eq!(connection.first_seen(), start.timestamp);
@@ -422,7 +419,7 @@ fn a_connection_that_makes_room_is_told_apart_from_the_new_one() {
     };
     let mut mola = Mola::new(mola_protocols::registry())
         .connection_limits(limits)
-        .on(CONNECTION_END, |log: &mut Ctx<Log>, end| {
+        .on(CONNECTION_END, |log: &mut Log, end| {
             log.push(describe(end.connection()));
         })
         .build(Log::new())
@@ -445,7 +442,7 @@ fn endpoints_of_either_family() {
     data.extend([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
     data.extend(datagram(5000, 53, b"what"));
     let mut mola = Mola::new(mola_protocols::registry())
-        .on(CONNECTION_START, |count: &mut Ctx<usize>, start| {
+        .on(CONNECTION_START, |count: &mut usize, start| {
             let connection = start.connection().unwrap();
             let (from, to) = (connection.initiator(), connection.responder());
             assert_eq!(from.to_string(), "[2001:db8::1]:5000");
@@ -457,7 +454,7 @@ fn endpoints_of_either_family() {
             assert_eq!(to.value(ipv6::SRC), to.ip().map(Value::Ip));
             assert_eq!(to.value(tcp::SRC_PORT), None);
             assert_eq!(to.value(udp::LENGTH), None);
-            **count += 1;
+            *count += 1;
         })
         .build(0)
         .unwrap();
