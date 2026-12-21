@@ -8,15 +8,16 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ops::{Deref, Range};
 
-use crate::connection::{Connection, Link};
+use crate::connection::{Connection, Link, Stream};
 use crate::connections::Id;
 
 use crate::keys::Key;
 use crate::panics;
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, FieldId, Layer, Origin,
-    PacketEvent, Panicked, Path, ProtocolId, ReadAs, StreamConflict, StreamData, StreamEnd,
-    StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
+    PacketEvent, Panicked, Path, PathEntry, ProtocolId, ReadAs, StreamConflict, StreamData,
+    StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason,
+    Value,
 };
 
 /// Something that happened, and where.
@@ -81,6 +82,13 @@ impl<T> Notice<'_, T> {
     /// and empty for events about packets and their layers.
     pub fn path(&self) -> Path<'_> {
         self.path
+    }
+
+    /// The innermost numbered stream that this is in or about, such as an HTTP/2
+    /// stream, if there is one and its connection is tracked. See
+    /// [`stream_id`](Self::stream_id).
+    pub fn stream(&self) -> Option<Stream<'_>> {
+        Stream::new(self.connection()?, self.path)
     }
 
     /// Says how to read what comes next in this connection: as some protocol, or as
@@ -195,8 +203,19 @@ pub struct Asks {
     /// The bit of the tap whose callback runs now: the application's own,
     /// unless a callback of another tap runs.
     current: Cell<u64>,
-    /// Connections that taps are done with, since the engine last looked.
-    skips: RefCell<Vec<(Id, u64)>>,
+    /// Connections, or streams in them, that taps are done with, since the engine
+    /// last looked.
+    skips: RefCell<Vec<Asked>>,
+}
+
+/// A connection, or a stream in it, that a tap is done with.
+#[derive(Debug)]
+pub(crate) struct Asked {
+    pub key: Id,
+    /// The stream, as [`Path::stream_entries`] names it; none for the whole connection.
+    pub stream: Option<Box<[PathEntry]>>,
+    /// The tap's bit.
+    pub bit: u64,
 }
 
 impl Default for Asks {
@@ -209,9 +228,11 @@ impl Default for Asks {
 }
 
 impl Asks {
-    /// The tap of the callback that runs now is done with this connection.
-    pub(crate) fn skip(&self, key: Id) {
-        self.skips.borrow_mut().push((key, self.current.get()));
+    /// The tap of the callback that runs now is done with this connection, or with
+    /// this stream in it.
+    pub(crate) fn skip(&self, key: Id, stream: Option<Box<[PathEntry]>>) {
+        let bit = self.current.get();
+        self.skips.borrow_mut().push(Asked { key, stream, bit });
     }
 
     /// Whether any tap said so, since the last time they were taken.
@@ -223,12 +244,22 @@ impl Asks {
     /// were taken.
     pub(crate) fn of(&self, key: &Id) -> u64 {
         let skips = self.skips.borrow();
-        let ours = skips.iter().filter(|(skipped, _)| skipped == key);
-        ours.fold(0, |bits, (_, bit)| bits | bit)
+        let ours = skips.iter().filter(|a| a.key == *key && a.stream.is_none());
+        ours.fold(0, |bits, asked| bits | asked.bit)
     }
 
-    /// The connections that taps are done with, and forgets them.
-    pub(crate) fn take(&self) -> Vec<(Id, u64)> {
+    /// The taps that are done with a stream that `path` is within, since the last
+    /// time they were taken.
+    pub(crate) fn of_stream(&self, key: &Id, path: Path<'_>) -> u64 {
+        let skips = self.skips.borrow();
+        let ours = skips
+            .iter()
+            .filter(|a| a.key == *key && a.stream.as_ref().is_some_and(|s| path.is_within(s)));
+        ours.fold(0, |bits, asked| bits | asked.bit)
+    }
+
+    /// The connections and streams that taps are done with, and forgets them.
+    pub(crate) fn take(&self) -> Vec<Asked> {
         self.skips.take()
     }
 }

@@ -6,6 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use crate::connections::{Id, Tracker};
 use crate::events::Asks;
 use crate::{ConnectionId, Direction, FieldId, ProtocolId, Timestamp, Value};
+use crate::{Path, PathEntry};
 
 /// Fields that swap places in the reply direction.
 pub(crate) type Pairs = &'static [(FieldId, FieldId)];
@@ -26,6 +27,26 @@ pub(crate) struct Facts {
     pub seen: u64,
     /// Those that are done with it.
     pub done: u64,
+    /// Streams in it that taps are done with, as [`Path::stream_entries`] names
+    /// them, with the bits of those taps.
+    // Most connections have none: one word for them, rather than a vector's three.
+    #[allow(clippy::box_collection)]
+    pub streams: Option<Box<Vec<Skipped>>>,
+}
+
+/// A stream that taps are done with, as [`Path::stream_entries`] names it, and the
+/// bits of those taps.
+pub(crate) type Skipped = (Box<[PathEntry]>, u64);
+
+impl Facts {
+    /// The taps that are done with a stream that `path` is within.
+    pub fn stream_skips(&self, path: Path<'_>) -> u64 {
+        let Some(streams) = &self.streams else {
+            return 0;
+        };
+        let ours = streams.iter().filter(|(stream, _)| path.is_within(stream));
+        ours.fold(0, |bits, (_, taps)| bits | taps)
+    }
 }
 
 /// A connection as it is now: the current packet is counted, later ones are not.
@@ -58,7 +79,7 @@ impl<'a> Connection<'a> {
     /// Takes effect once the callbacks for the current event are done: the others for
     /// it still run.
     pub fn skip(&self) {
-        self.asks.skip(*self.key);
+        self.asks.skip(*self.key, None);
     }
 
     /// The protocol that carries it, such as TCP.
@@ -232,6 +253,58 @@ impl<'a> Link<'a> {
             Self::Known(connection) => Some(*connection),
             Self::Within(tracker, (key, _)) => tracker.get(key),
         }
+    }
+}
+
+/// One of the streams that a protocol carries in a connection, such as an HTTP/2
+/// stream, as it is now.
+#[derive(Clone, Copy)]
+pub struct Stream<'a> {
+    connection: Connection<'a>,
+    /// The path of the event that it was found from.
+    path: Path<'a>,
+}
+
+impl<'a> Stream<'a> {
+    pub(crate) fn new(connection: Connection<'a>, path: Path<'a>) -> Option<Self> {
+        path.stream().map(|_| Self { connection, path })
+    }
+
+    /// Its number, as the protocol that carries it gives it. Only unique within its
+    /// connection.
+    pub fn id(&self) -> u64 {
+        self.path.stream().expect("streams have numbers")
+    }
+
+    /// The connection that it is in.
+    pub fn connection(&self) -> Connection<'a> {
+        self.connection
+    }
+
+    /// Says that the callback's [tap](crate::Tap) is done with this stream. The
+    /// rest of the connection goes on.
+    ///
+    /// From now on, nothing that it carries causes events for that tap: neither
+    /// those of the protocol that carries it about it, its end included, nor those
+    /// of protocols inside it. Other streams and other taps go on as before. Once
+    /// every tap that follows the connection is done with the stream, it is not
+    /// followed any more, and the protocol that carries it can leave its data alone.
+    ///
+    /// Takes effect once the callbacks for the current event are done: the others for
+    /// it still run.
+    pub fn skip(&self) {
+        let entries = self.path.stream_entries();
+        let asks = self.connection.asks;
+        asks.skip(*self.connection.key, entries);
+    }
+}
+
+impl fmt::Debug for Stream<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stream")
+            .field("connection", &self.connection.id())
+            .field("id", &self.id())
+            .finish()
     }
 }
 

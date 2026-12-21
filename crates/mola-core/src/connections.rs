@@ -12,8 +12,8 @@ use crate::memory::{ALLOCATION, Memory, Pool};
 use crate::messages::{FOLLOWING, Follower, Message, Protocols, Room};
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
-    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Form, Path, ProtocolId,
-    ReadAs, Signal, Timestamp,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Form, Path, PathEntry,
+    ProtocolId, ReadAs, Signal, Timestamp,
 };
 
 /// How many connections to keep track of. Workers share out the number of
@@ -80,6 +80,9 @@ pub struct ConnectionStats {
     /// Connections that the application chose to skip: every tap that saw
     /// them, if there are several.
     pub skipped: u64,
+    /// Streams in connections, such as HTTP/2 streams, that every tap that follows
+    /// the connection chose to skip, so that they were not followed any more.
+    pub streams_skipped: u64,
     /// Holes in streams that never filled.
     pub gaps: u64,
     /// Bytes in those holes.
@@ -105,6 +108,7 @@ impl ConnectionStats {
         self.out_of_order += other.out_of_order;
         self.retransmitted_bytes += other.retransmitted_bytes;
         self.skipped += other.skipped;
+        self.streams_skipped += other.streams_skipped;
         self.gaps += other.gaps;
         self.gap_bytes += other.gap_bytes;
         self.conflicts += other.conflicts;
@@ -524,6 +528,8 @@ impl Tracker {
         };
         flow.facts.done |= taps;
         if flow.facts.seen & !flow.facts.done != 0 {
+            // Streams that only these taps still wanted are not wanted any more.
+            self.stats.streams_skipped += release_streams(flow, &self.protocols, &mut self.room);
             return;
         }
         flow.skipped = true;
@@ -534,6 +540,22 @@ impl Tracker {
                 stream.release(&mut self.buffers);
             }
         }
+    }
+
+    /// Notes that these taps are done with a stream in a connection, as
+    /// [`Path::stream_entries`](crate::Path) names it. Once all that follow the
+    /// connection are, stops following the stream.
+    #[cold]
+    pub fn skip_stream(&mut self, id: &Id, stream: Box<[PathEntry]>, taps: u64) {
+        let Some(flow) = self.table.get_mut(id).filter(|flow| !flow.skipped) else {
+            return;
+        };
+        let streams = flow.facts.streams.get_or_insert_with(Box::default);
+        match streams.iter_mut().find(|(known, _)| *known == stream) {
+            Some((_, known)) => *known |= taps,
+            None => streams.push((stream, taps)),
+        }
+        self.stats.streams_skipped += release_streams(flow, &self.protocols, &mut self.room);
     }
 
     /// Ends connections that were silent too long.
@@ -661,6 +683,7 @@ impl Tracker {
                     bytes: [0; 2],
                     seen: 0,
                     done: 0,
+                    streams: None,
                 },
                 serial: self.serial,
                 queued_at: None,
@@ -743,6 +766,18 @@ impl Tracker {
         };
         *counter += 1;
     }
+}
+
+/// Stops following the streams of a connection that no tap that follows it wants.
+/// Returns how many were still followed.
+fn release_streams(flow: &mut Flow, protocols: &Protocols, room: &mut Room) -> u64 {
+    let following = flow.facts.seen & !flow.facts.done;
+    let Some(streams) = &flow.facts.streams else {
+        return 0;
+    };
+    let unwanted = streams.iter().filter(|(_, taps)| following & !taps == 0);
+    let released = unwanted.filter(|(stream, _)| flow.follower.release(protocols, stream, room));
+    released.count() as u64
 }
 
 /// Counts a packet in its connection. Returns what to report, and a reason to

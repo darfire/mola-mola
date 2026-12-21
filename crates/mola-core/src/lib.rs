@@ -37,7 +37,7 @@ mod streams;
 mod tap;
 
 pub use capture::{Capture, CaptureRun, CaptureStats, Captured, Packets, Until};
-pub use connection::{Connection, Endpoint};
+pub use connection::{Connection, Endpoint, Stream};
 pub use connections::{ConnectionLimits, ConnectionStats};
 pub use dissect::{
     Carries, Connections, Direction, DissectError, FieldList, Form, Fragment, FragmentKey,

@@ -82,6 +82,26 @@ fn process<S>(mola: &mut Mola<S>, parts: &[Part], size: usize) {
 }
 
 fn process_on<S>(port: u16, mola: &mut Mola<S>, parts: &[Part], size: usize) {
+    for data in segments(port, parts, size) {
+        mola.process(&packet(&data));
+    }
+}
+
+fn packet(data: &[u8]) -> Packet<'_> {
+    Packet {
+        number: 0,
+        timestamp: None,
+        link_type: LinkType::IPV4,
+        interface: 0,
+        original_len: data.len() as u32,
+        checksums: Checksums::Unknown,
+        data,
+    }
+}
+
+/// The packets that carry the parts that were seen, in pieces of this size.
+fn segments(port: u16, parts: &[Part], size: usize) -> Vec<Vec<u8>> {
+    let mut segments = Vec::new();
     let mut next = [1u32; 2];
     for (reply, data, seen) in parts {
         for piece in data.chunks(size) {
@@ -100,18 +120,11 @@ fn process_on<S>(port: u16, mola: &mut Mola<S>, parts: &[Part], size: usize) {
             packet.extend(piece);
             *seq += piece.len() as u32;
             if *seen {
-                mola.process(&Packet {
-                    number: 0,
-                    timestamp: None,
-                    link_type: LinkType::IPV4,
-                    interface: 0,
-                    original_len: packet.len() as u32,
-                    checksums: Checksums::Unknown,
-                    data: &packet,
-                });
+                segments.push(packet);
             }
         }
     }
+    segments
 }
 
 fn run_in(builder: Builder<Log>, parts: &[Part], size: usize) -> (Log, Stats) {
@@ -763,4 +776,121 @@ fn damage_does_no_harm() {
         }
         run_in(everything(), &parts, [1400, 100, 9][round % 3]);
     }
+}
+
+/// Two streams whose answers take turns.
+fn taking_turns() -> Vec<Part> {
+    let mut parts = opening().to_vec();
+    parts.push(client(&[
+        frame(HEADERS, LAST, 1, &get("/1")),
+        frame(HEADERS, LAST, 3, &get("/3")),
+    ]));
+    parts.push(server(&[
+        frame(HEADERS, END_HEADERS, 3, &ok()),
+        frame(DATA, 0, 3, b"a"),
+        frame(HEADERS, END_HEADERS, 1, &ok()),
+        frame(DATA, 0, 1, b"b"),
+        frame(DATA, END_STREAM, 3, b"c"),
+        frame(DATA, END_STREAM, 1, b"d"),
+    ]));
+    parts
+}
+
+/// Skips the first stream as it starts.
+fn skip_first<T>(_: &mut T, start: &mut Notice<'_, ProtocolEvent<'_>>) {
+    if start.stream_id() == Some(1) {
+        start.stream().unwrap().skip();
+    }
+}
+
+#[test]
+fn a_skipped_stream_goes_quiet() {
+    let skipping = || streams().on(http2::STREAM_START, skip_first);
+    let expected = [
+        "<1 stream_start",
+        "<3 stream_start",
+        ">3 data a",
+        ">3 data c",
+        ">3 stream_end",
+    ];
+    assert_eq!(run(skipping, &taking_turns()), expected);
+    let mut mola = skipping().build(Log::new()).unwrap();
+    process(&mut mola, &taking_turns(), 1400);
+    let stats = mola.connection_stats();
+    assert_eq!((stats.streams_skipped, stats.skipped), (1, 0));
+}
+
+#[test]
+fn another_tap_still_sees_a_skipped_stream() {
+    let all = Tap::new(Log::new())
+        .on(http2::STREAM_START, log)
+        .on(http2::STREAM_END, log)
+        .on(http2::STREAM_DATA, log_data);
+    let (builder, all) = Mola::new(registry())
+        .on(http2::STREAM_START, skip_first)
+        .tap(all);
+    let mut mola = builder.build(()).unwrap();
+    process(&mut mola, &taking_turns(), 7);
+    // Still followed, for the other.
+    assert_eq!(mola.connection_stats().streams_skipped, 0);
+    let unskipped = run_in(streams(), &taking_turns(), 7).0;
+    assert_eq!(mola.take(all), unskipped);
+}
+
+#[test]
+fn headers_of_skipped_streams_are_still_read() {
+    // The second answer refers to what the first put in the table.
+    let mut parts = opening().to_vec();
+    parts.push(client(&[
+        frame(HEADERS, LAST, 1, &get("/1")),
+        frame(HEADERS, LAST, 3, &get("/3")),
+    ]));
+    parts.push(server(&[
+        frame(HEADERS, END_HEADERS, 1, &ok()),
+        frame(DATA, END_STREAM, 1, b"b"),
+        frame(HEADERS, END_HEADERS, 3, &[0x80 | 62]),
+        frame(DATA, END_STREAM, 3, b"c"),
+    ]));
+    let skipping = || messages().on(http2::STREAM_START, skip_first);
+    let expected = [
+        "<3 request GET /3",
+        "<3 end",
+        ">3 response 200",
+        ">3 body c",
+        ">3 end",
+    ];
+    assert_eq!(run(skipping, &parts), expected);
+}
+
+#[test]
+fn a_skipped_connection_has_no_streams_to_skip() {
+    let mut mola = Mola::new(registry())
+        .on(http2::STREAM_START, |(), start| {
+            start.connection().unwrap().skip();
+            start.stream().unwrap().skip();
+        })
+        .build(())
+        .unwrap();
+    process(&mut mola, &taking_turns(), 1400);
+    let stats = mola.connection_stats();
+    assert_eq!((stats.skipped, stats.streams_skipped), (1, 0));
+}
+
+#[test]
+fn workers_skip_streams_as_one_engine_does() {
+    // Connections on several ports, so that they spread over the workers.
+    let segments: Vec<_> = (9000..9008)
+        .flat_map(|port| segments(port, &taking_turns(), 100))
+        .collect();
+    let skipping = || streams().on(http2::STREAM_START, skip_first);
+    let mut one = skipping().build(Log::new()).unwrap();
+    segments.iter().for_each(|data| one.process(&packet(data)));
+    let mut expected = one.finish();
+    expected.sort();
+    let parallel = skipping().parallel(3, mola_protocols::flow_keys()).unwrap();
+    let packets = segments.iter().map(|data| packet(data));
+    let mut all = parallel.run(packets, |_| Log::new()).unwrap().concat();
+    all.sort();
+    assert_eq!(all, expected);
+    assert!(!all.iter().any(|line| line.contains("1 data")));
 }

@@ -581,10 +581,15 @@ impl<S> Live<S> {
     #[cold]
     fn apply_skips(&mut self, within: Option<Id>) -> u64 {
         let mut done = 0;
-        for (key, bit) in self.tracker.asks().take() {
-            self.tracker.skip(&key, bit);
-            if within == Some(key) {
-                done |= bit;
+        for asked in self.tracker.asks().take() {
+            match asked.stream {
+                None => {
+                    self.tracker.skip(&asked.key, asked.bit);
+                    if within == Some(asked.key) {
+                        done |= asked.bit;
+                    }
+                }
+                Some(stream) => self.tracker.skip_stream(&asked.key, stream, asked.bit),
             }
         }
         done
@@ -1663,6 +1668,14 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_
         Out::Ended(..) => facts.seen,
         Out::Connection(_, info, _) if info.started => taps,
         _ => taps & !facts.done & !of.asks.of(of.key),
+    };
+    // Streams in it that taps are done with.
+    let to = match &out {
+        Out::Message(_, message) if facts.streams.is_some() || of.asks.any() => {
+            let path = message.path;
+            to & !facts.stream_skips(path) & !of.asks.of_stream(of.key, path)
+        }
+        _ => to,
     };
     if to == 0 {
         return;

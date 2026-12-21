@@ -11,8 +11,8 @@ use crate::memory::{ALLOCATION, Pool};
 use crate::path::{Before, Node};
 use crate::streams::StreamOut;
 use crate::{
-    Direction, EventId, FieldId, Form, Layer, MAX_LAYERS, Path, Probe, ProtocolId, ReadAs, Rest,
-    Resync, StreamContext, StreamDissector, StreamProtocol,
+    Direction, EventId, FieldId, Form, Layer, MAX_LAYERS, Path, PathEntry, Probe, ProtocolId,
+    ReadAs, Rest, Resync, StreamContext, StreamDissector, StreamProtocol,
 };
 
 /// A stream protocol, and the events that are wanted from it.
@@ -1077,6 +1077,35 @@ impl Follower {
     }
 
     /// Wants nothing more, and gives back its memory.
+    /// Stops following the inner stream that these entries of a
+    /// [path](Path::stream_entries) lead to: nobody wants it. Returns whether it was
+    /// still followed.
+    pub fn release(
+        &mut self,
+        protocols: &Protocols,
+        entries: &[PathEntry],
+        room: &mut Room,
+    ) -> bool {
+        let (Self::Following(conversation), Some((first, rest))) = (self, entries.split_first())
+        else {
+            return false;
+        };
+        if protocols.get(conversation.index).protocol() != first.protocol {
+            return false;
+        }
+        let Ok(at) = conversation.inner.find(first.stream) else {
+            return false;
+        };
+        let inner = &mut conversation.inner.list[at].1;
+        if !rest.is_empty() {
+            return inner.follower.release(protocols, rest, room);
+        }
+        let followed = inner.wanted || !matches!(inner.follower, Self::Done);
+        inner.wanted = false;
+        inner.follower.finish(room);
+        followed
+    }
+
     pub fn finish(&mut self, room: &mut Room) {
         if let Self::Undecided(start) = self {
             forget(&mut start.before, room);
