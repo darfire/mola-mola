@@ -4,6 +4,7 @@ description = "Packet sources for Mola-mola: capture files and live interfaces"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]

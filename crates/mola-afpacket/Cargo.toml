@@ -4,6 +4,7 @@ description = "Live capture for Mola-mola on Linux, through packet sockets"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 # As in the workspace, except that this crate may use unsafe code.
