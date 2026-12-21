@@ -1,1 +1,22 @@
+# Build output
 /target
+**/*.rs.bk
+
+# Captures and TLS key logs may hold real traffic: only test data is kept
+*.pcap
+*.pcapng
+*.cap
+*.keylog
+sslkeylog*
+!**/tests/data/*
+
+# Profiling
+perf.data*
+flamegraph*.svg
+
+# Editors and systems
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
