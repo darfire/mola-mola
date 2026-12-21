@@ -10,7 +10,7 @@ use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::context::Source as Initial;
 use crate::event::FieldSource;
 use crate::events::{
-    Callback, Callbacks, ConnectionStart, ProtocolEvent, Skip, Skips, States, bit,
+    Callback, Callbacks, ConnectionStart, ProtocolEvent, Skip, Skips, Slot, States, bit,
 };
 use crate::keys::Key;
 use crate::memory::{Memory, Shares};
@@ -31,9 +31,9 @@ use crate::{
 };
 
 /// What the state accessors say when a context's state is gone.
-const TAKEN: &str = "the context's state was taken";
+pub(crate) const TAKEN: &str = "the context's state was taken";
 /// What they say when a handle is of another engine.
-const OTHER: &str = "the handle is of another engine";
+pub(crate) const OTHER: &str = "the handle is of another engine";
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
 /// bounds the work that nested tunnels can cause.
@@ -276,7 +276,8 @@ impl<S> Builder<S> {
     }
 
     /// Finishes the setup for a run on this many worker threads. They share the
-    /// callbacks, and each has a state of its own.
+    /// callbacks, and each has a state of its own, and a copy of each
+    /// [context](crate::Context)'s; [`Parallel::take`] gives those back.
     ///
     /// `keys` say which packets belong together, and so go to the same worker: the
     /// first key that fits a packet counts. Packets that fit none go to any
@@ -564,12 +565,18 @@ impl<S> Setup<S> {
     pub fn initial(&self) -> &[Initial] {
         &self.initial
     }
+
+    /// The stacks of all filters, if every context with callbacks has one.
+    pub fn union(&self) -> Option<&[Stack]> {
+        let filters = &self.filters;
+        (filters.open == 0 && filters.filtered != 0).then(|| self.plan.stacks())
+    }
 }
 
 impl<S> Live<S> {
-    /// The state, once nothing else is needed.
-    pub fn into_state(self) -> S {
-        self.state.main
+    /// The state, and those of the contexts.
+    pub fn into_states(self) -> (S, Vec<Slot>) {
+        (self.state.main, self.state.contexts)
     }
 
     /// For one of `workers`, which get equal shares of the limits and never give

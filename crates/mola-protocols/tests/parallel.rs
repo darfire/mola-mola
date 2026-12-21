@@ -801,3 +801,69 @@ fn a_cut_first_fragment_is_judged_as_it_is() {
         assert!(distributed(&[tcp(80)], &packets, fast).is_empty());
     }
 }
+
+/// A context that notes the numbers of the packets that pass its filter.
+fn noting(filter: Stack) -> Context<Vec<u64>> {
+    Context::new(Vec::new())
+        .filter([filter])
+        .on(PACKET, |seen: &mut Vec<u64>, event| {
+            seen.push(event.packet.number)
+        })
+}
+
+#[test]
+fn workers_give_each_context_what_one_engine_does() {
+    let frames = shapes();
+    let packets = shaped_packets(&frames);
+    let builder = || {
+        let web = noting(ip().layer(tcp::TCP).test(tcp::port(443)));
+        let dns = noting(ip().layer(udp::UDP).test(udp::port(53)));
+        let (builder, web) = Mola::new(mola_protocols::registry()).context(web);
+        let (builder, dns) = builder.context(dns);
+        (builder, web, dns)
+    };
+    let (one, web, dns) = builder();
+    let mut one = one.build(()).unwrap();
+    packets.iter().for_each(|packet| one.process(packet));
+    let expected = (one.take(web), one.take(dns));
+    assert!(!expected.0.is_empty() && !expected.1.is_empty());
+    let merged = |states: Vec<Vec<u64>>| {
+        let mut all = states.concat();
+        all.sort_unstable();
+        all
+    };
+    for workers in [1, 3] {
+        let (parallel, web, dns) = builder();
+        let parallel = parallel
+            .parallel(workers, mola_protocols::flow_keys())
+            .unwrap();
+        parallel.run(packets.iter().copied(), |_| ()).unwrap();
+        let web = parallel.take(web);
+        assert_eq!(web.len(), workers, "a state for each worker");
+        assert_eq!((merged(web), merged(parallel.take(dns))), expected);
+    }
+}
+
+#[test]
+fn packets_that_no_context_takes_are_not_distributed() {
+    let frames = shapes();
+    let packets = shaped_packets(&frames);
+    let filtered_out = |everything: bool| {
+        let web = noting(ip().layer(tcp::TCP).test(tcp::port(443)));
+        let (mut builder, _) = Mola::new(mola_protocols::registry()).context(web);
+        if everything {
+            let count = Context::new(0u64).on(PACKET, |count, _| *count += 1);
+            builder = builder.context(count).0;
+        }
+        let parallel = builder.parallel(2, mola_protocols::flow_keys()).unwrap();
+        let metrics = parallel.metrics();
+        parallel.run(packets.iter().copied(), |_| ()).unwrap();
+        metrics.read().filtered_out
+    };
+    assert!(filtered_out(false) > 0);
+    assert_eq!(
+        filtered_out(true),
+        0,
+        "a context without a filter takes all"
+    );
+}

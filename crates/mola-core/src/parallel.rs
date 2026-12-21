@@ -5,22 +5,22 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::capture::{Pulled, pull};
 use crate::event::FieldSource;
-use crate::events::States;
+use crate::events::{Slot, States};
 use crate::keys::Key;
-use crate::mola::{Live, Setup, layer_value, recycle};
+use crate::mola::{Live, OTHER, Setup, TAKEN, layer_value, recycle};
 use crate::panics;
 use crate::plan::{Needs, Plan};
 use crate::stack::Matching;
 use crate::stats::{Board, Metrics};
 use crate::{
-    BuildError, Capture, CaptureRun, Field, FieldId, Fragment, FragmentKey, Keys, Layer,
-    LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext,
+    BuildError, Capture, CaptureRun, ContextHandle, Field, FieldId, Fragment, FragmentKey, Keys,
+    Layer, LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext,
     ProtocolId, Registry, Selector, Stack, Timestamp, Value,
 };
 
@@ -657,10 +657,14 @@ pub struct Parallel<S> {
     seed: Option<u64>,
     /// Where runs write what they did.
     board: Arc<Board>,
+    /// The states of the contexts after the last run, by worker.
+    contexts: Mutex<Vec<Vec<Slot>>>,
 }
 
 /// Which packets to distribute at all.
 struct Only {
+    /// Whether it is the union of the contexts' filters, rather than one of its own.
+    union: bool,
     plan: Plan,
     /// For each stack key, the shortest packet its filter fields fit in, or
     /// `None` if some need the walk.
@@ -837,7 +841,7 @@ impl<S> Parallel<S> {
                 *custom = Arc::new(move |layer, key| panics::flow_key(|| function(layer, key)));
             }
         }
-        Ok(Self {
+        let mut parallel = Self {
             programs,
             setup,
             board: Board::new(workers.max(1)),
@@ -846,7 +850,13 @@ impl<S> Parallel<S> {
             only: None,
             fast: true,
             seed: None,
-        })
+            contexts: Mutex::new(Vec::new()),
+        };
+        if let Some(union) = parallel.setup.union() {
+            let union = union.to_vec();
+            parallel.only = Some(parallel.only(union, true)?);
+        }
+        Ok(parallel)
     }
 
     /// Hands only packets that match to the workers. The rest costs no more than
@@ -861,11 +871,20 @@ impl<S> Parallel<S> {
     /// cannot be judged are let through, so use both filters if that matters.
     /// Packets with malformed lengths can be judged differently too, as stack keys
     /// do not check those.
+    ///
+    /// Without it, if every [context](crate::Context) with callbacks has a filter,
+    /// the application's own included, packets that none of them can take are not
+    /// distributed. Workers still apply each filter.
     pub fn distribute_only(
         mut self,
         stacks: impl IntoIterator<Item = Stack>,
     ) -> Result<Self, BuildError> {
         let stacks: Vec<_> = stacks.into_iter().collect();
+        self.only = Some(self.only(stacks, false)?);
+        Ok(self)
+    }
+
+    fn only(&self, stacks: Vec<Stack>, union: bool) -> Result<Only, BuildError> {
         let registry = &self.setup.registry;
         let stops = registry.entries().iter().zip(&self.setup.plan.stop);
         let needs = Needs {
@@ -881,8 +900,42 @@ impl<S> Parallel<S> {
             .iter()
             .map(|p| p.as_ref().and_then(|p| fits(p, &stacks)));
         let fits = fits.collect();
-        self.only = Some(Only { plan, fits });
-        Ok(self)
+        Ok(Only { union, plan, fits })
+    }
+
+    /// The states of a context after the last run, in worker order: none before
+    /// one.
+    ///
+    /// # Panics
+    ///
+    /// If they were taken already, or the handle is of another engine.
+    pub fn take<C: 'static>(&self, context: ContextHandle<C>) -> Vec<C> {
+        let mut contexts = self.contexts.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = contexts
+            .iter_mut()
+            .map(|slots| slots.get_mut(context.index));
+        let states: Vec<_> = slots
+            .map(|slot| slot.and_then(Option::take).expect(TAKEN))
+            .collect();
+        let typed = states
+            .into_iter()
+            .map(|state| state.downcast::<C>().map(|state| *state));
+        typed
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|_| panic!("{OTHER}"))
+    }
+
+    /// Whether runs need the distributor: for several workers, or a filter of its
+    /// own.
+    fn distributes(&self) -> bool {
+        self.workers > 1 || self.only.as_ref().is_some_and(|only| !only.union)
+    }
+
+    /// Keeps the states of the contexts, and returns the application's own.
+    fn keep(&self, states: Vec<(S, Vec<Slot>)>) -> Vec<S> {
+        let (states, contexts): (Vec<_>, Vec<_>) = states.into_iter().unzip();
+        *self.contexts.lock().unwrap_or_else(PoisonError::into_inner) = contexts;
+        states
     }
 
     /// Turns reading stack keys at fixed offsets on or off. Off, every packet
@@ -937,7 +990,7 @@ impl<S> Parallel<S> {
     where
         S: Send,
     {
-        if self.workers == 1 && self.only.is_none() {
+        if !self.distributes() {
             self.board.clear();
             let mut live = self.live(0, make_state(0));
             let tell = |live: &Live<S>, seen| {
@@ -954,7 +1007,7 @@ impl<S> Parallel<S> {
             }
             live.end(&self.setup);
             tell(&live, seen);
-            return Ok(vec![live.into_state()]);
+            return Ok(self.keep(vec![live.into_states()]));
         }
         self.spawn::<NoBlock>(make_state, |feeder| {
             for packet in packets {
@@ -984,7 +1037,7 @@ impl<S> Parallel<S> {
         S: Send,
     {
         let count = |stats| self.board.source().capture = stats;
-        if self.workers == 1 && self.only.is_none() {
+        if !self.distributes() {
             self.board.clear();
             let mut live = self.live(0, make_state(0));
             let tell = |live: &Live<S>| live.stats(&self.setup, &mut self.board.worker(0));
@@ -1002,7 +1055,7 @@ impl<S> Parallel<S> {
             });
             live.end(&self.setup);
             tell(&live);
-            let states = vec![live.into_state()];
+            let states = self.keep(vec![live.into_states()]);
             return Ok(CaptureRun { states, error });
         }
         let mut error = None;
@@ -1108,7 +1161,7 @@ impl<S> Parallel<S> {
                     }
                 }
             }
-            Ok(states)
+            Ok(self.keep(states))
         })
     }
 }
@@ -1121,7 +1174,7 @@ fn work<'p, S, B: PacketBlock>(
     give_back: Sender<Vec<Packet<'p>>>,
     board: &Board,
     worker: usize,
-) -> S {
+) -> (S, Vec<Slot>) {
     for message in receive {
         match message {
             Message::Packets(mut batch) => {
@@ -1145,7 +1198,7 @@ fn work<'p, S, B: PacketBlock>(
     // Connections still open get their totals.
     live.end(setup);
     live.stats(setup, &mut board.worker(worker));
-    live.into_state()
+    live.into_states()
 }
 
 /// The worker is gone.
