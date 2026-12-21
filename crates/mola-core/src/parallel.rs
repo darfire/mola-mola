@@ -1042,10 +1042,7 @@ impl<S> Parallel<S> {
 
     fn live(&self, worker: usize, state: S) -> Live<S> {
         let contexts = self.setup.initial().iter().map(|c| Some(c.copy()));
-        let state = States {
-            main: state,
-            contexts: contexts.collect(),
-        };
+        let state = States::new(state, contexts.collect());
         Live::new(&self.setup, state, worker, self.workers)
     }
 

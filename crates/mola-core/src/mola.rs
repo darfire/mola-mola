@@ -10,7 +10,7 @@ use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::context::Source as Initial;
 use crate::event::FieldSource;
-use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent, States};
+use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent, States, bit};
 use crate::keys::Key;
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
@@ -82,6 +82,18 @@ pub(crate) struct Setup<S> {
     memory: Option<usize>,
     /// What each context starts with, for workers.
     initial: Vec<Initial>,
+    filters: Filters,
+}
+
+/// Which contexts have a filter, and where its stacks are among the plan's.
+#[derive(Default)]
+struct Filters {
+    /// The bits of contexts with callbacks and no filter.
+    open: u64,
+    /// The bits of those with a filter.
+    filtered: u64,
+    /// The stacks of each, and its bit.
+    groups: Box<[(Range<usize>, u64)]>,
 }
 
 /// What changes with each packet. Each worker has its own.
@@ -113,6 +125,7 @@ pub struct Builder<S> {
     filter: Option<Vec<Stack>>,
     callbacks: Callbacks<S>,
     contexts: Vec<Initial>,
+    context_filters: Vec<Option<Vec<Stack>>>,
     stop_after: Vec<ProtocolId>,
     defragment: bool,
     verify: bool,
@@ -130,6 +143,7 @@ impl<S> Mola<S> {
             filter: None,
             callbacks: Callbacks::default(),
             contexts: Vec::new(),
+            context_filters: Vec::new(),
             stop_after: Vec::new(),
             defragment: false,
             verify: false,
@@ -173,8 +187,9 @@ impl<S> Builder<S> {
         context: Context<C>,
     ) -> (Self, ContextHandle<C>) {
         let index = self.contexts.len();
-        let (initial, callbacks) = context.into_parts();
+        let (initial, filter, callbacks) = context.into_parts();
         self.contexts.push(initial);
+        self.context_filters.push(filter);
         self.callbacks.add(callbacks, index);
         (self, ContextHandle::new(index))
     }
@@ -254,10 +269,7 @@ impl<S> Builder<S> {
     pub fn build(self, state: S) -> Result<Mola<S>, BuildError> {
         let mut setup = self.setup()?;
         let contexts = setup.initial.drain(..).map(|c| Some(c.into_state()));
-        let state = States {
-            main: state,
-            contexts: contexts.collect(),
-        };
+        let state = States::new(state, contexts.collect());
         let live = Live::new(&setup, state, 0, 1);
         Ok(Mola { setup, live })
     }
@@ -308,7 +320,40 @@ impl<S> Builder<S> {
                 || !callbacks.discarded.is_empty(),
             verify: self.verify,
         };
-        let plan = Plan::new(&self.registry, self.filter.as_deref(), &needs)?;
+        // Contexts without callbacks do not count, nor do their filters, which are
+        // still checked.
+        let present = callbacks.bits();
+        let filters = std::iter::once((None, self.filter));
+        let filters = filters.chain(
+            self.context_filters
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| (Some(i), f)),
+        );
+        let (mut stacks, mut groups, mut open, mut filtered) = (Vec::new(), Vec::new(), 0, 0);
+        for (context, filter) in filters {
+            let bit = bit(context);
+            match filter {
+                _ if present & bit == 0 => {
+                    let mut stacks = filter.iter().flatten();
+                    stacks.try_for_each(|stack| crate::plan::check(stack, &self.registry))?;
+                }
+                None => open |= bit,
+                Some(filter) => {
+                    let start = stacks.len();
+                    stacks.extend(filter);
+                    groups.push((start..stacks.len(), bit));
+                    filtered |= bit;
+                }
+            }
+        }
+        let filter = (filtered != 0).then_some(&stacks[..]);
+        let plan = Plan::new(&self.registry, filter, &needs)?;
+        let filters = Filters {
+            open,
+            filtered,
+            groups: groups.into(),
+        };
         let layer_callbacks = self
             .registry
             .entries()
@@ -362,6 +407,7 @@ impl<S> Builder<S> {
             connection_limits: self.connection_limits,
             memory: self.memory,
             initial: self.contexts,
+            filters,
         })
     }
 }
@@ -581,6 +627,8 @@ impl<S> Live<S> {
         self.packets += 1;
         self.bytes += u64::from(packet.original_len);
         self.analyze(setup, packet);
+        // Whatever no packet causes is for every context.
+        self.state.active = u64::MAX;
         if setup.catches && panics::any() {
             self.report_panics(setup, packet.timestamp);
         }
@@ -615,7 +663,14 @@ impl<S> Live<S> {
         if let Some(now) = packet.timestamp {
             self.expire(setup, packet.number, now);
         }
-        let matched = !setup.plan.has_filter();
+        let (accepted, pending) = (setup.filters.open, setup.filters.filtered);
+        if accepted | pending == 0 {
+            return;
+        }
+        let matched = pending == 0;
+        if matched {
+            self.state.active = accepted;
+        }
         self.steps.clear();
         self.events.clear();
         // Made anew for each packet, but cheap: references, numbers and flags on the stack.
@@ -627,6 +682,8 @@ impl<S> Live<S> {
             packet,
             layers: 0,
             matched,
+            accepted,
+            pending,
             reported: 0,
             all: setup.plan.all,
             lower: None,
@@ -796,8 +853,13 @@ struct Walk<'w, S> {
     packet: &'w Packet<'w>,
     /// How many layers there were so far.
     layers: usize,
-    /// Whether the packet passed the filter.
+    /// Whether the filters are decided, and the packet passed one: callbacks are
+    /// called from now on.
     matched: bool,
+    /// The contexts whose filter it passed, or that have none.
+    accepted: u64,
+    /// The contexts whose filter is undecided.
+    pending: u64,
     /// How many steps were passed on to callbacks.
     reported: usize,
     /// Whether to go on to the end, whatever the events need.
@@ -867,7 +929,7 @@ impl<S> Walk<'_, S> {
             // this protocol here, nor if the packet passed and no event can come from here
             // on.
             let protocol = registry.entries()[index].protocol;
-            if !self.matched && !self.live.matching.could_take(plan.stacks(), protocol) {
+            if !self.matched && !self.could_take(protocol) && !self.reject_pending(buffer, keys) {
                 return;
             }
             if self.enough(plan.wants(Some(index), None)) {
@@ -904,12 +966,9 @@ impl<S> Walk<'_, S> {
             if !self.matched {
                 let own = &keys.0[own_keys..];
                 let read = |id: FieldId| layer_value(id, layer_data, own);
-                let matching = &mut live.matching;
-                matching.advance(plan.stacks(), protocol, &read);
-                match matching.decided(plan.stacks()) {
-                    Some(false) => return,
-                    Some(true) => self.matched(buffer, keys),
-                    None => {}
+                live.matching.advance(plan.stacks(), protocol, &read);
+                if !self.settle(false, buffer, keys) {
+                    return;
                 }
             }
             let place = Place {
@@ -996,8 +1055,8 @@ impl<S> Walk<'_, S> {
 
         // 9. No more layers, so now the filter has its answer. Last come the callbacks for
         // the packet as a whole.
-        if !self.matched && self.live.matching.finish(plan.stacks()) {
-            self.matched(buffer, keys);
+        if !self.matched {
+            self.settle(true, buffer, keys);
         }
         let complete = self.all;
         self.end(buffer, complete);
@@ -1025,7 +1084,7 @@ impl<S> Walk<'_, S> {
         let next = registry.bound(&self.live.selectors);
         if let (false, Some(next)) = (self.matched, next) {
             let protocol = registry.entries()[next].protocol;
-            if !self.live.matching.could_take(plan.stacks(), protocol) {
+            if !self.could_take(protocol) && !self.reject_pending(buffer, keys) {
                 return Some(false);
             }
         }
@@ -1065,7 +1124,11 @@ impl<S> Walk<'_, S> {
             discarded(&self.setup.callbacks, state, number, timestamp, discard);
         });
         let Some(assembly) = assembly else {
-            // If the filter is undecided, the whole payload will tell.
+            // Undecided filters wait for the whole payload. This packet is for the
+            // contexts that took it already.
+            if !self.matched {
+                self.reject_pending(buffer, keys);
+            }
             return Some(self.matched);
         };
         let inner = Buffer {
@@ -1092,6 +1155,62 @@ impl<S> Walk<'_, S> {
         if self.matched {
             self.report(buffer, keys);
         }
+    }
+
+    /// Whether an undecided filter can take a layer of this protocol next.
+    fn could_take(&self, protocol: ProtocolId) -> bool {
+        let stacks = self.setup.plan.stacks();
+        let mut groups = self.setup.filters.groups.iter();
+        groups.any(|(range, bit)| {
+            self.pending & bit != 0
+                && self
+                    .live
+                    .matching
+                    .could_take_in(stacks, range.clone(), protocol)
+        })
+    }
+
+    /// Decides the filters that have an answer now, or with `end` all of them.
+    /// Returns whether the packet is still in for some context.
+    fn settle(&mut self, end: bool, buffer: &Buffer<'_>, keys: &Keys<'_>) -> bool {
+        let stacks = self.setup.plan.stacks();
+        for (range, bit) in &self.setup.filters.groups {
+            if self.pending & bit == 0 {
+                continue;
+            }
+            let matching = &self.live.matching;
+            let decided = match end {
+                true => Some(matching.finish_in(stacks, range.clone())),
+                false => matching.decided_in(stacks, range.clone()),
+            };
+            if let Some(passed) = decided {
+                self.pending &= !bit;
+                if passed {
+                    self.accepted |= bit;
+                }
+            }
+        }
+        self.decided(buffer, keys)
+    }
+
+    /// Takes the undecided filters as failed. Returns whether the packet is still
+    /// in for some context.
+    fn reject_pending(&mut self, buffer: &Buffer<'_>, keys: &Keys<'_>) -> bool {
+        self.pending = 0;
+        self.decided(buffer, keys)
+    }
+
+    /// Starts calling back once every filter is decided, if the packet passed one.
+    fn decided(&mut self, buffer: &Buffer<'_>, keys: &Keys<'_>) -> bool {
+        if self.pending != 0 {
+            return true;
+        }
+        if self.accepted == 0 {
+            return false;
+        }
+        self.live.state.active = self.accepted;
+        self.matched(buffer, keys);
+        true
     }
 
     /// Passes on everything noted before the filter was decided.

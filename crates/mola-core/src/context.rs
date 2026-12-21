@@ -5,8 +5,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
-use crate::EventType;
 use crate::events::{Callback, Callbacks};
+use crate::{EventType, Stack};
 
 /// The most contexts in one engine, the application's own state included.
 pub const MAX_CONTEXTS: usize = 64;
@@ -35,6 +35,7 @@ pub const MAX_CONTEXTS: usize = 64;
 /// [`Builder::on`](crate::Builder::on) included.
 pub struct Context<C> {
     state: C,
+    filter: Option<Vec<Stack>>,
     callbacks: Callbacks<()>,
 }
 
@@ -44,8 +45,17 @@ impl<C: Clone + Send + 'static> Context<C> {
     pub fn new(state: C) -> Self {
         Self {
             state,
+            filter: None,
             callbacks: Callbacks::default(),
         }
+    }
+
+    /// Gives this context only packets that match one of these stacks, as
+    /// [`Builder::filter`](crate::Builder::filter) does for the application's own
+    /// callbacks. Other contexts are not affected. Replaces any earlier filter.
+    pub fn filter(mut self, stacks: impl IntoIterator<Item = Stack>) -> Self {
+        self.filter = Some(stacks.into_iter().collect());
+        self
     }
 
     /// Calls `callback` on each `event`, with this context's state. As
@@ -60,12 +70,12 @@ impl<C: Clone + Send + 'static> Context<C> {
     }
 
     /// Its parts, as the builder keeps them.
-    pub(crate) fn into_parts(self) -> (Source, Callbacks<()>) {
+    pub(crate) fn into_parts(self) -> (Source, Option<Vec<Stack>>, Callbacks<()>) {
         let source = Source {
             state: Mutex::new(Box::new(self.state)),
             copy: copy::<C>,
         };
-        (source, self.callbacks)
+        (source, self.filter, self.callbacks)
     }
 }
 

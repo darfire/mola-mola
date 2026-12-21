@@ -577,3 +577,103 @@ fn each_worker_has_a_copy_of_each_context() {
     parallel.run(packets, |_| ()).unwrap();
     assert_eq!(seen.load(Ordering::Relaxed), 40);
 }
+
+/// A context that notes the numbers of the packets it sees.
+fn numbers(filter: Option<Vec<Stack>>) -> Context<Vec<u64>> {
+    let context = Context::new(Vec::new()).on(PACKET, |seen: &mut Vec<u64>, event| {
+        seen.push(event.packet.number);
+    });
+    match filter {
+        Some(stacks) => context.filter(stacks),
+        None => context,
+    }
+}
+
+#[test]
+fn each_context_has_its_own_filter() {
+    let datas = [
+        over_ip(6, &tcp(50000, 443, 0, 0x10, b"a")),
+        over_ip(6, &tcp(50000, 80, 0, 0x10, b"b")),
+        over_ip(17, &udp(50000, 53, b"")),
+        arp_request(),
+    ];
+    let ip = || Stack::new().layer(ethernet::ETHERNET).layer(ipv4::IPV4);
+    let https = ip().layer(tcp::TCP).test(tcp::port(443));
+    let dns = ip().layer(udp::UDP).test(udp::port(53));
+    let streams = Context::new(Vec::new())
+        .filter([https.clone()])
+        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+            bytes.extend(&*data.bytes)
+        });
+    // The application's own filter, without callbacks, keeps nothing from the others.
+    let (builder, web) = Mola::new(registry())
+        .filter([dns.clone()])
+        .context(numbers(Some(vec![https])));
+    let (builder, names) = builder.context(numbers(Some(vec![dns])));
+    let (builder, all) = builder.context(numbers(None));
+    let (builder, streams) = builder.context(streams);
+    let mut mola = builder.build(()).unwrap();
+    run(&mut mola, &datas);
+    assert_eq!(mola.state_of(web), &[1]);
+    assert_eq!(mola.state_of(names), &[3]);
+    assert_eq!(mola.state_of(all), &[1, 2, 3, 4]);
+    assert_eq!(mola.state_of(streams), b"a");
+    // Port 80 joins a connection too: the context without a filter took it.
+    assert_eq!(mola.connection_stats().started, 2);
+}
+
+#[test]
+fn a_context_waits_for_the_whole_payload_alone() {
+    let datas = fragmented();
+    let udp = Stack::new()
+        .layer(ethernet::ETHERNET)
+        .layer(ipv4::IPV4)
+        .layer(udp::UDP);
+    let (builder, port) =
+        Mola::new(registry()).context(numbers(Some(vec![udp.test(udp::port(55))])));
+    let (builder, all) = builder.context(numbers(None));
+    let mut mola = builder.build(()).unwrap();
+    run(&mut mola, &datas);
+    assert_eq!(mola.state_of(port), &[3]);
+    assert_eq!(mola.state_of(all), &[1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn filtered_contexts_follow_only_their_connections() {
+    let datas = [
+        over_ip(6, &tcp(50000, 80, 0, 0x10, b"no")),
+        over_ip(6, &tcp(50000, 443, 0, 0x10, b"yes")),
+    ];
+    let tcp = || {
+        Stack::new()
+            .layer(ethernet::ETHERNET)
+            .layer(ipv4::IPV4)
+            .layer(tcp::TCP)
+    };
+    let starts = |port: u16| {
+        Context::new(0usize)
+            .filter([tcp().test(tcp::port(port))])
+            .on(CONNECTION_START, |count: &mut usize, _| *count += 1)
+    };
+    let (builder, web) = Mola::new(registry()).context(starts(443));
+    let (builder, ssh) = builder.context(starts(22));
+    let mut mola = builder.build(()).unwrap();
+    run(&mut mola, &datas);
+    assert_eq!((*mola.state_of(web), *mola.state_of(ssh)), (1, 0));
+    assert_eq!(
+        mola.connection_stats().started,
+        1,
+        "port 80 passed no filter"
+    );
+}
+
+#[test]
+fn filters_of_contexts_are_checked() {
+    let tcp = Stack::new()
+        .layer(ethernet::ETHERNET)
+        .layer(ipv4::IPV4)
+        .layer(tcp::TCP);
+    let wrong = Context::new(()).filter([tcp.with(udp::DST_PORT, 1u16)]);
+    let refused = Mola::new(registry()).context(wrong).0.build(()).err();
+    assert_eq!(refused, Some(BuildError::NotOfStep(udp::DST_PORT)));
+}

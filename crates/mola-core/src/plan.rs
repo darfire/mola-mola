@@ -212,10 +212,6 @@ impl Plan {
         })
     }
 
-    pub fn has_filter(&self) -> bool {
-        self.stacks.is_some()
-    }
-
     /// The filter's stacks, none if there is no filter.
     pub fn stacks(&self) -> &[Stack] {
         self.stacks.as_deref().unwrap_or_default()
@@ -238,7 +234,7 @@ impl Plan {
 }
 
 /// Whether a filter's stack can be matched while packets are analyzed.
-fn check(stack: &Stack, registry: &Registry) -> Result<(), BuildError> {
+pub(crate) fn check(stack: &Stack, registry: &Registry) -> Result<(), BuildError> {
     for protocol in stack.protocols() {
         registry
             .index(protocol)

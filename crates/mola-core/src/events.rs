@@ -211,6 +211,24 @@ pub(crate) type Slot = Option<Box<dyn Any + Send>>;
 pub(crate) struct States<S> {
     pub main: S,
     pub contexts: Vec<Slot>,
+    /// The contexts whose callbacks are called now, a bit each: the application's
+    /// own first.
+    pub active: u64,
+}
+
+impl<S> States<S> {
+    pub fn new(main: S, contexts: Vec<Slot>) -> Self {
+        Self {
+            main,
+            contexts,
+            active: u64::MAX,
+        }
+    }
+}
+
+/// The bit of context `context`, or of the application's own for `None`.
+pub(crate) fn bit(context: Option<usize>) -> u64 {
+    context.map_or(1, |context| 2 << context)
 }
 
 /// Whose state a callback works with.
@@ -224,6 +242,8 @@ pub struct Callback<S, E: EventType> {
     function: Of<S, E>,
     /// Which context it is of, if it is of one.
     context: usize,
+    /// The bit of that context.
+    bit: u64,
     /// Whether its panics are caught.
     catches: bool,
 }
@@ -233,6 +253,7 @@ impl<S, E: EventType> Callback<S, E> {
         Self {
             function: Of::Main(function),
             context: 0,
+            bit: bit(None),
             catches: false,
         }
     }
@@ -249,6 +270,7 @@ impl<S, E: EventType> Callback<S, E> {
         Self {
             function: Of::Context(Box::new(function)),
             context: 0,
+            bit: 0,
             catches: false,
         }
     }
@@ -261,12 +283,16 @@ impl<S, E: EventType> Callback<S, E> {
         Callback {
             function: Of::Context(function),
             context,
+            bit: bit(Some(context)),
             catches: self.catches,
         }
     }
 
     #[inline]
     pub(crate) fn call(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
+        if states.active & self.bit == 0 {
+            return;
+        }
         if self.catches {
             self.call_caught(states, data);
         } else {
@@ -360,6 +386,32 @@ impl<S> Callbacks<S> {
         of_protocol(&mut self.stream_conflict);
         all(&mut self.stream_unrecognized);
         all(&mut self.panicked);
+    }
+
+    /// The bits of the contexts that have callbacks.
+    pub(crate) fn bits(&self) -> u64 {
+        fn all<S, E: EventType>(list: &[Callback<S, E>]) -> u64 {
+            list.iter().fold(0, |bits, c| bits | c.bit)
+        }
+        fn keyed<S, K, E: EventType>(list: &[(K, Callback<S, E>)]) -> u64 {
+            list.iter().fold(0, |bits, (_, c)| bits | c.bit)
+        }
+        keyed(&self.layer)
+            | keyed(&self.protocol)
+            | all(&self.packet)
+            | all(&self.undissected)
+            | all(&self.discarded)
+            | all(&self.connection_start)
+            | all(&self.connection_packet)
+            | all(&self.connection_end)
+            | keyed(&self.stream_data)
+            | keyed(&self.stream_gap)
+            | keyed(&self.stream_end)
+            | keyed(&self.stream_retransmission)
+            | keyed(&self.stream_out_of_order)
+            | keyed(&self.stream_conflict)
+            | all(&self.stream_unrecognized)
+            | all(&self.panicked)
     }
 
     /// Adds the callbacks of a context, which is number `context`, after those

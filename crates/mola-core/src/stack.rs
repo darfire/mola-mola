@@ -1,6 +1,6 @@
 //! Filters as stacks of layers: which protocols, in which order, with which values.
 
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 use crate::{FieldId, ProtocolId, Value};
 
@@ -344,14 +344,29 @@ impl Matching {
 
     /// Whether any stack can take a layer of this protocol next.
     pub(crate) fn could_take(&self, stacks: &[Stack], protocol: ProtocolId) -> bool {
-        let mut each = self.positions.iter().zip(stacks);
+        self.could_take_in(stacks, 0..stacks.len(), protocol)
+    }
+
+    /// The same, for the stacks in `range` alone.
+    pub(crate) fn could_take_in(
+        &self,
+        stacks: &[Stack],
+        range: Range<usize>,
+        protocol: ProtocolId,
+    ) -> bool {
+        let mut each = self.positions[range.clone()].iter().zip(&stacks[range]);
         each.any(|(positions, stack)| stack.takes(*positions, protocol))
     }
 
     /// The answer, if more layers cannot change it.
     pub(crate) fn decided(&self, stacks: &[Stack]) -> Option<bool> {
+        self.decided_in(stacks, 0..stacks.len())
+    }
+
+    /// The same, for the stacks in `range` alone.
+    pub(crate) fn decided_in(&self, stacks: &[Stack], range: Range<usize>) -> Option<bool> {
         let mut open = false;
-        for (positions, stack) in self.positions.iter().zip(stacks) {
+        for (positions, stack) in self.positions[range.clone()].iter().zip(&stacks[range]) {
             if stack.done(*positions) && !stack.end {
                 return Some(true);
             }
@@ -362,10 +377,13 @@ impl Matching {
 
     /// The answer when no more layers come.
     pub(crate) fn finish(&self, stacks: &[Stack]) -> bool {
-        self.positions
-            .iter()
-            .zip(stacks)
-            .any(|(positions, stack)| stack.done(*positions))
+        self.finish_in(stacks, 0..stacks.len())
+    }
+
+    /// The same, for the stacks in `range` alone.
+    pub(crate) fn finish_in(&self, stacks: &[Stack], range: Range<usize>) -> bool {
+        let mut each = self.positions[range.clone()].iter().zip(&stacks[range]);
+        each.any(|(positions, stack)| stack.done(*positions))
     }
 }
 
