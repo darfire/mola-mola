@@ -35,6 +35,8 @@ use crate::{FieldId, ProtocolId, Value};
 pub struct Stack {
     steps: Vec<Element>,
     end: bool,
+    /// Where it can be before the first layer, worked out as steps are added.
+    start: u64,
 }
 
 /// One step of a stack, or one of several alternatives: a protocol and what its
@@ -124,6 +126,7 @@ impl Stack {
         Self {
             steps: Vec::new(),
             end: false,
+            start: 1,
         }
     }
 
@@ -207,6 +210,7 @@ impl Stack {
         assert!(self.steps.len() < Self::MAX_STEPS, "too many steps");
         let choices = choice.into().0;
         self.steps.push(Element { choices, count });
+        self.start = self.closure(1);
         self
     }
 
@@ -325,7 +329,7 @@ impl Matching {
     pub(crate) fn start(&mut self, stacks: &[Stack]) {
         self.positions.clear();
         self.positions
-            .extend(stacks.iter().map(|stack| stack.closure(1)));
+            .extend(stacks.iter().map(|stack| stack.start));
     }
 
     /// Takes one more layer into account.
