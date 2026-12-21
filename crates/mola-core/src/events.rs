@@ -33,7 +33,7 @@ pub struct Notice<'a, T> {
     pub what: T,
     pub(crate) connection: Link<'a>,
     pub(crate) path: Path<'a>,
-    pub(crate) skip: Option<&'a Cell<bool>>,
+    pub(crate) skip: Option<&'a Skip>,
     pub(crate) choice: Option<&'a Cell<Option<ReadAs>>>,
 }
 
@@ -82,19 +82,21 @@ impl<T> Notice<'_, T> {
         self.path
     }
 
-    /// Says that the application is done with this connection, which saves the
-    /// work of following it.
+    /// Says that the callback's [context](crate::Context) is done with this
+    /// connection. Once every context that saw it is, that saves the work of
+    /// following it.
     ///
-    /// From now on, nothing that it carries causes events: neither its stream nor
-    /// the layers inside, in this packet or later ones. Only
+    /// From now on, nothing that it carries causes events for that context: neither
+    /// its stream nor the layers inside, in this packet or later ones. Only
     /// [`CONNECTION_END`] still happens. So do events about the layers up to the
-    /// connection's own, and [`PACKET`], since those are about packets.
+    /// connection's own, and [`PACKET`], since those are about packets. Other
+    /// contexts go on as before.
     ///
     /// Other callbacks for this same event still run. Has no effect if the
     /// connection is not tracked; see [`connection_id`](Self::connection_id).
     pub fn skip_connection(&self) {
         if let Some(skip) = self.skip {
-            skip.set(true);
+            skip.ask();
         }
     }
 
@@ -204,6 +206,54 @@ impl<'a> Deref for ProtocolEvent<'a> {
 type Function<S, E> =
     dyn for<'a, 'b> Fn(&'b mut S, &'b mut <E as EventType>::Data<'a>) + Send + Sync;
 
+/// Which contexts say they are done with a connection. Callbacks of a context
+/// that did are not called for what the connection carries.
+#[derive(Debug)]
+pub struct Skip {
+    /// The bit of the context whose callback runs now: the application's own,
+    /// unless a callback of another context says so.
+    current: Cell<u64>,
+    /// The bits of those that asked.
+    asked: Cell<u64>,
+}
+
+impl Default for Skip {
+    fn default() -> Self {
+        Self {
+            current: Cell::new(bit(None)),
+            asked: Cell::new(0),
+        }
+    }
+}
+
+impl Skip {
+    /// The context of the callback that runs now asks.
+    pub(crate) fn ask(&self) {
+        self.asked.set(self.asked.get() | self.current.get());
+    }
+
+    pub(crate) fn asked(&self) -> u64 {
+        self.asked.get()
+    }
+
+    /// The contexts that asked, and forgets them.
+    pub(crate) fn take(&self) -> u64 {
+        self.asked.take()
+    }
+}
+
+/// What callbacks get, as far as skipping goes.
+pub trait Skips {
+    #[doc(hidden)]
+    fn skip(&self) -> Option<&Skip>;
+}
+
+impl<T> Skips for Notice<'_, T> {
+    fn skip(&self) -> Option<&Skip> {
+        self.skip
+    }
+}
+
 /// The state of a [context](crate::Context), or nothing once it was taken.
 pub(crate) type Slot = Option<Box<dyn Any + Send>>;
 
@@ -304,7 +354,16 @@ impl<S, E: EventType> Callback<S, E> {
     fn call_now(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
         match &self.function {
             Of::Main(function) => function(&mut states.main, data),
-            Of::Context(function) => function(&mut states.contexts[self.context], data),
+            Of::Context(function) => {
+                // Only these say whose they are, so the others pay nothing.
+                if let Some(skip) = Skips::skip(&*data) {
+                    skip.current.set(self.bit);
+                }
+                function(&mut states.contexts[self.context], data);
+                if let Some(skip) = Skips::skip(&*data) {
+                    skip.current.set(bit(None));
+                }
+            }
         }
     }
 
@@ -312,6 +371,10 @@ impl<S, E: EventType> Callback<S, E> {
     #[inline(never)]
     fn call_caught(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
         panics::guard(None, || self.call_now(states, data));
+        // In case it panicked before saying whose callbacks run.
+        if let Some(skip) = Skips::skip(&*data) {
+            skip.current.set(bit(None));
+        }
     }
 }
 
@@ -473,7 +536,7 @@ mod sealed {
 /// A kind of event, for [`Builder::on`](crate::Builder::on).
 pub trait EventType: Copy + sealed::Sealed + 'static {
     /// What callbacks get.
-    type Data<'a>;
+    type Data<'a>: Skips;
 
     #[doc(hidden)]
     fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>);

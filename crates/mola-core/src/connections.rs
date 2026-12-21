@@ -76,7 +76,8 @@ pub struct ConnectionStats {
     /// Stream bytes that arrived again. See
     /// [`OnStreamRetransmission`](crate::OnStreamRetransmission).
     pub retransmitted_bytes: u64,
-    /// Connections that the application chose to skip.
+    /// Connections that the application chose to skip: every context that saw
+    /// them, if there are several.
     pub skipped: u64,
     /// Holes in streams that never filled.
     pub gaps: u64,
@@ -252,7 +253,8 @@ struct Flow {
     queued_at: Option<Timestamp>,
     /// Which sides have closed.
     closed: [bool; 2],
-    /// Whether the application is done with it, so that only its end matters.
+    /// Whether every context that saw it is done with it, so that only its end
+    /// matters.
     skipped: bool,
     /// Whether its end was reported, so that only lingering is left.
     ended: bool,
@@ -301,6 +303,8 @@ pub(crate) struct Seen {
     pub hint: Option<usize>,
     /// In what form it carries data.
     pub form: Form,
+    /// The contexts whose callbacks the packet is for.
+    pub contexts: u64,
 }
 
 fn index(direction: Direction) -> usize {
@@ -386,13 +390,14 @@ impl Tracker {
     /// Records a packet, and reports to `out`, in order: connections evicted to
     /// make room, which connection the packet belongs to, what its stream
     /// segment adds, and the connection's end if the packet ends it. Of a skipped
-    /// connection, only the end. Returns whether it is one.
+    /// connection, only the end. Returns the contexts that are done with it, all
+    /// of them if it is skipped.
     pub fn track(
         &mut self,
         seen: Seen,
         segment: Option<(Option<Segment>, &[u8], usize)>,
         out: &mut impl FnMut(Out<'_>),
-    ) -> bool {
+    ) -> u64 {
         if let Some(time) = seen.timestamp {
             self.now = Some(self.now.map_or(time, |now| now.max(time)));
         }
@@ -417,11 +422,13 @@ impl Tracker {
             }
         };
         let flow = self.table.get_mut(&id).expect("still there");
+        flow.facts.seen |= seen.contexts;
         let connection = Connection {
             key: &id,
             facts: &flow.facts,
         };
         let skipped = flow.skipped;
+        let done = if skipped { u64::MAX } else { flow.facts.done };
         if !skipped {
             let choice = Cell::new(None);
             out(Out::Connection(connection, info, &choice));
@@ -469,7 +476,7 @@ impl Tracker {
             }
         }
         let Some(reason) = reason else {
-            return skipped;
+            return done;
         };
         let linger = self.limits.linger;
         let mut flow = self.table.remove(&id).expect("still there");
@@ -481,7 +488,7 @@ impl Tracker {
         out(end_of(&id, &flow, reason));
         self.table.insert(id, flow);
         self.queue(id);
-        skipped
+        done
     }
 
     pub fn get<'a>(&'a self, key: &'a Id) -> Option<Connection<'a>> {
@@ -494,12 +501,17 @@ impl Tracker {
         &self.room.errors
     }
 
-    /// Stops following a connection, and frees what its streams hold.
+    /// Notes that these contexts are done with a connection. Once all that saw it
+    /// are, stops following it, and frees what its streams hold.
     #[cold]
-    pub fn skip(&mut self, id: &Id) {
+    pub fn skip(&mut self, id: &Id, contexts: u64) {
         let Some(flow) = self.table.get_mut(id).filter(|flow| !flow.skipped) else {
             return;
         };
+        flow.facts.done |= contexts;
+        if flow.facts.seen & !flow.facts.done != 0 {
+            return;
+        }
         flow.skipped = true;
         flow.follower.finish(&mut self.room);
         self.stats.skipped += 1;
@@ -632,6 +644,8 @@ impl Tracker {
                     last_seen: seen.timestamp,
                     packets: [0; 2],
                     bytes: [0; 2],
+                    seen: 0,
+                    done: 0,
                 },
                 serial: self.serial,
                 queued_at: None,

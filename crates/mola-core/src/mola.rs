@@ -2,7 +2,6 @@
 //! decide how much work each packet takes.
 
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -10,7 +9,9 @@ use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::context::Source as Initial;
 use crate::event::FieldSource;
-use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent, States, bit};
+use crate::events::{
+    Callback, Callbacks, ConnectionStart, ProtocolEvent, Skip, Skips, States, bit,
+};
 use crate::keys::Key;
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
@@ -688,8 +689,8 @@ impl<S> Live<S> {
             all: setup.plan.all,
             lower: None,
             within: None,
-            skip: Cell::new(false),
-            skipped: false,
+            skip: Skip::default(),
+            skipped: 0,
         };
         let whole = Buffer {
             data: packet.data,
@@ -733,7 +734,8 @@ impl<S> Live<S> {
                 timestamp: Some(now),
                 pieces: None,
                 keys: &[],
-                skip: &Cell::new(false),
+                skip: &Skip::default(),
+                contexts: None,
             };
             live.tracker
                 .expire(now, &mut |out| end_connection(callbacks, state, &at, out));
@@ -771,7 +773,8 @@ impl<S> Live<S> {
             timestamp: None,
             pieces: None,
             keys: &[],
-            skip: &Cell::new(false),
+            skip: &Skip::default(),
+            contexts: None,
         };
         let state = &mut live.state;
         live.tracker
@@ -868,16 +871,17 @@ struct Walk<'w, S> {
     lower: Option<Place>,
     /// The last connection reported.
     within: Option<(Id, ConnectionId)>,
-    /// Set by callbacks that are done with the connection.
-    skip: Cell<bool>,
-    /// Whether the rest of the packet belongs to a skipped connection.
-    skipped: bool,
+    /// Where callbacks say that their context is done with the connection.
+    skip: Skip,
+    /// The contexts for which the rest of the packet belongs to a connection that
+    /// they are done with.
+    skipped: u64,
 }
 
 impl<S> Walk<'_, S> {
     /// Whether to stop, given whether an event may still come.
     fn enough(&self, wanted: bool) -> bool {
-        self.matched && !self.all && (self.skipped || !wanted)
+        self.matched && !self.all && (self.accepted & !self.skipped == 0 || !wanted)
     }
 
     /// Analyzes a buffer layer by layer, as far as needed, starting with the
@@ -1222,26 +1226,29 @@ impl<S> Walk<'_, S> {
     /// Passes on the steps that callbacks have not seen yet.
     fn report(&mut self, buffer: &Buffer<'_>, keys: &Keys<'_>) {
         for index in self.reported..self.live.steps.len() {
-            if self.skipped {
+            let inside = self.accepted & !self.skipped;
+            if inside == 0 {
                 break;
             }
+            self.live.state.active = inside;
             match &self.live.steps[index] {
                 Step::Undissected { .. } => self.report_rest(index, buffer),
                 Step::Layer { .. } => self.report_layer(index, buffer, keys),
             }
-            if self.skip.take() {
-                self.skip();
+            let asked = self.skip.take();
+            if asked != 0 {
+                self.skip(asked);
             }
         }
         self.reported = self.live.steps.len();
     }
 
-    /// Stops following the connection that a callback is done with.
+    /// Notes that these contexts are done with the connection.
     #[cold]
-    fn skip(&mut self) {
+    fn skip(&mut self, contexts: u64) {
         if let Some((id, _)) = &self.within {
-            self.live.tracker.skip(id);
-            self.skipped = true;
+            self.live.tracker.skip(id, contexts);
+            self.skipped |= contexts;
         }
     }
 
@@ -1299,7 +1306,7 @@ impl<S> Walk<'_, S> {
         if let Some(track) = track {
             let (tracker, state) = (&mut live.tracker, &mut live.state);
             let keys = &keys.0[..*count];
-            let (within, skipped) = follow(
+            let (within, done) = follow(
                 setup,
                 tracker,
                 state,
@@ -1313,11 +1320,13 @@ impl<S> Walk<'_, S> {
             if within.is_some() {
                 self.within = within;
             }
-            self.skipped = skipped;
+            self.skipped |= done;
         }
-        if events.is_empty() || self.skipped || self.skip.get() {
+        let inside = self.accepted & !self.skipped & !self.skip.asked();
+        if events.is_empty() || inside == 0 {
             return;
         }
+        live.state.active = inside;
         for (id, range) in &live.events[events.clone()] {
             let Notice {
                 packet,
@@ -1345,7 +1354,8 @@ impl<S> Walk<'_, S> {
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
                 callback.call(&mut live.state, &mut notice);
             }
-            if self.skip.get() {
+            live.state.active &= !self.skip.asked();
+            if live.state.active == 0 {
                 return;
             }
         }
@@ -1368,11 +1378,14 @@ impl<S> Walk<'_, S> {
             connection: Link::within(&live.tracker, &self.within),
             skip: &self.skip,
         };
+        // About the packet, so for every context that took it.
+        live.state.active = self.accepted;
         for callback in callbacks {
             callback.call(&mut live.state, &mut event);
         }
-        if self.skip.take() {
-            self.skip();
+        let asked = self.skip.take();
+        if asked != 0 {
+            self.skip(asked);
         }
     }
 }
@@ -1515,8 +1528,8 @@ fn follow<S>(
     place: &Place,
     track: &Track,
     keys: &[Key<'_>],
-    skip: &Cell<bool>,
-) -> (Option<(Id, ConnectionId)>, bool) {
+    skip: &Skip,
+) -> (Option<(Id, ConnectionId)>, u64) {
     let entries = setup.registry.entries();
     let entry = &entries[place.entry];
     let bytes = |place: &Place| {
@@ -1530,7 +1543,7 @@ fn follow<S>(
         entry.connection,
         connection_key(lower, (own, entry.endpoints)),
     ) else {
-        return (None, false);
+        return (None, 0);
     };
     let seen = Seen {
         protocol: entry.protocol,
@@ -1543,6 +1556,7 @@ fn follow<S>(
         idle: connections.idle,
         hint: track.hint,
         form: connections.form(),
+        contexts: state.active,
     };
     let segment = track.segment.as_ref();
     let segment =
@@ -1553,10 +1567,11 @@ fn follow<S>(
         pieces: buffer.at(place.depth).pieces,
         keys,
         skip,
+        contexts: Some(state.active),
     };
     let id = (entry.protocol, key);
     let mut within = None;
-    let skipped = tracker.track(seen, segment, &mut |out| {
+    let done = tracker.track(seen, segment, &mut |out| {
         if let Out::Connection(_, info, _) = &out {
             within = Some((id, info.id));
         }
@@ -1566,13 +1581,14 @@ fn follow<S>(
             connection(&setup.callbacks, state, &at, out);
         } else {
             let alone = Source {
-                skip: &Cell::new(false),
+                skip: &Skip::default(),
+                contexts: None,
                 ..at
             };
             connection(&setup.callbacks, state, &alone, out);
         }
     });
-    (within, skipped)
+    (within, done)
 }
 
 /// What an event about a connection comes from.
@@ -1582,8 +1598,11 @@ struct Source<'a> {
     timestamp: Option<Timestamp>,
     pieces: Option<&'a [Piece]>,
     keys: &'a [Key<'a>],
-    /// Set by callbacks that are done with the connection.
-    skip: &'a Cell<bool>,
+    /// Where callbacks say that their context is done with the connection.
+    skip: &'a Skip,
+    /// The contexts that the packet is for, if a packet of this connection
+    /// caused it.
+    contexts: Option<u64>,
 }
 
 impl<'a> Source<'a> {
@@ -1643,20 +1662,31 @@ fn end_connection<S>(
     connection(callbacks, state, at, out);
     if ended {
         // Skipping applied to this one only.
-        at.skip.set(false);
+        at.skip.take();
     }
 }
 
-/// Passes on what happened to a connection. Once a callback is done with it, that
-/// is only its start and end.
+/// Passes on what happened to a connection, to the contexts it is for. Once a
+/// context is done with it, that is only its start and end.
 fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>, out: Out<'_>) {
-    if at.skip.get() {
-        match &out {
-            Out::Ended(..) => {}
-            Out::Connection(_, info, _) if info.started => {}
-            _ => return,
-        }
+    let (Out::Connection(of, ..) | Out::Stream(of, _) | Out::Message(of, _) | Out::Ended(of, _)) =
+        &out;
+    let facts = of.facts;
+    let contexts = at.contexts.unwrap_or(facts.seen);
+    let to = match &out {
+        Out::Ended(..) => facts.seen,
+        Out::Connection(_, info, _) if info.started => contexts,
+        _ => contexts & !facts.done & !at.skip.asked(),
+    };
+    if to == 0 {
+        return;
     }
+    let previous = std::mem::replace(&mut state.active, to);
+    dispatch(callbacks, state, at, out);
+    state.active = previous;
+}
+
+fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>, out: Out<'_>) {
     match out {
         Out::Connection(of, info, choice) => {
             if info.started {
@@ -1907,7 +1937,7 @@ pub struct PacketEvent<'a> {
     selectors: &'a mut Vec<Selector>,
     keys: &'a mut Vec<Vec<Key<'static>>>,
     connection: Link<'a>,
-    skip: &'a Cell<bool>,
+    skip: &'a Skip,
 }
 
 impl PacketEvent<'_> {
@@ -1925,7 +1955,7 @@ impl PacketEvent<'_> {
     /// Says that the application is done with that connection. See
     /// [`Notice::skip_connection`].
     pub fn skip_connection(&self) {
-        self.skip.set(true);
+        self.skip.ask();
     }
 
     /// The packet's layers, outermost first. They are found as you ask for them,
@@ -1964,13 +1994,19 @@ impl PacketEvent<'_> {
     }
 }
 
+impl Skips for PacketEvent<'_> {
+    fn skip(&self) -> Option<&Skip> {
+        Some(self.skip)
+    }
+}
+
 /// The layers of a packet. See [`PacketEvent::layers`].
 pub struct Layers<'a> {
     packet: &'a Packet<'a>,
     registry: &'a Registry,
     plan: &'a Plan,
     connection: Link<'a>,
-    skip: &'a Cell<bool>,
+    skip: &'a Skip,
     source: Found<'a>,
 }
 

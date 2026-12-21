@@ -677,3 +677,90 @@ fn filters_of_contexts_are_checked() {
     let refused = Mola::new(registry()).context(wrong).0.build(()).err();
     assert_eq!(refused, Some(BuildError::NotOfStep(udp::DST_PORT)));
 }
+
+/// A connection that sends "ab", "cd" and "ef", in order.
+fn three_pieces() -> Vec<Vec<u8>> {
+    vec![
+        over_ip(6, &tcp(50000, 80, 0, 0x02, b"")),
+        over_ip(6, &tcp(50000, 80, 1, 0x10, b"ab")),
+        over_ip(6, &tcp(50000, 80, 3, 0x10, b"cd")),
+        over_ip(6, &tcp(50000, 80, 5, 0x10, b"ef")),
+    ]
+}
+
+/// What a context saw: stream data, and how it ended. Skips after `skip_after`
+/// bytes, if given.
+#[derive(Clone, Default, Debug, PartialEq)]
+struct Seen {
+    bytes: Vec<u8>,
+    ends: usize,
+    packets: usize,
+}
+
+fn watcher(skip_after: Option<usize>) -> Context<Seen> {
+    Context::new(Seen::default())
+        .on(tcp::STREAM_DATA, move |seen: &mut Seen, data| {
+            seen.bytes.extend(&*data.bytes);
+            if skip_after.is_some_and(|after| seen.bytes.len() >= after) {
+                data.skip_connection();
+            }
+        })
+        .on(CONNECTION_END, |seen, _| seen.ends += 1)
+        .on(PACKET, |seen, _| seen.packets += 1)
+}
+
+#[test]
+fn a_skip_is_for_its_own_context() {
+    // The application's own callbacks skip; a context keeps the stream.
+    let (builder, all) = Mola::new(registry())
+        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+            bytes.extend(&*data.bytes);
+            data.skip_connection();
+        })
+        .context(watcher(None));
+    let (builder, early) = builder.context(watcher(Some(2)));
+    let mut mola = builder.build(Vec::new()).unwrap();
+    run(&mut mola, &three_pieces());
+    assert_eq!(
+        mola.connection_stats().skipped,
+        0,
+        "one context still wants it"
+    );
+    let all = mola.take(all);
+    assert_eq!((&all.bytes[..], all.packets), (&b"abcdef"[..], 4));
+    let early = mola.take(early);
+    // Packets still count, since those are about packets.
+    assert_eq!((&early.bytes[..], early.packets), (&b"ab"[..], 4));
+    assert_eq!(mola.finish(), b"ab");
+}
+
+#[test]
+fn a_connection_is_skipped_once_all_are_done() {
+    let (builder, first) = Mola::new(registry()).context(watcher(Some(2)));
+    let (builder, second) = builder.context(watcher(Some(4)));
+    let mut mola = builder.build(()).unwrap();
+    run(&mut mola, &three_pieces());
+    assert_eq!(mola.connection_stats().skipped, 1);
+    assert_eq!(mola.state_of(first).bytes, b"ab");
+    assert_eq!(mola.state_of(second).bytes, b"abcd");
+}
+
+#[test]
+fn ends_reach_the_contexts_that_saw_the_connection() {
+    let udp = Stack::new()
+        .layer(ethernet::ETHERNET)
+        .layer(ipv4::IPV4)
+        .layer(udp::UDP);
+    let (builder, skipping) = Mola::new(registry()).context(watcher(Some(2)));
+    let (builder, elsewhere) = builder.context(watcher(None).filter([udp]));
+    let (builder, all) = builder.context(watcher(None));
+    let mut mola = builder.build(()).unwrap();
+    run(&mut mola, &three_pieces());
+    // Time passes, without packets: the connection times out.
+    mola.tick(Timestamp::from_nanos(1 << 60));
+    assert_eq!(mola.connection_stats().timed_out, 1);
+    let ends = |seen: &Seen| (seen.ends, seen.bytes.len());
+    assert_eq!(ends(mola.state_of(skipping)), (1, 2));
+    assert_eq!(ends(mola.state_of(elsewhere)), (0, 0));
+    assert_eq!(ends(mola.state_of(all)), (1, 6));
+}

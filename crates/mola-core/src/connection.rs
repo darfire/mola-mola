@@ -21,6 +21,10 @@ pub(crate) struct Facts {
     pub last_seen: Option<Timestamp>,
     pub packets: [u64; 2],
     pub bytes: [u64; 2],
+    /// The contexts that took a packet of it, a bit each.
+    pub seen: u64,
+    /// Those that are done with it.
+    pub done: u64,
 }
 
 /// A connection as it is now: the current packet is counted, later ones are not.
