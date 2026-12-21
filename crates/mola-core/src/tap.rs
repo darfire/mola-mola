@@ -8,8 +8,8 @@ use std::sync::{Mutex, PoisonError};
 use crate::events::{Callback, Callbacks};
 use crate::{EventType, Stack};
 
-/// The most contexts in one engine, the application's own state included.
-pub const MAX_CONTEXTS: usize = 64;
+/// The most taps in one engine, the application's own state included.
+pub const MAX_TAPS: usize = 64;
 
 /// One analysis among several that share an engine: its own state, and callbacks
 /// that work with it. Packets are analyzed once for all of them.
@@ -17,10 +17,10 @@ pub const MAX_CONTEXTS: usize = 64;
 /// ```
 /// # use mola_core::*;
 /// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
-/// let sizes = Context::new(0usize).on(PACKET, |bytes, event| *bytes += event.packet.data.len());
+/// let sizes = Tap::new(0usize).on(PACKET, |bytes, event| *bytes += event.packet.data.len());
 /// let (builder, bytes) = Mola::new(registry)
 ///     .on(PACKET, |count: &mut u64, _| *count += 1)
-///     .context(sizes);
+///     .tap(sizes);
 /// let mut mola = builder.build(0)?;
 /// for packet in packets {
 ///     mola.process(packet);
@@ -31,16 +31,16 @@ pub const MAX_CONTEXTS: usize = 64;
 /// # }
 /// ```
 ///
-/// Callbacks of all contexts run in the order they were registered in, those of
+/// Callbacks of all taps run in the order they were registered in, those of
 /// [`Builder::on`](crate::Builder::on) included.
-pub struct Context<C> {
+pub struct Tap<C> {
     state: C,
     filter: Option<Vec<Stack>>,
     callbacks: Callbacks<()>,
 }
 
-impl<C: Clone + Send + 'static> Context<C> {
-    /// A context with this state. Each worker of a [parallel](crate::Parallel) run
+impl<C: Clone + Send + 'static> Tap<C> {
+    /// A tap with this state. Each worker of a [parallel](crate::Parallel) run
     /// gets a copy.
     pub fn new(state: C) -> Self {
         Self {
@@ -50,22 +50,22 @@ impl<C: Clone + Send + 'static> Context<C> {
         }
     }
 
-    /// Gives this context only packets that match one of these stacks, as
+    /// Gives this tap only packets that match one of these stacks, as
     /// [`Builder::filter`](crate::Builder::filter) does for the application's own
-    /// callbacks. Other contexts are not affected. Replaces any earlier filter.
+    /// callbacks. Other taps are not affected. Replaces any earlier filter.
     pub fn filter(mut self, stacks: impl IntoIterator<Item = Stack>) -> Self {
         self.filter = Some(stacks.into_iter().collect());
         self
     }
 
-    /// Calls `callback` on each `event`, with this context's state. As
+    /// Calls `callback` on each `event`, with this tap's state. As
     /// [`Builder::on`](crate::Builder::on) does otherwise.
     pub fn on<E: EventType>(
         mut self,
         event: E,
         callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut E::Data<'a>) + Send + Sync + 'static,
     ) -> Self {
-        event.register(Callback::of_context(callback), &mut self.callbacks);
+        event.register(Callback::of_tap(callback), &mut self.callbacks);
         self
     }
 
@@ -79,20 +79,20 @@ impl<C: Clone + Send + 'static> Context<C> {
     }
 }
 
-impl<C> fmt::Debug for Context<C> {
+impl<C> fmt::Debug for Tap<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Context").finish_non_exhaustive()
+        f.debug_struct("Tap").finish_non_exhaustive()
     }
 }
 
-/// Which context a state is of, from [`Builder::context`](crate::Builder::context).
+/// Which tap a state is of, from [`Builder::tap`](crate::Builder::tap).
 /// Only for the engine that it was made for.
-pub struct ContextHandle<C> {
+pub struct TapHandle<C> {
     pub(crate) index: usize,
     of: PhantomData<fn() -> C>,
 }
 
-impl<C> ContextHandle<C> {
+impl<C> TapHandle<C> {
     pub(crate) fn new(index: usize) -> Self {
         Self {
             index,
@@ -101,21 +101,21 @@ impl<C> ContextHandle<C> {
     }
 }
 
-impl<C> Clone for ContextHandle<C> {
+impl<C> Clone for TapHandle<C> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<C> Copy for ContextHandle<C> {}
+impl<C> Copy for TapHandle<C> {}
 
-impl<C> fmt::Debug for ContextHandle<C> {
+impl<C> fmt::Debug for TapHandle<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("ContextHandle").field(&self.index).finish()
+        f.debug_tuple("TapHandle").field(&self.index).finish()
     }
 }
 
-/// The state that a context starts with, in each worker.
+/// The state that a tap starts with, in each worker.
 pub(crate) struct Source {
     state: Mutex<Box<dyn Any + Send>>,
     copy: fn(&(dyn Any + Send)) -> Box<dyn Any + Send>,

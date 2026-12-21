@@ -22,7 +22,7 @@ pub(crate) struct Facts {
     pub last_seen: Option<Timestamp>,
     pub packets: [u64; 2],
     pub bytes: [u64; 2],
-    /// The contexts that took a packet of it, a bit each.
+    /// The taps that took a packet of it, a bit each.
     pub seen: u64,
     /// Those that are done with it.
     pub done: u64,
@@ -45,15 +45,15 @@ impl<'a> Connection<'a> {
         self.facts.id
     }
 
-    /// Says that the callback's [context](crate::Context) is done with this
-    /// connection. Once every context that saw it is, that saves the work of
+    /// Says that the callback's [tap](crate::Tap) is done with this
+    /// connection. Once every tap that saw it is, that saves the work of
     /// following it.
     ///
-    /// From now on, nothing that it carries causes events for that context: neither
+    /// From now on, nothing that it carries causes events for that tap: neither
     /// its stream nor the layers inside, in this packet or later ones. Only
     /// [`CONNECTION_END`](crate::CONNECTION_END) still happens. So do events about
     /// the layers up to the connection's own, and [`PACKET`](crate::PACKET), since
-    /// those are about packets. Other contexts go on as before.
+    /// those are about packets. Other taps go on as before.
     ///
     /// Takes effect once the callbacks for the current event are done: the others for
     /// it still run.

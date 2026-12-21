@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
-use crate::context::Source as Initial;
 use crate::event::FieldSource;
 use crate::events::{
     Asking, Asks, Callback, Callbacks, ConnectionStart, ProtocolEvent, Slot, States, bit,
@@ -21,17 +20,18 @@ use crate::reassembly::{Arrival, Reassembler};
 use crate::registry::Entry;
 use crate::stack::Matching;
 use crate::streams::StreamOut;
+use crate::tap::Source as Initial;
 use crate::{
-    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Context,
-    ContextHandle, Direction, Discard, DissectError, EventId, EventType, FieldId, FlowKey,
-    Fragment, Keys, Layer, LayerContext, Next, Notice, Origin, Packet, Parallel, Path, Piece,
-    ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector,
-    Signal, Stack, Stats, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
-    StreamRetransmission, Timestamp, Undissected, UndissectedReason, Value,
+    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction, Discard,
+    DissectError, EventId, EventType, FieldId, FlowKey, Fragment, Keys, Layer, LayerContext, Next,
+    Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId, ReassemblyLimits,
+    ReassemblyStats, Registry, Segment, Selector, Signal, Stack, Stats, StreamConflict, StreamData,
+    StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Tap, TapHandle, Timestamp,
+    Undissected, UndissectedReason, Value,
 };
 
-/// What the state accessors say when a context's state is gone.
-pub(crate) const TAKEN: &str = "the context's state was taken";
+/// What the state accessors say when a tap's state is gone.
+pub(crate) const TAKEN: &str = "the tap's state was taken";
 /// What they say when a handle is of another engine.
 pub(crate) const OTHER: &str = "the handle is of another engine";
 
@@ -81,15 +81,15 @@ pub(crate) struct Setup<S> {
     connection_limits: ConnectionLimits,
     /// The limit for everything, if there is one.
     memory: Option<usize>,
-    /// What each context starts with, for workers.
+    /// What each tap starts with, for workers.
     initial: Vec<Initial>,
     filters: Filters,
 }
 
-/// Which contexts have a filter, and where its stacks are among the plan's.
+/// Which taps have a filter, and where its stacks are among the plan's.
 #[derive(Default)]
 struct Filters {
-    /// The bits of contexts with callbacks and no filter.
+    /// The bits of taps with callbacks and no filter.
     open: u64,
     /// The bits of those with a filter.
     filtered: u64,
@@ -125,8 +125,8 @@ pub struct Builder<S> {
     registry: Registry,
     filter: Option<Vec<Stack>>,
     callbacks: Callbacks<S>,
-    contexts: Vec<Initial>,
-    context_filters: Vec<Option<Vec<Stack>>>,
+    taps: Vec<Initial>,
+    tap_filters: Vec<Option<Vec<Stack>>>,
     stop_after: Vec<ProtocolId>,
     defragment: bool,
     verify: bool,
@@ -143,8 +143,8 @@ impl<S> Mola<S> {
             registry,
             filter: None,
             callbacks: Callbacks::default(),
-            contexts: Vec::new(),
-            context_filters: Vec::new(),
+            taps: Vec::new(),
+            tap_filters: Vec::new(),
             stop_after: Vec::new(),
             defragment: false,
             verify: false,
@@ -181,18 +181,15 @@ impl<S> Builder<S> {
         self
     }
 
-    /// Adds a context: another analysis of the same packets, with a state of its
+    /// Adds a tap: another analysis of the same packets, with a state of its
     /// own. The handle gives that state back, from the engine that this builds.
-    pub fn context<C: Clone + Send + 'static>(
-        mut self,
-        context: Context<C>,
-    ) -> (Self, ContextHandle<C>) {
-        let index = self.contexts.len();
-        let (initial, filter, callbacks) = context.into_parts();
-        self.contexts.push(initial);
-        self.context_filters.push(filter);
+    pub fn tap<C: Clone + Send + 'static>(mut self, tap: Tap<C>) -> (Self, TapHandle<C>) {
+        let index = self.taps.len();
+        let (initial, filter, callbacks) = tap.into_parts();
+        self.taps.push(initial);
+        self.tap_filters.push(filter);
         self.callbacks.add(callbacks, index);
-        (self, ContextHandle::new(index))
+        (self, TapHandle::new(index))
     }
 
     /// Leaves alone what these protocols carry, in every packet. Neither the filter
@@ -269,15 +266,15 @@ impl<S> Builder<S> {
     /// [`Mola::finish`] returns it.
     pub fn build(self, state: S) -> Result<Mola<S>, BuildError> {
         let mut setup = self.setup()?;
-        let contexts = setup.initial.drain(..).map(|c| Some(c.into_state()));
-        let state = States::new(state, contexts.collect());
+        let taps = setup.initial.drain(..).map(|c| Some(c.into_state()));
+        let state = States::new(state, taps.collect());
         let live = Live::new(&setup, state, 0, 1);
         Ok(Mola { setup, live })
     }
 
     /// Finishes the setup for a run on this many worker threads. They share the
     /// callbacks, and each has a state of its own, and a copy of each
-    /// [context](crate::Context)'s; [`Parallel::take`] gives those back.
+    /// [tap](crate::Tap)'s; [`Parallel::take`] gives those back.
     ///
     /// `keys` say which packets belong together, and so go to the same worker: the
     /// first key that fits a packet counts. Packets that fit none go to any
@@ -296,8 +293,8 @@ impl<S> Builder<S> {
     }
 
     fn setup(mut self) -> Result<Setup<S>, BuildError> {
-        if self.contexts.len() >= crate::MAX_CONTEXTS {
-            return Err(BuildError::TooManyContexts);
+        if self.taps.len() >= crate::MAX_TAPS {
+            return Err(BuildError::TooManyTaps);
         }
         let mut callbacks = self.callbacks;
         let catches = !callbacks.panicked.is_empty();
@@ -322,19 +319,19 @@ impl<S> Builder<S> {
                 || !callbacks.discarded.is_empty(),
             verify: self.verify,
         };
-        // Contexts without callbacks do not count, nor do their filters, which are
+        // Taps without callbacks do not count, nor do their filters, which are
         // still checked.
         let present = callbacks.bits();
         let filters = std::iter::once((None, self.filter));
         let filters = filters.chain(
-            self.context_filters
+            self.tap_filters
                 .into_iter()
                 .enumerate()
                 .map(|(i, f)| (Some(i), f)),
         );
         let (mut stacks, mut groups, mut open, mut filtered) = (Vec::new(), Vec::new(), 0, 0);
-        for (context, filter) in filters {
-            let bit = bit(context);
+        for (tap, filter) in filters {
+            let bit = bit(tap);
             match filter {
                 _ if present & bit == 0 => {
                     let mut stacks = filter.iter().flatten();
@@ -408,7 +405,7 @@ impl<S> Builder<S> {
             fragment_limits: self.fragment_limits,
             connection_limits: self.connection_limits,
             memory: self.memory,
-            initial: self.contexts,
+            initial: self.taps,
             filters,
         })
     }
@@ -489,42 +486,42 @@ impl<S> Mola<S> {
         &mut self.live.state.main
     }
 
-    /// The state of a context.
+    /// The state of a tap.
     ///
     /// # Panics
     ///
     /// If it was [taken](Self::take), or the handle is of another engine.
-    pub fn state_of<C: 'static>(&self, context: ContextHandle<C>) -> &C {
-        let slot = self.live.state.contexts.get(context.index);
+    pub fn state_of<C: 'static>(&self, tap: TapHandle<C>) -> &C {
+        let slot = self.live.state.taps.get(tap.index);
         let state = slot.and_then(Option::as_ref).expect(TAKEN);
         state.downcast_ref().expect(OTHER)
     }
 
-    /// The state of a context, for changing it between packets.
+    /// The state of a tap, for changing it between packets.
     ///
     /// # Panics
     ///
     /// As [`state_of`](Self::state_of).
-    pub fn state_of_mut<C: 'static>(&mut self, context: ContextHandle<C>) -> &mut C {
-        let slot = self.live.state.contexts.get_mut(context.index);
+    pub fn state_of_mut<C: 'static>(&mut self, tap: TapHandle<C>) -> &mut C {
+        let slot = self.live.state.taps.get_mut(tap.index);
         let state = slot.and_then(Option::as_mut).expect(TAKEN);
         state.downcast_mut().expect(OTHER)
     }
 
-    /// Takes the state of a context, which ends it: its callbacks are not called
+    /// Takes the state of a tap, which ends it: its callbacks are not called
     /// any more.
     ///
     /// # Panics
     ///
     /// As [`state_of`](Self::state_of).
-    pub fn take<C: 'static>(&mut self, context: ContextHandle<C>) -> C {
-        let slot = self.live.state.contexts.get_mut(context.index);
+    pub fn take<C: 'static>(&mut self, tap: TapHandle<C>) -> C {
+        let slot = self.live.state.taps.get_mut(tap.index);
         let state = slot.and_then(Option::take).expect(TAKEN);
         match state.downcast() {
             Ok(state) => *state,
             Err(state) => {
                 // Back as it was.
-                self.live.state.contexts[context.index] = Some(state);
+                self.live.state.taps[tap.index] = Some(state);
                 panic!("{OTHER}");
             }
         }
@@ -561,12 +558,12 @@ impl<S> Setup<S> {
 }
 
 impl<S> Setup<S> {
-    /// What each context starts with.
+    /// What each tap starts with.
     pub fn initial(&self) -> &[Initial] {
         &self.initial
     }
 
-    /// The stacks of all filters, if every context with callbacks has one.
+    /// The stacks of all filters, if every tap with callbacks has one.
     pub fn union(&self) -> Option<&[Stack]> {
         let filters = &self.filters;
         (filters.open == 0 && filters.filtered != 0).then(|| self.plan.stacks())
@@ -574,13 +571,13 @@ impl<S> Setup<S> {
 }
 
 impl<S> Live<S> {
-    /// The state, and those of the contexts.
+    /// The state, and those of the taps.
     pub fn into_states(self) -> (S, Vec<Slot>) {
-        (self.state.main, self.state.contexts)
+        (self.state.main, self.state.taps)
     }
 
-    /// Applies what contexts said about connections they are done with. Returns
-    /// the contexts that are done with `within`.
+    /// Applies what taps said about connections they are done with. Returns
+    /// the taps that are done with `within`.
     #[cold]
     fn apply_skips(&mut self, within: Option<Id>) -> u64 {
         let mut done = 0;
@@ -649,7 +646,7 @@ impl<S> Live<S> {
         self.packets += 1;
         self.bytes += u64::from(packet.original_len);
         self.analyze(setup, packet);
-        // Whatever no packet causes is for every context.
+        // Whatever no packet causes is for every tap.
         self.state.active = u64::MAX;
         if setup.catches && panics::any() {
             self.report_panics(setup, packet.timestamp);
@@ -753,7 +750,7 @@ impl<S> Live<S> {
                 timestamp: Some(now),
                 pieces: None,
                 keys: &[],
-                contexts: None,
+                taps: None,
             };
             live.tracker
                 .expire(now, &mut |out| end_connection(callbacks, state, &at, out));
@@ -791,7 +788,7 @@ impl<S> Live<S> {
             timestamp: None,
             pieces: None,
             keys: &[],
-            contexts: None,
+            taps: None,
         };
         let state = &mut live.state;
         live.tracker
@@ -876,9 +873,9 @@ struct Walk<'w, S> {
     /// Whether the filters are decided, and the packet passed one: callbacks are
     /// called from now on.
     matched: bool,
-    /// The contexts whose filter it passed, or that have none.
+    /// The taps whose filter it passed, or that have none.
     accepted: u64,
-    /// The contexts whose filter is undecided.
+    /// The taps whose filter is undecided.
     pending: u64,
     /// How many steps were passed on to callbacks.
     reported: usize,
@@ -888,7 +885,7 @@ struct Walk<'w, S> {
     lower: Option<Place>,
     /// The last connection reported.
     within: Option<(Id, ConnectionId)>,
-    /// The contexts for which the rest of the packet belongs to a connection that
+    /// The taps for which the rest of the packet belongs to a connection that
     /// they are done with.
     skipped: u64,
 }
@@ -1144,7 +1141,7 @@ impl<S> Walk<'_, S> {
         });
         let Some(assembly) = assembly else {
             // Undecided filters wait for the whole payload. This packet is for the
-            // contexts that took it already.
+            // taps that took it already.
             if !self.matched {
                 self.reject_pending(buffer, keys);
             }
@@ -1190,7 +1187,7 @@ impl<S> Walk<'_, S> {
     }
 
     /// Decides the filters that have an answer now, or with `end` all of them.
-    /// Returns whether the packet is still in for some context.
+    /// Returns whether the packet is still in for some tap.
     fn settle(&mut self, end: bool, buffer: &Buffer<'_>, keys: &Keys<'_>) -> bool {
         let stacks = self.setup.plan.stacks();
         for (range, bit) in &self.setup.filters.groups {
@@ -1213,7 +1210,7 @@ impl<S> Walk<'_, S> {
     }
 
     /// Takes the undecided filters as failed. Returns whether the packet is still
-    /// in for some context.
+    /// in for some tap.
     fn reject_pending(&mut self, buffer: &Buffer<'_>, keys: &Keys<'_>) -> bool {
         self.pending = 0;
         self.decided(buffer, keys)
@@ -1255,7 +1252,7 @@ impl<S> Walk<'_, S> {
         self.reported = self.live.steps.len();
     }
 
-    /// Applies what contexts said about connections they are done with.
+    /// Applies what taps said about connections they are done with.
     fn apply_skips(&mut self) {
         if self.live.tracker.asks().any() {
             let within = self.within.map(|(key, _)| key);
@@ -1385,7 +1382,7 @@ impl<S> Walk<'_, S> {
             keys: &mut live.keys,
             connection: Link::within(&live.tracker, &self.within),
         };
-        // About the packet, so for every context that took it.
+        // About the packet, so for every tap that took it.
         live.state.active = self.accepted;
         for callback in callbacks {
             callback.call(&mut live.state, &mut event);
@@ -1558,7 +1555,7 @@ fn follow<S>(
         idle: connections.idle,
         hint: track.hint,
         form: connections.form(),
-        contexts: state.active,
+        taps: state.active,
     };
     let segment = track.segment.as_ref();
     let segment =
@@ -1568,7 +1565,7 @@ fn follow<S>(
         timestamp: packet.timestamp,
         pieces: buffer.at(place.depth).pieces,
         keys,
-        contexts: Some(state.active),
+        taps: Some(state.active),
     };
     let id = (entry.protocol, key);
     let mut within = None;
@@ -1581,10 +1578,7 @@ fn follow<S>(
         if ours || !matches!(out, Out::Ended(..) | Out::Stream(..) | Out::Message(..)) {
             connection(&setup.callbacks, state, &at, out);
         } else {
-            let alone = Source {
-                contexts: None,
-                ..at
-            };
+            let alone = Source { taps: None, ..at };
             connection(&setup.callbacks, state, &alone, out);
         }
     });
@@ -1598,9 +1592,9 @@ struct Source<'a> {
     timestamp: Option<Timestamp>,
     pieces: Option<&'a [Piece]>,
     keys: &'a [Key<'a>],
-    /// The contexts that the packet is for, if a packet of this connection
+    /// The taps that the packet is for, if a packet of this connection
     /// caused it.
-    contexts: Option<u64>,
+    taps: Option<u64>,
 }
 
 impl<'a> Source<'a> {
@@ -1658,17 +1652,17 @@ fn end_connection<S>(
     connection(callbacks, state, at, out);
 }
 
-/// Passes on what happened to a connection, to the contexts it is for. Once a
-/// context is done with it, that is only its start and end.
+/// Passes on what happened to a connection, to the taps it is for. Once a
+/// tap is done with it, that is only its start and end.
 fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>, out: Out<'_>) {
     let (Out::Connection(of, ..) | Out::Stream(of, _) | Out::Message(of, _) | Out::Ended(of, _)) =
         &out;
     let facts = of.facts;
-    let contexts = at.contexts.unwrap_or(facts.seen);
+    let taps = at.taps.unwrap_or(facts.seen);
     let to = match &out {
         Out::Ended(..) => facts.seen,
-        Out::Connection(_, info, _) if info.started => contexts,
-        _ => contexts & !facts.done & !of.asks.of(of.key),
+        Out::Connection(_, info, _) if info.started => taps,
+        _ => taps & !facts.done & !of.asks.of(of.key),
     };
     if to == 0 {
         return;
@@ -1916,7 +1910,7 @@ fn discarded<S>(
     }
 }
 
-/// The contexts that said they are done with the packet's connection, since that
+/// The taps that said they are done with the packet's connection, since that
 /// was last applied.
 fn asked_of(tracker: &Tracker, within: &Option<(Id, ConnectionId)>) -> u64 {
     let asks = tracker.asks();

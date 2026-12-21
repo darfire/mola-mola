@@ -802,9 +802,9 @@ fn a_cut_first_fragment_is_judged_as_it_is() {
     }
 }
 
-/// A context that notes the numbers of the packets that pass its filter.
-fn noting(filter: Stack) -> Context<Vec<u64>> {
-    Context::new(Vec::new())
+/// A tap that notes the numbers of the packets that pass its filter.
+fn noting(filter: Stack) -> Tap<Vec<u64>> {
+    Tap::new(Vec::new())
         .filter([filter])
         .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number)
@@ -812,14 +812,14 @@ fn noting(filter: Stack) -> Context<Vec<u64>> {
 }
 
 #[test]
-fn workers_give_each_context_what_one_engine_does() {
+fn workers_give_each_tap_what_one_engine_does() {
     let frames = shapes();
     let packets = shaped_packets(&frames);
     let builder = || {
         let web = noting(ip().layer(tcp::TCP).test(tcp::port(443)));
         let dns = noting(ip().layer(udp::UDP).test(udp::port(53)));
-        let (builder, web) = Mola::new(mola_protocols::registry()).context(web);
-        let (builder, dns) = builder.context(dns);
+        let (builder, web) = Mola::new(mola_protocols::registry()).tap(web);
+        let (builder, dns) = builder.tap(dns);
         (builder, web, dns)
     };
     let (one, web, dns) = builder();
@@ -845,15 +845,15 @@ fn workers_give_each_context_what_one_engine_does() {
 }
 
 #[test]
-fn packets_that_no_context_takes_are_not_distributed() {
+fn packets_that_no_tap_takes_are_not_distributed() {
     let frames = shapes();
     let packets = shaped_packets(&frames);
     let filtered_out = |everything: bool| {
         let web = noting(ip().layer(tcp::TCP).test(tcp::port(443)));
-        let (mut builder, _) = Mola::new(mola_protocols::registry()).context(web);
+        let (mut builder, _) = Mola::new(mola_protocols::registry()).tap(web);
         if everything {
-            let count = Context::new(0u64).on(PACKET, |count, _| *count += 1);
-            builder = builder.context(count).0;
+            let count = Tap::new(0u64).on(PACKET, |count, _| *count += 1);
+            builder = builder.tap(count).0;
         }
         let parallel = builder.parallel(2, mola_protocols::flow_keys()).unwrap();
         let metrics = parallel.metrics();
@@ -861,9 +861,5 @@ fn packets_that_no_context_takes_are_not_distributed() {
         metrics.read().filtered_out
     };
     assert!(filtered_out(false) > 0);
-    assert_eq!(
-        filtered_out(true),
-        0,
-        "a context without a filter takes all"
-    );
+    assert_eq!(filtered_out(true), 0, "a tap without a filter takes all");
 }

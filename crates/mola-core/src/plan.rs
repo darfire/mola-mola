@@ -30,8 +30,8 @@ pub enum BuildError {
     NoStreams(ProtocolId),
     /// Workers need a flow key, and there is none.
     NoFlowKey,
-    /// There are more than [`MAX_CONTEXTS`](crate::MAX_CONTEXTS) contexts.
-    TooManyContexts,
+    /// There are more than [`MAX_TAPS`](crate::MAX_TAPS) taps.
+    TooManyTaps,
 }
 
 impl fmt::Display for BuildError {
@@ -51,7 +51,7 @@ impl fmt::Display for BuildError {
             }
             Self::NoStreams(id) => write!(f, "protocol `{id}` has no such stream events"),
             Self::NoFlowKey => f.write_str("workers need a flow key"),
-            Self::TooManyContexts => write!(f, "more than {} contexts", crate::MAX_CONTEXTS),
+            Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
         }
     }
 }

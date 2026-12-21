@@ -185,17 +185,17 @@ impl<'a> Deref for ProtocolEvent<'a> {
 }
 
 /// Workers share callbacks, so they cannot change what they capture; they change
-/// the state of their context, `S`.
+/// the state of their tap, `S`.
 type Function<S, E> =
     dyn for<'a, 'b> Fn(&'b mut S, &'b mut <E as EventType>::Data<'a>) + Send + Sync;
 
-/// Which contexts are done with which connections, as callbacks say.
+/// Which taps are done with which connections, as callbacks say.
 #[derive(Debug)]
 pub struct Asks {
-    /// The bit of the context whose callback runs now: the application's own,
-    /// unless a callback of another context runs.
+    /// The bit of the tap whose callback runs now: the application's own,
+    /// unless a callback of another tap runs.
     current: Cell<u64>,
-    /// Connections that contexts are done with, since the engine last looked.
+    /// Connections that taps are done with, since the engine last looked.
     skips: RefCell<Vec<(Id, u64)>>,
 }
 
@@ -209,17 +209,17 @@ impl Default for Asks {
 }
 
 impl Asks {
-    /// The context of the callback that runs now is done with this connection.
+    /// The tap of the callback that runs now is done with this connection.
     pub(crate) fn skip(&self, key: Id) {
         self.skips.borrow_mut().push((key, self.current.get()));
     }
 
-    /// Whether any context said so, since the last time they were taken.
+    /// Whether any tap said so, since the last time they were taken.
     pub(crate) fn any(&self) -> bool {
         !self.skips.borrow().is_empty()
     }
 
-    /// The contexts that are done with this connection, since the last time they
+    /// The taps that are done with this connection, since the last time they
     /// were taken.
     pub(crate) fn of(&self, key: &Id) -> u64 {
         let skips = self.skips.borrow();
@@ -227,7 +227,7 @@ impl Asks {
         ours.fold(0, |bits, (_, bit)| bits | bit)
     }
 
-    /// The connections that contexts are done with, and forgets them.
+    /// The connections that taps are done with, and forgets them.
     pub(crate) fn take(&self) -> Vec<(Id, u64)> {
         self.skips.take()
     }
@@ -245,49 +245,48 @@ impl<T> Asking for Notice<'_, T> {
     }
 }
 
-/// The state of a [context](crate::Context), or nothing once it was taken.
+/// The state of a [tap](crate::Tap), or nothing once it was taken.
 pub(crate) type Slot = Option<Box<dyn Any + Send>>;
 
-/// The states of a run: the application's own, and one for each context.
+/// The states of a run: the application's own, and one for each tap.
 pub(crate) struct States<S> {
     pub main: S,
-    pub contexts: Vec<Slot>,
-    /// The contexts whose callbacks are called now, a bit each: the application's
+    pub taps: Vec<Slot>,
+    /// The taps whose callbacks are called now, a bit each: the application's
     /// own first.
     pub active: u64,
 }
 
 impl<S> States<S> {
-    pub fn new(main: S, contexts: Vec<Slot>) -> Self {
+    pub fn new(main: S, taps: Vec<Slot>) -> Self {
         Self {
             main,
-            contexts,
+            taps,
             active: u64::MAX,
         }
     }
 }
 
-/// The bit of context `context`, or of the application's own for `None`.
-pub(crate) fn bit(context: Option<usize>) -> u64 {
-    context.map_or(1, |context| 2 << context)
+/// The bit of tap `tap`, or of the application's own for `None`.
+pub(crate) fn bit(tap: Option<usize>) -> u64 {
+    tap.map_or(1, |tap| 2 << tap)
 }
 
-/// A callback of a context, given the context's slot.
-type OfContext<E> =
-    dyn for<'a, 'b> Fn(&'b mut Slot, &'b mut <E as EventType>::Data<'a>) + Send + Sync;
+/// A callback of a tap, given the tap's slot.
+type OfTap<E> = dyn for<'a, 'b> Fn(&'b mut Slot, &'b mut <E as EventType>::Data<'a>) + Send + Sync;
 
 /// Whose state a callback works with.
 enum Of<S, E: EventType> {
     Main(Box<Function<S, E>>),
-    Context(Box<OfContext<E>>),
+    Tap(Box<OfTap<E>>),
 }
 
 /// A registered callback.
 pub struct Callback<S, E: EventType> {
     function: Of<S, E>,
-    /// Which context it is of, if it is of one.
-    context: usize,
-    /// The bit of that context.
+    /// Which tap it is of, if it is of one.
+    tap: usize,
+    /// The bit of that tap.
     bit: u64,
     /// Whether its panics are caught.
     catches: bool,
@@ -297,14 +296,14 @@ impl<S, E: EventType> Callback<S, E> {
     pub(crate) fn new(function: Box<Function<S, E>>) -> Self {
         Self {
             function: Of::Main(function),
-            context: 0,
+            tap: 0,
             bit: bit(None),
             catches: false,
         }
     }
 
-    /// A callback of a context, with a state of type `C`.
-    pub(crate) fn of_context<C: 'static>(
+    /// A callback of a tap, with a state of type `C`.
+    pub(crate) fn of_tap<C: 'static>(
         function: impl for<'a, 'b> Fn(&'b mut C, &'b mut E::Data<'a>) + Send + Sync + 'static,
     ) -> Self {
         let function = move |slot: &mut Slot, data: &mut E::Data<'_>| {
@@ -313,22 +312,22 @@ impl<S, E: EventType> Callback<S, E> {
             }
         };
         Self {
-            function: Of::Context(Box::new(function)),
-            context: 0,
+            function: Of::Tap(Box::new(function)),
+            tap: 0,
             bit: 0,
             catches: false,
         }
     }
 
     /// The same callback, in an engine whose application state is `T`.
-    fn moved<T>(self, context: usize) -> Callback<T, E> {
-        let Of::Context(function) = self.function else {
-            unreachable!("only callbacks of contexts move");
+    fn moved<T>(self, tap: usize) -> Callback<T, E> {
+        let Of::Tap(function) = self.function else {
+            unreachable!("only callbacks of taps move");
         };
         Callback {
-            function: Of::Context(function),
-            context,
-            bit: bit(Some(context)),
+            function: Of::Tap(function),
+            tap,
+            bit: bit(Some(tap)),
             catches: self.catches,
         }
     }
@@ -349,13 +348,13 @@ impl<S, E: EventType> Callback<S, E> {
     fn call_now(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
         match &self.function {
             Of::Main(function) => function(&mut states.main, data),
-            Of::Context(function) => {
+            Of::Tap(function) => {
                 // Only events with a connection can skip it, so the others pay
                 // nothing.
                 if let Some(asks) = data.asks() {
                     asks.current.set(self.bit);
                 }
-                function(&mut states.contexts[self.context], data);
+                function(&mut states.taps[self.tap], data);
                 if let Some(asks) = data.asks() {
                     asks.current.set(bit(None));
                 }
@@ -447,7 +446,7 @@ impl<S> Callbacks<S> {
         all(&mut self.panicked);
     }
 
-    /// The bits of the contexts that have callbacks.
+    /// The bits of the taps that have callbacks.
     pub(crate) fn bits(&self) -> u64 {
         fn all<S, E: EventType>(list: &[Callback<S, E>]) -> u64 {
             list.iter().fold(0, |bits, c| bits | c.bit)
@@ -473,55 +472,51 @@ impl<S> Callbacks<S> {
             | all(&self.panicked)
     }
 
-    /// Adds the callbacks of a context, which is number `context`, after those
+    /// Adds the callbacks of a tap, which is number `tap`, after those
     /// already there.
-    pub(crate) fn add<C>(&mut self, other: Callbacks<C>, context: usize) {
+    pub(crate) fn add<C>(&mut self, other: Callbacks<C>, tap: usize) {
         fn all<S, C, E: EventType>(
             to: &mut Vec<Callback<S, E>>,
             from: Vec<Callback<C, E>>,
-            context: usize,
+            tap: usize,
         ) {
-            to.extend(from.into_iter().map(|c| c.moved(context)));
+            to.extend(from.into_iter().map(|c| c.moved(tap)));
         }
         fn keyed<S, C, K, E: EventType>(
             to: &mut Vec<(K, Callback<S, E>)>,
             from: Vec<(K, Callback<C, E>)>,
-            context: usize,
+            tap: usize,
         ) {
-            to.extend(from.into_iter().map(|(k, c)| (k, c.moved(context))));
+            to.extend(from.into_iter().map(|(k, c)| (k, c.moved(tap))));
         }
-        keyed(&mut self.layer, other.layer, context);
-        keyed(&mut self.protocol, other.protocol, context);
-        all(&mut self.packet, other.packet, context);
-        all(&mut self.undissected, other.undissected, context);
-        all(&mut self.discarded, other.discarded, context);
-        all(&mut self.connection_start, other.connection_start, context);
-        all(
-            &mut self.connection_packet,
-            other.connection_packet,
-            context,
-        );
-        all(&mut self.connection_end, other.connection_end, context);
-        keyed(&mut self.stream_data, other.stream_data, context);
-        keyed(&mut self.stream_gap, other.stream_gap, context);
-        keyed(&mut self.stream_end, other.stream_end, context);
+        keyed(&mut self.layer, other.layer, tap);
+        keyed(&mut self.protocol, other.protocol, tap);
+        all(&mut self.packet, other.packet, tap);
+        all(&mut self.undissected, other.undissected, tap);
+        all(&mut self.discarded, other.discarded, tap);
+        all(&mut self.connection_start, other.connection_start, tap);
+        all(&mut self.connection_packet, other.connection_packet, tap);
+        all(&mut self.connection_end, other.connection_end, tap);
+        keyed(&mut self.stream_data, other.stream_data, tap);
+        keyed(&mut self.stream_gap, other.stream_gap, tap);
+        keyed(&mut self.stream_end, other.stream_end, tap);
         keyed(
             &mut self.stream_retransmission,
             other.stream_retransmission,
-            context,
+            tap,
         );
         keyed(
             &mut self.stream_out_of_order,
             other.stream_out_of_order,
-            context,
+            tap,
         );
-        keyed(&mut self.stream_conflict, other.stream_conflict, context);
+        keyed(&mut self.stream_conflict, other.stream_conflict, tap);
         all(
             &mut self.stream_unrecognized,
             other.stream_unrecognized,
-            context,
+            tap,
         );
-        all(&mut self.panicked, other.panicked, context);
+        all(&mut self.panicked, other.panicked, tap);
     }
 }
 

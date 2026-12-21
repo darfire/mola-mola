@@ -19,9 +19,9 @@ use crate::plan::{Needs, Plan};
 use crate::stack::Matching;
 use crate::stats::{Board, Metrics};
 use crate::{
-    BuildError, Capture, CaptureRun, ContextHandle, Field, FieldId, Fragment, FragmentKey, Keys,
-    Layer, LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext,
-    ProtocolId, Registry, Selector, Stack, Timestamp, Value,
+    BuildError, Capture, CaptureRun, Field, FieldId, Fragment, FragmentKey, Keys, Layer,
+    LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext,
+    ProtocolId, Registry, Selector, Stack, TapHandle, Timestamp, Value,
 };
 
 /// Which fields decide the worker that a packet goes to. Packets with the same
@@ -657,13 +657,13 @@ pub struct Parallel<S> {
     seed: Option<u64>,
     /// Where runs write what they did.
     board: Arc<Board>,
-    /// The states of the contexts after the last run, by worker.
-    contexts: Mutex<Vec<Vec<Slot>>>,
+    /// The states of the taps after the last run, by worker.
+    taps: Mutex<Vec<Vec<Slot>>>,
 }
 
 /// Which packets to distribute at all.
 struct Only {
-    /// Whether it is the union of the contexts' filters, rather than one of its own.
+    /// Whether it is the union of the taps' filters, rather than one of its own.
     union: bool,
     plan: Plan,
     /// For each stack key, the shortest packet its filter fields fit in, or
@@ -850,7 +850,7 @@ impl<S> Parallel<S> {
             only: None,
             fast: true,
             seed: None,
-            contexts: Mutex::new(Vec::new()),
+            taps: Mutex::new(Vec::new()),
         };
         if let Some(union) = parallel.setup.union() {
             let union = union.to_vec();
@@ -872,7 +872,7 @@ impl<S> Parallel<S> {
     /// Packets with malformed lengths can be judged differently too, as stack keys
     /// do not check those.
     ///
-    /// Without it, if every [context](crate::Context) with callbacks has a filter,
+    /// Without it, if every [tap](crate::Tap) with callbacks has a filter,
     /// the application's own included, packets that none of them can take are not
     /// distributed. Workers still apply each filter.
     pub fn distribute_only(
@@ -903,17 +903,15 @@ impl<S> Parallel<S> {
         Ok(Only { union, plan, fits })
     }
 
-    /// The states of a context after the last run, in worker order: none before
+    /// The states of a tap after the last run, in worker order: none before
     /// one.
     ///
     /// # Panics
     ///
     /// If they were taken already, or the handle is of another engine.
-    pub fn take<C: 'static>(&self, context: ContextHandle<C>) -> Vec<C> {
-        let mut contexts = self.contexts.lock().unwrap_or_else(PoisonError::into_inner);
-        let slots = contexts
-            .iter_mut()
-            .map(|slots| slots.get_mut(context.index));
+    pub fn take<C: 'static>(&self, tap: TapHandle<C>) -> Vec<C> {
+        let mut taps = self.taps.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = taps.iter_mut().map(|slots| slots.get_mut(tap.index));
         let states: Vec<_> = slots
             .map(|slot| slot.and_then(Option::take).expect(TAKEN))
             .collect();
@@ -931,10 +929,10 @@ impl<S> Parallel<S> {
         self.workers > 1 || self.only.as_ref().is_some_and(|only| !only.union)
     }
 
-    /// Keeps the states of the contexts, and returns the application's own.
+    /// Keeps the states of the taps, and returns the application's own.
     fn keep(&self, states: Vec<(S, Vec<Slot>)>) -> Vec<S> {
-        let (states, contexts): (Vec<_>, Vec<_>) = states.into_iter().unzip();
-        *self.contexts.lock().unwrap_or_else(PoisonError::into_inner) = contexts;
+        let (states, taps): (Vec<_>, Vec<_>) = states.into_iter().unzip();
+        *self.taps.lock().unwrap_or_else(PoisonError::into_inner) = taps;
         states
     }
 
@@ -1094,8 +1092,8 @@ impl<S> Parallel<S> {
     }
 
     fn live(&self, worker: usize, state: S) -> Live<S> {
-        let contexts = self.setup.initial().iter().map(|c| Some(c.copy()));
-        let state = States::new(state, contexts.collect());
+        let taps = self.setup.initial().iter().map(|c| Some(c.copy()));
+        let state = States::new(state, taps.collect());
         Live::new(&self.setup, state, worker, self.workers)
     }
 

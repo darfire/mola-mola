@@ -77,7 +77,7 @@ pub struct ConnectionStats {
     /// Stream bytes that arrived again. See
     /// [`OnStreamRetransmission`](crate::OnStreamRetransmission).
     pub retransmitted_bytes: u64,
-    /// Connections that the application chose to skip: every context that saw
+    /// Connections that the application chose to skip: every tap that saw
     /// them, if there are several.
     pub skipped: u64,
     /// Holes in streams that never filled.
@@ -254,7 +254,7 @@ struct Flow {
     queued_at: Option<Timestamp>,
     /// Which sides have closed.
     closed: [bool; 2],
-    /// Whether every context that saw it is done with it, so that only its end
+    /// Whether every tap that saw it is done with it, so that only its end
     /// matters.
     skipped: bool,
     /// Whether its end was reported, so that only lingering is left.
@@ -306,8 +306,8 @@ pub(crate) struct Seen {
     pub hint: Option<usize>,
     /// In what form it carries data.
     pub form: Form,
-    /// The contexts whose callbacks the packet is for.
-    pub contexts: u64,
+    /// The taps whose callbacks the packet is for.
+    pub taps: u64,
 }
 
 fn index(direction: Direction) -> usize {
@@ -394,7 +394,7 @@ impl Tracker {
     /// Records a packet, and reports to `out`, in order: connections evicted to
     /// make room, which connection the packet belongs to, what its stream
     /// segment adds, and the connection's end if the packet ends it. Of a skipped
-    /// connection, only the end. Returns the contexts that are done with it, all
+    /// connection, only the end. Returns the taps that are done with it, all
     /// of them if it is skipped.
     pub fn track(
         &mut self,
@@ -426,7 +426,7 @@ impl Tracker {
             }
         };
         let flow = self.table.get_mut(&id).expect("still there");
-        flow.facts.seen |= seen.contexts;
+        flow.facts.seen |= seen.taps;
         let connection = Connection {
             key: &id,
             facts: &flow.facts,
@@ -515,14 +515,14 @@ impl Tracker {
         &self.room.errors
     }
 
-    /// Notes that these contexts are done with a connection. Once all that saw it
+    /// Notes that these taps are done with a connection. Once all that saw it
     /// are, stops following it, and frees what its streams hold.
     #[cold]
-    pub fn skip(&mut self, id: &Id, contexts: u64) {
+    pub fn skip(&mut self, id: &Id, taps: u64) {
         let Some(flow) = self.table.get_mut(id).filter(|flow| !flow.skipped) else {
             return;
         };
-        flow.facts.done |= contexts;
+        flow.facts.done |= taps;
         if flow.facts.seen & !flow.facts.done != 0 {
             return;
         }
