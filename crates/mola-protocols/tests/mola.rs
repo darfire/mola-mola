@@ -472,3 +472,108 @@ fn mistakes_are_found_when_building() {
     let wrong = filter(tcp().with(udp::DST_PORT, 1u8));
     assert_eq!(error(wrong), Some(BuildError::NotOfStep(udp::DST_PORT)));
 }
+
+#[test]
+fn contexts_have_their_own_state_and_run_in_order() {
+    let datas = [arp_request(), over_ip(6, &tcp(5, 80, 0, 0x10, b"hi"))];
+    let log = |name: &'static str| {
+        move |log: &mut Vec<String>, event: &mut PacketEvent<'_>| {
+            log.push(format!("{name} {}", event.packet.number));
+        }
+    };
+    let ports = Context::new(Vec::new()).on(tcp::LAYER, |ports: &mut Vec<u16>, layer| {
+        if let Some(Value::Unsigned(port)) = layer.value(tcp::DST_PORT) {
+            ports.push(port as u16);
+        }
+    });
+    let (builder, packets) = Mola::new(registry())
+        .on(PACKET, log("main"))
+        .context(Context::new(Vec::new()).on(PACKET, log("context")));
+    let (builder, ports) = builder.on(PACKET, log("main again")).context(ports);
+    let mut mola = builder.build(Vec::new()).unwrap();
+    run(&mut mola, &datas);
+    assert_eq!(mola.state_of(ports), &[80]);
+    mola.state_of_mut(packets).push("changed".into());
+    assert_eq!(
+        mola.state_of(packets),
+        &["context 1", "context 2", "changed"]
+    );
+    // Taking a state ends its context.
+    assert_eq!(mola.take(ports), [80]);
+    run(&mut mola, &datas);
+    assert_eq!(mola.take(packets).len(), 5);
+    assert_eq!(
+        mola.finish(),
+        [
+            "main 1",
+            "main again 1",
+            "main 2",
+            "main again 2",
+            "main 1",
+            "main again 1",
+            "main 2",
+            "main again 2"
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "taken")]
+fn a_taken_state_is_gone() {
+    let (builder, count) = Mola::new(registry()).context(Context::new(0u8));
+    let mut mola = builder.build(()).unwrap();
+    mola.take(count);
+    mola.state_of(count);
+}
+
+#[test]
+#[should_panic(expected = "another engine")]
+fn handles_are_of_one_engine() {
+    let (builder, _) = Mola::new(registry()).context(Context::new(0u8));
+    let (_, other) = Mola::<()>::new(registry()).context(Context::new(String::new()));
+    let mola = builder.build(()).unwrap();
+    mola.state_of(other);
+}
+
+#[test]
+fn contexts_are_limited() {
+    let with = |count: usize| {
+        let mut builder = Mola::new(registry());
+        for _ in 0..count {
+            builder = builder.context(Context::new(())).0;
+        }
+        builder.build(()).err()
+    };
+    assert_eq!(
+        with(MAX_CONTEXTS - 1),
+        None,
+        "the application's own state counts"
+    );
+    assert_eq!(with(MAX_CONTEXTS), Some(BuildError::TooManyContexts));
+}
+
+#[test]
+fn each_worker_has_a_copy_of_each_context() {
+    use std::sync::Arc;
+    let datas: Vec<_> = (0..40)
+        .map(|i| over_ip(6, &tcp(1000 + i, 80, 0, 0x10, b"")))
+        .collect();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let context = Context::new((0usize, Arc::clone(&seen))).on(PACKET, |(own, all), _| {
+        *own += 1;
+        all.fetch_add(1, Ordering::Relaxed);
+    });
+    let (builder, _) = Mola::new(registry()).context(context);
+    let packets = datas.iter().enumerate().map(|(i, data)| Packet {
+        number: i as u64 + 1,
+        timestamp: Some(Timestamp::from_nanos(i as i64)),
+        link_type: LinkType::ETHERNET,
+        interface: 0,
+        original_len: data.len() as u32,
+        checksums: Checksums::Unknown,
+        data,
+    });
+    let parallel = builder.parallel(3, mola_protocols::flow_keys()).unwrap();
+    parallel.run(packets, |_| ()).unwrap();
+    assert_eq!(seen.load(Ordering::Relaxed), 40);
+}

@@ -9,6 +9,7 @@ pub mod bench;
 mod capture;
 mod connection;
 mod connections;
+mod context;
 pub mod decode;
 mod dissect;
 mod event;
@@ -33,6 +34,7 @@ mod streams;
 pub use capture::{Capture, CaptureRun, CaptureStats, Captured, Packets, Until};
 pub use connection::{Connection, Endpoint};
 pub use connections::{ConnectionLimits, ConnectionStats};
+pub use context::{Context, ContextHandle, MAX_CONTEXTS};
 pub use dissect::{
     Carries, Connections, Direction, DissectError, FieldList, Form, Fragment, FragmentKey,
     LayerContext, Layout, Next, NextProtocol, PacketDissector, Probe, ProbeContext, Probes,

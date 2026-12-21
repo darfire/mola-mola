@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
+use crate::context::Source as Initial;
 use crate::event::FieldSource;
-use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent};
+use crate::events::{Callback, Callbacks, ConnectionStart, ProtocolEvent, States};
 use crate::keys::Key;
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
@@ -20,13 +21,18 @@ use crate::registry::Entry;
 use crate::stack::Matching;
 use crate::streams::StreamOut;
 use crate::{
-    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction, Discard,
-    DissectError, EventId, EventType, FieldId, FlowKey, Fragment, Keys, Layer, LayerContext, Next,
-    Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId, ReassemblyLimits,
-    ReassemblyStats, Registry, Segment, Selector, Signal, Stack, Stats, StreamConflict, StreamData,
-    StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, Undissected,
-    UndissectedReason, Value,
+    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Context,
+    ContextHandle, Direction, Discard, DissectError, EventId, EventType, FieldId, FlowKey,
+    Fragment, Keys, Layer, LayerContext, Next, Notice, Origin, Packet, Parallel, Path, Piece,
+    ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector,
+    Signal, Stack, Stats, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
+    StreamRetransmission, Timestamp, Undissected, UndissectedReason, Value,
 };
+
+/// What the state accessors say when a context's state is gone.
+const TAKEN: &str = "the context's state was taken";
+/// What they say when a handle is of another engine.
+const OTHER: &str = "the handle is of another engine";
 
 /// The most layers analyzed in one packet, reassembled payloads included, which
 /// bounds the work that nested tunnels can cause.
@@ -74,11 +80,13 @@ pub(crate) struct Setup<S> {
     connection_limits: ConnectionLimits,
     /// The limit for everything, if there is one.
     memory: Option<usize>,
+    /// What each context starts with, for workers.
+    initial: Vec<Initial>,
 }
 
 /// What changes with each packet. Each worker has its own.
 pub(crate) struct Live<S> {
-    state: S,
+    state: States<S>,
     reassembler: Reassembler,
     tracker: Tracker,
     /// Scratch space, kept to avoid allocating per packet.
@@ -104,6 +112,7 @@ pub struct Builder<S> {
     registry: Registry,
     filter: Option<Vec<Stack>>,
     callbacks: Callbacks<S>,
+    contexts: Vec<Initial>,
     stop_after: Vec<ProtocolId>,
     defragment: bool,
     verify: bool,
@@ -120,6 +129,7 @@ impl<S> Mola<S> {
             registry,
             filter: None,
             callbacks: Callbacks::default(),
+            contexts: Vec::new(),
             stop_after: Vec::new(),
             defragment: false,
             verify: false,
@@ -154,6 +164,19 @@ impl<S> Builder<S> {
     ) -> Self {
         event.register(Callback::new(Box::new(callback)), &mut self.callbacks);
         self
+    }
+
+    /// Adds a context: another analysis of the same packets, with a state of its
+    /// own. The handle gives that state back, from the engine that this builds.
+    pub fn context<C: Clone + Send + 'static>(
+        mut self,
+        context: Context<C>,
+    ) -> (Self, ContextHandle<C>) {
+        let index = self.contexts.len();
+        let (initial, callbacks) = context.into_parts();
+        self.contexts.push(initial);
+        self.callbacks.add(callbacks, index);
+        (self, ContextHandle::new(index))
     }
 
     /// Leaves alone what these protocols carry, in every packet. Neither the filter
@@ -229,7 +252,12 @@ impl<S> Builder<S> {
     /// Finishes the setup. `state` is what callbacks get to work with, and
     /// [`Mola::finish`] returns it.
     pub fn build(self, state: S) -> Result<Mola<S>, BuildError> {
-        let setup = self.setup()?;
+        let mut setup = self.setup()?;
+        let contexts = setup.initial.drain(..).map(|c| Some(c.into_state()));
+        let state = States {
+            main: state,
+            contexts: contexts.collect(),
+        };
         let live = Live::new(&setup, state, 0, 1);
         Ok(Mola { setup, live })
     }
@@ -254,6 +282,9 @@ impl<S> Builder<S> {
     }
 
     fn setup(mut self) -> Result<Setup<S>, BuildError> {
+        if self.contexts.len() >= crate::MAX_CONTEXTS {
+            return Err(BuildError::TooManyContexts);
+        }
         let mut callbacks = self.callbacks;
         let catches = !callbacks.panicked.is_empty();
         if catches {
@@ -330,6 +361,7 @@ impl<S> Builder<S> {
             fragment_limits: self.fragment_limits,
             connection_limits: self.connection_limits,
             memory: self.memory,
+            initial: self.contexts,
         })
     }
 }
@@ -401,12 +433,53 @@ impl<S> Mola<S> {
 
     /// The application's state.
     pub fn state(&self) -> &S {
-        &self.live.state
+        &self.live.state.main
     }
 
     /// The application's state, for changing it between packets.
     pub fn state_mut(&mut self) -> &mut S {
-        &mut self.live.state
+        &mut self.live.state.main
+    }
+
+    /// The state of a context.
+    ///
+    /// # Panics
+    ///
+    /// If it was [taken](Self::take), or the handle is of another engine.
+    pub fn state_of<C: 'static>(&self, context: ContextHandle<C>) -> &C {
+        let slot = self.live.state.contexts.get(context.index);
+        let state = slot.and_then(Option::as_ref).expect(TAKEN);
+        state.downcast_ref().expect(OTHER)
+    }
+
+    /// The state of a context, for changing it between packets.
+    ///
+    /// # Panics
+    ///
+    /// As [`state_of`](Self::state_of).
+    pub fn state_of_mut<C: 'static>(&mut self, context: ContextHandle<C>) -> &mut C {
+        let slot = self.live.state.contexts.get_mut(context.index);
+        let state = slot.and_then(Option::as_mut).expect(TAKEN);
+        state.downcast_mut().expect(OTHER)
+    }
+
+    /// Takes the state of a context, which ends it: its callbacks are not called
+    /// any more.
+    ///
+    /// # Panics
+    ///
+    /// As [`state_of`](Self::state_of).
+    pub fn take<C: 'static>(&mut self, context: ContextHandle<C>) -> C {
+        let slot = self.live.state.contexts.get_mut(context.index);
+        let state = slot.and_then(Option::take).expect(TAKEN);
+        match state.downcast() {
+            Ok(state) => *state,
+            Err(state) => {
+                // Back as it was.
+                self.live.state.contexts[context.index] = Some(state);
+                panic!("{OTHER}");
+            }
+        }
     }
 
     /// Everything counted so far. Takes longer than looking at one part, such as
@@ -439,15 +512,22 @@ impl<S> Setup<S> {
     }
 }
 
+impl<S> Setup<S> {
+    /// What each context starts with.
+    pub fn initial(&self) -> &[Initial] {
+        &self.initial
+    }
+}
+
 impl<S> Live<S> {
     /// The state, once nothing else is needed.
     pub fn into_state(self) -> S {
-        self.state
+        self.state.main
     }
 
     /// For one of `workers`, which get equal shares of the limits and never give
     /// connections the same number.
-    pub fn new(setup: &Setup<S>, state: S, worker: usize, workers: usize) -> Self {
+    pub fn new(setup: &Setup<S>, state: States<S>, worker: usize, workers: usize) -> Self {
         // A limit of nothing stays that.
         let share = |n: usize| (n / workers).max(n.min(1));
         let (fragments, connections) = (setup.fragment_limits, setup.connection_limits);
@@ -623,7 +703,7 @@ impl<S> Live<S> {
 
     pub fn finish(mut self, setup: &Setup<S>) -> S {
         self.end(setup);
-        self.state
+        self.state.main
     }
 
     /// Ends what is still open.
@@ -1310,7 +1390,7 @@ fn layer<'a>(
 fn follow<S>(
     setup: &Setup<S>,
     tracker: &mut Tracker,
-    state: &mut S,
+    state: &mut States<S>,
     buffer: &Buffer<'_>,
     packet: &Packet<'_>,
     place: &Place,
@@ -1434,7 +1514,12 @@ fn in_stream(inner: bool, direction: Direction, place: Range<u64>) -> Origin<'st
 }
 
 /// Passes on what happened to connections that are ending, one after another.
-fn end_connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: Out<'_>) {
+fn end_connection<S>(
+    callbacks: &Callbacks<S>,
+    state: &mut States<S>,
+    at: &Source<'_>,
+    out: Out<'_>,
+) {
     let ended = matches!(out, Out::Ended(..));
     connection(callbacks, state, at, out);
     if ended {
@@ -1445,7 +1530,7 @@ fn end_connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, o
 
 /// Passes on what happened to a connection. Once a callback is done with it, that
 /// is only its start and end.
-fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: Out<'_>) {
+fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>, out: Out<'_>) {
     if at.skip.get() {
         match &out {
             Out::Ended(..) => {}
@@ -1672,7 +1757,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut S, at: &Source<'_>, out: 
 
 fn discarded<S>(
     callbacks: &Callbacks<S>,
-    state: &mut S,
+    state: &mut States<S>,
     packet: u64,
     timestamp: Option<Timestamp>,
     what: Discard,

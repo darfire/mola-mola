@@ -4,6 +4,7 @@
 //! a protocol declares its own, as an [`EventId`], has an [`OnLayer`] for its
 //! layers, and an [`OnStreamData`] if it provides streams.
 
+use std::any::Any;
 use std::cell::Cell;
 use std::ops::{Deref, Range};
 
@@ -203,9 +204,26 @@ impl<'a> Deref for ProtocolEvent<'a> {
 type Function<S, E> =
     dyn for<'a, 'b> Fn(&'b mut S, &'b mut <E as EventType>::Data<'a>) + Send + Sync;
 
+/// The state of a [context](crate::Context), or nothing once it was taken.
+pub(crate) type Slot = Option<Box<dyn Any + Send>>;
+
+/// The states of a run: the application's own, and one for each context.
+pub(crate) struct States<S> {
+    pub main: S,
+    pub contexts: Vec<Slot>,
+}
+
+/// Whose state a callback works with.
+enum Of<S, E: EventType> {
+    Main(Box<Function<S, E>>),
+    Context(Box<Function<Slot, E>>),
+}
+
 /// A registered callback.
 pub struct Callback<S, E: EventType> {
-    function: Box<Function<S, E>>,
+    function: Of<S, E>,
+    /// Which context it is of, if it is of one.
+    context: usize,
     /// Whether its panics are caught.
     catches: bool,
 }
@@ -213,24 +231,61 @@ pub struct Callback<S, E: EventType> {
 impl<S, E: EventType> Callback<S, E> {
     pub(crate) fn new(function: Box<Function<S, E>>) -> Self {
         Self {
-            function,
+            function: Of::Main(function),
+            context: 0,
             catches: false,
         }
     }
 
+    /// A callback of a context, with a state of type `C`.
+    pub(crate) fn of_context<C: 'static>(
+        function: impl for<'a, 'b> Fn(&'b mut C, &'b mut E::Data<'a>) + Send + Sync + 'static,
+    ) -> Self {
+        let function = move |slot: &mut Slot, data: &mut E::Data<'_>| {
+            if let Some(state) = slot.as_mut().and_then(|state| state.downcast_mut::<C>()) {
+                function(state, data);
+            }
+        };
+        Self {
+            function: Of::Context(Box::new(function)),
+            context: 0,
+            catches: false,
+        }
+    }
+
+    /// The same callback, in an engine whose application state is `T`.
+    fn moved<T>(self, context: usize) -> Callback<T, E> {
+        let Of::Context(function) = self.function else {
+            unreachable!("only callbacks of contexts move");
+        };
+        Callback {
+            function: Of::Context(function),
+            context,
+            catches: self.catches,
+        }
+    }
+
     #[inline]
-    pub(crate) fn call(&self, state: &mut S, data: &mut E::Data<'_>) {
+    pub(crate) fn call(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
         if self.catches {
-            self.call_caught(state, data);
+            self.call_caught(states, data);
         } else {
-            (self.function)(state, data);
+            self.call_now(states, data);
+        }
+    }
+
+    #[inline]
+    fn call_now(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
+        match &self.function {
+            Of::Main(function) => function(&mut states.main, data),
+            Of::Context(function) => function(&mut states.contexts[self.context], data),
         }
     }
 
     // Out of line, so that runs without it do not pay for it.
     #[inline(never)]
-    fn call_caught(&self, state: &mut S, data: &mut E::Data<'_>) {
-        panics::guard(None, || (self.function)(state, data));
+    fn call_caught(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
+        panics::guard(None, || self.call_now(states, data));
     }
 }
 
@@ -305,6 +360,57 @@ impl<S> Callbacks<S> {
         of_protocol(&mut self.stream_conflict);
         all(&mut self.stream_unrecognized);
         all(&mut self.panicked);
+    }
+
+    /// Adds the callbacks of a context, which is number `context`, after those
+    /// already there.
+    pub(crate) fn add<C>(&mut self, other: Callbacks<C>, context: usize) {
+        fn all<S, C, E: EventType>(
+            to: &mut Vec<Callback<S, E>>,
+            from: Vec<Callback<C, E>>,
+            context: usize,
+        ) {
+            to.extend(from.into_iter().map(|c| c.moved(context)));
+        }
+        fn keyed<S, C, K, E: EventType>(
+            to: &mut Vec<(K, Callback<S, E>)>,
+            from: Vec<(K, Callback<C, E>)>,
+            context: usize,
+        ) {
+            to.extend(from.into_iter().map(|(k, c)| (k, c.moved(context))));
+        }
+        keyed(&mut self.layer, other.layer, context);
+        keyed(&mut self.protocol, other.protocol, context);
+        all(&mut self.packet, other.packet, context);
+        all(&mut self.undissected, other.undissected, context);
+        all(&mut self.discarded, other.discarded, context);
+        all(&mut self.connection_start, other.connection_start, context);
+        all(
+            &mut self.connection_packet,
+            other.connection_packet,
+            context,
+        );
+        all(&mut self.connection_end, other.connection_end, context);
+        keyed(&mut self.stream_data, other.stream_data, context);
+        keyed(&mut self.stream_gap, other.stream_gap, context);
+        keyed(&mut self.stream_end, other.stream_end, context);
+        keyed(
+            &mut self.stream_retransmission,
+            other.stream_retransmission,
+            context,
+        );
+        keyed(
+            &mut self.stream_out_of_order,
+            other.stream_out_of_order,
+            context,
+        );
+        keyed(&mut self.stream_conflict, other.stream_conflict, context);
+        all(
+            &mut self.stream_unrecognized,
+            other.stream_unrecognized,
+            context,
+        );
+        all(&mut self.panicked, other.panicked, context);
     }
 }
 
