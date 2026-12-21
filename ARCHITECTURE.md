@@ -1,0 +1,211 @@
+# Architecture
+
+Mola-mola (Minimal-Overhead Lazy Analysis, Many Observers Listening Along) is a protocol
+analysis library: packets in, protocol events out. It has no user interface of its own;
+applications register callbacks on events, and the engine parses only as much of each
+packet as the filters and those callbacks need.
+
+## Crates
+
+```mermaid
+graph LR
+    cli[mola-cli<br/>demo and test tool, examples] --> protocols
+    cli --> io
+    afpacket[mola-afpacket<br/>live capture on Linux] --> core
+    io[mola-io<br/>pcap and pcapng readers] --> core
+    protocols[mola-protocols<br/>built-in dissectors] --> core
+    cli --> core
+    core[mola-core<br/>engine, no I/O, no protocols]
+```
+
+- **mola-core**: the engine. Protocol-agnostic: it knows layers, fields, connections,
+  streams and events, but no protocol by name. No I/O, no dependencies (decryption,
+  behind the `decrypt` feature, is in mola-protocols).
+- **mola-protocols**: the dissectors (Ethernet, IP, TCP, TLS, HTTP/1-3, QUIC, DNS, ...),
+  written against mola-core's traits, and `registry()`, which registers them all.
+- **mola-io**, **mola-afpacket**: packet sources, as `Capture`s.
+- **mola-cli**: the `mola` tool and the examples.
+
+## The main structures
+
+### Setting up
+
+| Structure | In a phrase |
+|---|---|
+| `Registry` | The dissectors the engine can use, and how protocols find each other: ports, EtherTypes, probes. |
+| `Builder<S>` | Collects the filter, callbacks and taps, then builds a `Mola` or a `Parallel`. |
+| `Tap<C>`, `TapHandle<C>` | One analysis with its own state, filter and callbacks; the handle takes its state back. |
+| `Stack` (`Step`, `Choice`, `Test`) | An explicit path of layers, such as Ethernet, VLAN\*, IP, UDP, port 53, used as a filter. |
+| `Plan` (internal) | What the filters and callbacks together need parsed, worked out once when building. |
+| `BuildError` | Why building failed: an unknown protocol, event or field, a filter field that cannot be tested, too many taps. |
+
+### Running
+
+| Structure | In a phrase |
+|---|---|
+| `Mola<S>` | One engine on one thread: a `Setup` and a `Live`. `process(packet)` is the entry point. |
+| `Setup<S>` (internal) | What does not change: the plan, the callbacks, the taps' filters and starting states. |
+| `Live<S>` (internal) | What does: the states, the connection table, fragment reassembly, statistics. |
+| `Walk` (internal) | One packet's pass through its layers: which taps took it, which are undecided, which skipped its connection. |
+| `Matching` (internal) | How far each filter stack got in the current packet. |
+| `Reassembler` (internal) | Puts fragmented payloads back together, when the filter or an event needs them. |
+
+### Running on several threads
+
+| Structure | In a phrase |
+|---|---|
+| `Parallel<S>` | Several engines, one per worker thread, sharing the `Setup`; each has its own `Live` and its own copy of each tap's state. |
+| `Distributor` (internal) | Reads only the layers that the key needs, and sends each packet to its worker. |
+| `FlowKey`, `KeyBuilder`, `StackKey` | The distribution key, which keeps both sides of a conversation on one worker. |
+| `Capture`, `CaptureRun` | Where packets come from (a file, live), and each worker's result of a run over it. |
+
+### Dissectors
+
+| Structure | In a phrase |
+|---|---|
+| `PacketDissector` + `LayerContext` | Parses one layer of a packet: its fields, its events, and what comes next (`Next`). |
+| `StreamProtocol`, `StreamDissector` + `StreamContext` | Parses the bytes of a reassembled stream (TLS, HTTP); can open inner streams (HTTP/2, QUIC). |
+| `Probe` + `ProbeContext` | Guesses a protocol from its first bytes, when ports do not tell. |
+| `Selector` | What leads to the next protocol, such as TCP port 443; the registry looks it up. |
+
+### Connections and streams
+
+| Structure | In a phrase |
+|---|---|
+| `Tracker` (internal) | The connection table, from a key to a `Flow`: timeouts, eviction, skips. Owns the `Asks` cell. |
+| `Flow` (internal) | One connection: its `Facts`, its two reassembled byte streams, and the `Follower` of what they carry. |
+| `Facts` (internal) | What is known of a connection: number, endpoints, counts, times, and which taps saw it or are done with it or with streams in it. |
+| `Follower`, `Conversation` (internal) | Runs the stream dissectors of a connection, and of each inner stream (`Inner`) they open. |
+| `Connection<'a>` | What callbacks see of a connection: endpoints, counts, and `skip()`. |
+| `Stream<'a>` | What callbacks see of a stream in a connection, such as an HTTP/2 stream: its number, and `skip()`. |
+| `Asks` (internal) | Which tap's callback runs now, and the skips that callbacks asked for, applied after them. |
+| `ConnectionId` | A connection's number, unique in a run, also across workers. |
+
+### Events and callbacks
+
+| Structure | In a phrase |
+|---|---|
+| `EventId`, `EventType` | Names an event, global (`PACKET`, `CONNECTION_START`) or a protocol's (`tls::CLIENT_HELLO`), and what its callbacks get. |
+| `Callbacks<S>`, `Callback` (internal) | Every registered callback, by event, each marked with its tap's bit. |
+| `States<S>` (internal) | The application's state, a slot for each tap's, and the bits of the taps that the current event is for. |
+| `Notice<'a, T>` | What a callback gets: the event, with its packet, path, connection, stream, fields and values. |
+| `PacketEvent` | What `PACKET` callbacks get: the packet, whose layers are found as they are asked for. |
+| `Layer`, `Field`, `Value` | A layer found in a packet, one of its fields, and that field's value. |
+| `Path` | Which protocols an event sits on, such as `tcp > tls > http2[5] > http`. |
+
+## How they relate
+
+### Building
+
+```mermaid
+graph LR
+    Registry --> Builder
+    Stack -->|filter| Builder
+    Tap -->|"tap()"| Builder
+    Builder -->|"build()"| Mola
+    Builder -->|"parallel()"| Parallel
+    subgraph Mola
+        Setup
+        Live
+    end
+    subgraph Setup
+        Plan
+        Callbacks
+        filters[tap filters]
+        starts[tap starting states]
+    end
+    subgraph Live
+        States
+        Tracker
+        Reassembler
+        stats[Stats]
+    end
+    Parallel -->|shares| Setup
+    Parallel -->|one per worker| Live
+```
+
+The `Plan` is where laziness comes from: from the filters and the registered events it
+works out which protocols and fields anybody needs, so that the engine never parses more.
+
+### One packet
+
+```
+Packet
+  │
+  ▼
+Walk ── for each layer ──────────────────────────────────────────────┐
+  │   Registry: Selector → next dissector (or a Probe)               │
+  │   PacketDissector.parse_frame(LayerContext) → fields, events     │
+  │   Matching.advance: which taps' filters still match              │
+  │   Tracker.track: the connection this layer carries, if any       │
+  │       └─ Flow: reassemble the stream → Follower                  │
+  │              └─ StreamDissector(StreamContext) → events,         │
+  │                 inner streams → Inner → Follower → ...           │
+  ◄──────────────────────────────────────────────────────────────────┘
+  │
+  ▼
+dispatch: each event goes to the callbacks of the taps that took the packet,
+          minus those done with its connection or stream
+  │       Callback.call(States, Notice) → callback(&mut tap_state, notice)
+  │       notice.connection()?.skip() / notice.stream()?.skip() → Asks
+  ▼
+after the callbacks: Tracker applies the skips; once no tap wants a
+connection or a stream, it stops reassembling and following it
+```
+
+### Taps
+
+Each tap has its own state, filter and callbacks, while packets are read and dissected
+once for all of them. Each tap has a bit; the application's own callbacks have the first.
+
+```mermaid
+graph TD
+    P[packet] --> W[Walk: one dissection]
+    W -->|"filter of tap A matches"| A[callbacks of tap A<br/>state A]
+    W -->|"filter of tap B matches"| B[callbacks of tap B<br/>state B]
+    W -->|"no filter"| M[application's callbacks<br/>its state]
+    A -->|"connection.skip()"| K[Asks]
+    K --> T["Tracker: Facts.done |= bit A"]
+    T -->|"every tap that saw it is done"| X[stop following the connection]
+```
+
+In a parallel run the distributor uses the union of the taps' filters, and each worker
+has its own copy of each tap's state; `Parallel::take` gives them all back.
+
+### Connections and inner streams
+
+```mermaid
+graph TD
+    Tracker -->|key| Flow
+    Flow --> Facts
+    Flow --> S1[stream, initiator's side]
+    Flow --> S2[stream, responder's side]
+    Flow --> F[Follower]
+    F --> C[Conversation: TLS]
+    C -->|inner stream| I1[Inner]
+    I1 --> F2[Follower]
+    F2 --> C2[Conversation: HTTP/2]
+    C2 -->|"inner stream #1"| I2[Inner]
+    C2 -->|"inner stream #3"| I3[Inner]
+    I2 --> F3[Follower: HTTP]
+    I3 --> F4[Follower: gRPC]
+```
+
+A stream is named by its path within the connection, such as `tls > http2[3]`. Skipping
+it masks its events, and those of what is inside it, for that tap; once every tap that
+follows the connection skipped it, its `Inner` stops following, and the protocol that
+carries it can leave its data alone (HTTP/2 still reads its headers, which later streams
+may refer to).
+
+## Principles
+
+- **Lazy and zero-copy.** Layers and fields are found when somebody needs them; events
+  point into the packet or the reassembled stream instead of copying.
+- **Protocol-agnostic core.** mola-core has no protocol names; connections, streams and
+  inner streams are generic, and dissectors only report what they find.
+- **Explicit filters.** A filter is a list of stacks, each an explicit path of layers; no
+  matching of a protocol anywhere in the packet.
+- **Callbacks run in the processing thread**, with the state of their tap. No async; the
+  application chooses the threads with `Parallel` and a distribution key.
+- **Bounded memory.** Connections, buffers and fragments have limits; what goes over them
+  is counted in the statistics.
