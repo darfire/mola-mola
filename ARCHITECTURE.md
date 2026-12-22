@@ -181,7 +181,8 @@ has its own copy of each tap's state; `Parallel::take` gives them all back.
 A node of a filter can have a label, such as `outer4` and `inner4` for the two IPv4
 layers of a tunnel; a label is of one node of its graph. Once the filter matched, `Matching` goes back from the node where the
 packet's way through the graph ended, keeping only nodes on that way, and notes which
-layer each label names. Callbacks of that tap ask with `labels()`, `layer_at` and
+layer each label names. If more than one way fits, such as one VLAN tag before two
+optional VLAN nodes, the nodes added first take the layers. Callbacks of that tap ask with `labels()`, `layer_at` and
 `value_at`; nothing is noted when no graph has labels.
 
 ```mermaid

@@ -472,6 +472,10 @@ impl NodeMut<'_> {
     /// Names this node, so that callbacks can tell which layer matched it. Each label is
     /// of one node of the graph, such as `outer4` and `outer6` for the IPv4 and IPv6
     /// nodes of a tunnel; see [`BuildError::SameLabel`](crate::BuildError::SameLabel).
+    ///
+    /// If a layer could have matched more than one node, such as a single VLAN tag
+    /// before two [optional](Self::maybe) VLAN nodes, the node added first takes it. For
+    /// another choice, give each case its own branch.
     pub fn label(self, label: &'static str) -> Self {
         self.graph.change(self.id, |node| node.label = Some(label));
         self
@@ -599,7 +603,8 @@ impl Matching {
     /// The path that each graph in `range` with labels took, if it matched, innermost
     /// layer first. Only the path counts: a node that took a layer on a way that went
     /// nowhere does not. A path ends as late as it can, so that it names as many layers as
-    /// it can.
+    /// it can. If more than one way fits, such as when one VLAN tag could be either of
+    /// two optional VLAN nodes, the nodes added first take the layers.
     pub(crate) fn path_in(
         &self,
         graphs: &[Graph],
@@ -630,12 +635,16 @@ impl Matching {
                 let on = after(layer, ends);
                 (on != 0).then_some((layer, on))
             });
-            let Some((end, mut on)) = end else {
+            let Some((end, on)) = end else {
                 continue;
             };
+            // One way, if more fit: at each layer from the last one back, the node added
+            // first among those that could have taken it.
+            let first = |on: u64| on & on.wrapping_neg();
+            let mut on = first(on);
             for layer in (0..=end).rev() {
                 if layer < end {
-                    on = after(layer, on);
+                    on = first(after(layer, on));
                 }
                 let keyed = bits(on).any(|at| graph.nodes[at].keyed);
                 let (tag, label) = (self.tags[layer], None);
@@ -1096,6 +1105,24 @@ mod tests {
             [("ip", 0), ("udp", 1)]
         );
         assert_eq!(labels(&[ended], &[IPV4, UDP, DNS]), []);
+    }
+
+    #[test]
+    fn one_way_when_more_fit() {
+        let tags = graph(|g| {
+            let outer = g.start(ETH).maybe(VLAN).label("outer tag");
+            outer.maybe(VLAN).label("inner tag").then(IPV4).label("ip");
+        });
+        let one = std::slice::from_ref(&tags);
+        assert_eq!(
+            labels(one, &[ETH, VLAN, IPV4]),
+            [("outer tag", 1), ("ip", 2)]
+        );
+        assert_eq!(
+            labels(one, &[ETH, VLAN, VLAN, IPV4]),
+            [("outer tag", 1), ("inner tag", 2), ("ip", 3)]
+        );
+        assert_eq!(labels(one, &[ETH, IPV4]), [("ip", 1)]);
     }
 
     #[test]
