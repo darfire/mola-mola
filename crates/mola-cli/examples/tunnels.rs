@@ -42,48 +42,56 @@ fn main() -> ExitCode {
     }
 }
 
-/// VXLAN over IPv4 or IPv6, with IPv4 or IPv6 inside. Both outer IP nodes are "outer",
-/// both inner ones "inner".
+/// VXLAN over IPv4 or IPv6, with IPv4 or IPv6 inside. The outer IP nodes are "outer4"
+/// and "outer6", the inner ones "inner4" and "inner6".
 fn in_vxlan() -> Graph {
     Graph::build(|graph| {
         let link = graph.start(ethernet::ETHERNET).id();
         let udp = graph
             .at(link)
             .then(ipv4::IPV4)
-            .label("outer")
+            .label("outer4")
             .then(udp::UDP);
         // Each end of a tunnel picks its own source port, so the ports are no part of
         // the key: both directions of an inner pair are one flow.
         let udp = udp.with(udp::DST_PORT, vxlan::PORT).unkeyed().id();
-        graph.at(link).then(ipv6::IPV6).label("outer").link(udp);
+        graph.at(link).then(ipv6::IPV6).label("outer6").link(udp);
         let inside = graph
             .at(udp)
             .then(vxlan::VXLAN)
             .then(ethernet::ETHERNET)
             .id();
-        graph.at(inside).then(ipv4::IPV4).label("inner");
-        graph.at(inside).then(ipv6::IPV6).label("inner");
+        graph.at(inside).then(ipv4::IPV4).label("inner4");
+        graph.at(inside).then(ipv6::IPV6).label("inner6");
     })
 }
 
-/// The addresses of the IP layer that matched a node with this label.
-fn ends(packet: &PacketEvent<'_>, label: &str) -> Option<String> {
-    let address = |src, dst| Some((packet.value_at(label, src)?, packet.value_at(label, dst)?));
-    let (src, dst): (Value<'_>, Value<'_>) =
-        address(ipv4::SRC, ipv4::DST).or_else(|| address(ipv6::SRC, ipv6::DST))?;
-    Some(format!("{src} > {dst}"))
+/// The addresses of the IP layer that matched one of these labels, of IPv4 and IPv6,
+/// and that label.
+fn ends(
+    packet: &PacketEvent<'_>,
+    (v4, v6): (&'static str, &'static str),
+) -> Option<(String, &'static str)> {
+    let address = |label, src, dst| {
+        let (src, dst): (Value<'_>, Value<'_>) =
+            (packet.value_at(label, src)?, packet.value_at(label, dst)?);
+        Some((format!("{src} > {dst}"), label))
+    };
+    address(v4, ipv4::SRC, ipv4::DST).or_else(|| address(v6, ipv6::SRC, ipv6::DST))
 }
 
 fn counter() -> Result<Mola<Pairs>, BuildError> {
     Mola::new(registry())
         .filter([in_vxlan()])
         .on(PACKET, |pairs: &mut Pairs, packet| {
-            if let (Some(inner), Some(outer)) = (ends(packet, "inner"), ends(packet, "outer")) {
+            let inner = ends(packet, ("inner4", "inner6"));
+            let outer = ends(packet, ("outer4", "outer6"));
+            if let (Some((inner, label)), Some((outer, _))) = (inner, outer) {
                 let count = pairs.entry((inner, outer)).or_default();
                 *count += 1;
                 // The flow is dropped both ways: the count of its replies stops too.
                 if *count == ENOUGH {
-                    packet.drop_at("inner");
+                    packet.drop_at(label);
                 }
             }
         })

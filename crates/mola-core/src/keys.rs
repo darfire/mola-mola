@@ -107,8 +107,9 @@ impl<'a> Key<'a> {
 /// [`same_way`](Self::same_way) also tells the directions apart, and a key made
 /// [`one_way`](Self::one_way) equals only those of its own direction.
 ///
-/// A key can leave out the layers of a label, as in `key.without("outer")` for the
-/// inner flow of a tunnel whatever the tunnel.
+/// A key can leave out labelled layers, as in
+/// `key.without("outer4").without("outer6")` for the inner flow of a tunnel whatever the
+/// tunnel.
 #[derive(Clone, Default)]
 pub struct FlowKey {
     bytes: Vec<u8>,
@@ -117,6 +118,29 @@ pub struct FlowKey {
     /// For showing it: each value.
     shown: Vec<(FieldId, Value<'static>)>,
     one_way: bool,
+    /// The graph and the label it was made at, and the labels left out since, in order.
+    origin: Option<(usize, &'static str)>,
+    left_out: Vec<&'static str>,
+}
+
+/// Which labels a key leaves out, in order, and whether it is for one direction: the
+/// rules of a label are looked up by it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Shape {
+    pub left_out: Box<[&'static str]>,
+    pub one_way: bool,
+}
+
+impl Shape {
+    /// A full key made the same shape.
+    pub fn apply(&self, key: &FlowKey) -> FlowKey {
+        let mut key = self
+            .left_out
+            .iter()
+            .fold(key.clone(), |key, label| key.without(label));
+        key.one_way |= self.one_way;
+        key
+    }
 }
 
 /// A layer of a flow key.
@@ -148,14 +172,21 @@ impl FlowKey {
         self.one_way
     }
 
-    /// The same key without the layers that this label names, or None if it names
-    /// none of the layers on the way.
-    pub fn without(&self, label: &str) -> Option<Self> {
-        if !self.layers.iter().any(|layer| layer.label == Some(label)) {
-            return None;
+    /// The same key without the layer that this label names. A label of the filter
+    /// that names none of the key's layers, such as `outer6` in a packet that went
+    /// through `outer4`, changes nothing, but is still noted, so that a rule made from
+    /// the key leaves the layer out of the keys of other packets that have it.
+    #[must_use]
+    pub fn without(&self, label: &'static str) -> Self {
+        if self.left_out.contains(&label) {
+            return self.clone();
         }
+        let mut left_out = self.left_out.clone();
+        left_out.push(label);
         let mut key = FlowKey {
             one_way: self.one_way,
+            origin: self.origin,
+            left_out,
             ..FlowKey::default()
         };
         let mut starts = (0, 0);
@@ -171,7 +202,30 @@ impl FlowKey {
             }
             starts = layer.ends;
         }
-        Some(key)
+        key
+    }
+
+    /// The labels left out, to check that the filter has them.
+    pub(crate) fn left_out(&self) -> &[&'static str] {
+        &self.left_out
+    }
+
+    /// The graph and the label that the key was made at.
+    pub(crate) fn origin(&self) -> Option<(usize, &'static str)> {
+        self.origin
+    }
+
+    pub(crate) fn made_at(&mut self, graph: usize, label: &'static str) {
+        self.origin = Some((graph, label));
+    }
+
+    pub(crate) fn shape(&self) -> Shape {
+        let mut left_out = self.left_out.clone();
+        left_out.sort_unstable();
+        Shape {
+            left_out: left_out.into(),
+            one_way: self.one_way,
+        }
     }
 
     /// For each layer that has keys, whether its pairs were the other way around.

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::keys::Shape;
 use crate::{FlowKey, Timestamp};
 
 /// How often idle rules are looked for, in capture time.
@@ -21,13 +22,17 @@ pub(crate) struct Rule {
 pub(crate) struct Drops {
     /// Each rule, with when it last dropped something, if packets have times.
     rules: HashMap<Rule, Option<i64>>,
-    /// How many rules each graph and label has, to know where to look.
-    labels: Vec<((usize, &'static str), usize)>,
+    /// How many rules each graph and label has, by the shape of their keys, to know
+    /// where to look.
+    labels: Vec<(Place, usize)>,
     limit: usize,
     idle: i64,
     next_check: i64,
     pub stats: DropCounts,
 }
+
+/// A graph, a label, and the shape of keys there.
+type Place = (usize, &'static str, Shape);
 
 /// What the rules did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -61,7 +66,28 @@ impl Drops {
     pub fn has(&self, graph: usize, label: &str) -> bool {
         self.labels
             .iter()
-            .any(|((g, l), _)| *g == graph && *l == label)
+            .any(|((g, l, _), _)| *g == graph && *l == label)
+    }
+
+    /// Whether a rule drops a packet with this full key at this label of this graph,
+    /// whatever the rule leaves out of it.
+    pub fn hit_any(
+        &mut self,
+        (graph, label): (usize, &'static str),
+        key: &FlowKey,
+        now: Option<Timestamp>,
+    ) -> bool {
+        for at in 0..self.labels.len() {
+            let (g, l, shape) = &self.labels[at].0;
+            if (*g, *l) != (graph, label) {
+                continue;
+            }
+            let key = shape.apply(key);
+            if self.hit(&Rule { graph, label, key }, now) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Adds a rule; the one idle longest makes room for it.
@@ -81,7 +107,7 @@ impl Drops {
                 self.stats.evicted += 1;
             }
         }
-        let at = (rule.graph, rule.label);
+        let at = (rule.graph, rule.label, rule.key.shape());
         match self.labels.iter_mut().find(|(of, _)| *of == at) {
             Some((_, count)) => *count += 1,
             None => self.labels.push((at, 1)),
@@ -93,7 +119,7 @@ impl Drops {
         if self.rules.remove(rule).is_none() {
             return;
         }
-        let at = (rule.graph, rule.label);
+        let at = (rule.graph, rule.label, rule.key.shape());
         if let Some(index) = self.labels.iter().position(|(of, _)| *of == at) {
             self.labels[index].1 -= 1;
             if self.labels[index].1 == 0 {

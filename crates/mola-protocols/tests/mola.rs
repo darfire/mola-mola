@@ -1004,19 +1004,17 @@ fn keys_leave_out_labelled_layers() {
         in_tunnel(true, 7, 1),
         in_tunnel(false, 7, 9),
     ];
-    // The outer Ethernet is labelled too, so that leaving out "outer" leaves out both.
-    let keys = keys_of(
-        tunnel_graph(|g| g.start(ethernet::ETHERNET).label("outer").id()),
-        &packets,
-    );
-    let inner = |at: usize| keys[at].1.without("outer").unwrap();
+    let keys = keys_of(linked(|g| g), &packets);
+    let inner = |at: usize| keys[at].1.without("link").without("outer");
     assert_eq!(inner(0), inner(2), "whichever router");
     assert_ne!(inner(0), keys[0].1);
     assert_eq!(
         format!("{:?}", inner(0)).matches('=').count(),
         format!("{:?}", keys[0].1).matches('=').count() - 4
     );
-    assert!(keys[0].1.without("nowhere").is_none());
+    // A label that names no layer of the key changes nothing in it.
+    assert_eq!(keys[0].1.without("nowhere"), keys[0].1);
+    assert_eq!(inner(0).without("outer"), inner(0));
     // Both directions are still one flow, unless the key is for one way.
     assert_eq!(inner(0), inner(1));
     assert!(!inner(0).same_way(&inner(1)));
@@ -1025,11 +1023,96 @@ fn keys_leave_out_labelled_layers() {
     assert_eq!(one_way, inner(0).one_way());
     assert_ne!(one_way, inner(1).one_way());
     assert_ne!(one_way, inner(0));
-    assert!(one_way.without("outer").is_none(), "already left out");
     // A label of an unkeyed layer can be left out too.
-    let unkeyed = tunnel_graph(|g| g.start(ethernet::ETHERNET).label("outer").unkeyed().id());
-    let keys = keys_of(unkeyed, &packets);
-    assert_eq!(keys[0].1.without("outer").unwrap().without("outer"), None);
+    let keys = keys_of(linked(|g| g.unkeyed()), &packets);
+    assert_eq!(keys[0].1.without("link"), keys[0].1);
+}
+
+/// The tunnel graph, with the outer Ethernet labelled "link" and changed by `change`.
+fn linked(change: fn(NodeMut<'_>) -> NodeMut<'_>) -> Graph {
+    tunnel_graph(|g| change(g.start(ethernet::ETHERNET).label("link")).id())
+}
+
+#[test]
+fn labels_are_unique() {
+    let twice = Graph::build(|g| {
+        g.start(ethernet::ETHERNET)
+            .label("ip")
+            .then(ipv4::IPV4)
+            .label("ip");
+    });
+    let built = Mola::new(registry()).filter([twice]).build(());
+    assert_eq!(built.err(), Some(BuildError::SameLabel("ip")));
+}
+
+/// The inner flow of a packet, through any router and tunnel.
+fn inner_alone(packet: &PacketEvent<'_>) -> FlowKey {
+    let key = packet.key_at("inner").unwrap();
+    key.without("link").without("outer")
+}
+
+/// A tap that notes the inner key of each packet that it gets, and then lets `act` do
+/// something with the packet, given how many it got before.
+fn acting(act: fn(usize, &PacketEvent<'_>)) -> Tap<Vec<FlowKey>> {
+    Tap::new(Vec::new()).filter([linked(|g| g)]).on(
+        PACKET,
+        move |seen: &mut Vec<FlowKey>, packet| {
+            seen.push(packet.key_at("inner").unwrap());
+            act(seen.len() - 1, packet);
+        },
+    )
+}
+
+#[test]
+fn taps_drop_flows_by_shorter_keys() {
+    let packets = [
+        in_tunnel(false, 7, 1),
+        in_tunnel(false, 7, 9),
+        in_tunnel(true, 7, 9),
+        in_tunnel(false, 8, 1),
+    ];
+    // Through any router, both ways; but not in another VNI.
+    let (builder, both) = Mola::new(registry()).tap(acting(|at, packet| {
+        if at == 0 {
+            assert!(packet.drop(inner_alone(packet)));
+        }
+    }));
+    // This way alone.
+    let (builder, one) = builder.tap(acting(|at, packet| {
+        if at == 0 {
+            assert!(packet.drop(inner_alone(packet).one_way()));
+        }
+    }));
+    // Not if the filter has no such label.
+    let (builder, typo) = builder.tap(acting(|at, packet| {
+        let key = packet.key_at("inner").unwrap();
+        assert!(!packet.drop(key.without("outter")), "{at}");
+    }));
+    let mut mola = builder.build(()).unwrap();
+    run(&mut mola, &packets);
+    assert_eq!(mola.state_of(both).len(), 2);
+    assert_eq!(mola.state_of(one).len(), 3);
+    assert_eq!(mola.state_of(typo).len(), 4);
+    let stats = mola.connection_stats();
+    assert_eq!((stats.drop_rules, stats.dropped), (2, 2 + 1));
+}
+
+#[test]
+fn every_label_with_rules_is_looked_at() {
+    // The inner flow, then the outer one through another router: the inner rule still
+    // drops the first flow again, though the outer one has rules too.
+    let packets = [
+        in_tunnel(false, 7, 1),
+        in_tunnel(false, 7, 9),
+        in_tunnel(false, 7, 1),
+    ];
+    let (builder, tap) = Mola::new(registry()).tap(acting(|at, packet| match at {
+        0 => assert!(packet.drop_at("inner")),
+        _ => assert!(packet.drop_at("outer")),
+    }));
+    let mut mola = builder.build(()).unwrap();
+    run(&mut mola, &packets);
+    assert_eq!(mola.state_of(tap).len(), 2);
 }
 
 /// A tap that notes the inner key of each packet, and drops at `label` the first flow

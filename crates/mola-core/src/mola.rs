@@ -1352,7 +1352,7 @@ impl<S> Walk<'_, S> {
         };
         if !callbacks.is_empty() {
             let marks = (&live.marks[..], &live.steps[..], &live.tracker);
-            let marks = MarksOf::new(marks, (buffer, keys), &self.setup.registry);
+            let marks = MarksOf::new(marks, (buffer, keys), self.setup);
             let mut notice = Notice {
                 packet: self.packet.number,
                 timestamp: self.packet.timestamp,
@@ -1388,7 +1388,7 @@ impl<S> Walk<'_, S> {
         if !wanted.is_empty() {
             let mut notice = layer(entry, buffer, *place, *error, self.packet);
             let marks = (&live.marks[..], &live.steps[..], &live.tracker);
-            let marks = MarksOf::new(marks, (buffer, keys), &setup.registry);
+            let marks = MarksOf::new(marks, (buffer, keys), setup);
             notice.marks = Marks(marks.as_ref());
             // Its own connection, if it is to have one, is not known yet.
             if track.is_none() {
@@ -1410,6 +1410,7 @@ impl<S> Walk<'_, S> {
                 asks: None,
                 connection: Some((index, streams)),
                 deciding: None,
+                filters: (setup.plan.graphs(), &setup.filters.groups),
             });
             let keys = &keys.0[..count.end];
             let (within, done) = follow(
@@ -1434,7 +1435,7 @@ impl<S> Walk<'_, S> {
         }
         live.state.active = inside;
         let marks = (&live.marks[..], &live.steps[..], &live.tracker);
-        let marks = MarksOf::new(marks, (buffer, keys), &setup.registry);
+        let marks = MarksOf::new(marks, (buffer, keys), setup);
         for (id, range) in &live.events[events.clone()] {
             let Notice {
                 packet,
@@ -1478,7 +1479,7 @@ impl<S> Walk<'_, S> {
         }
         let live = &mut *self.live;
         let marks = (&live.marks[..], &live.steps[..], &live.tracker);
-        let marks = MarksOf::new(marks, (buffer, keys), &self.setup.registry);
+        let marks = MarksOf::new(marks, (buffer, keys), self.setup);
         let mut event = PacketEvent {
             packet: self.packet,
             registry: &self.setup.registry,
@@ -1650,12 +1651,21 @@ fn dropped<S>(
     (buffer, keys): (&Buffer<'_>, &Keys<'_>),
     now: Option<Timestamp>,
 ) -> bool {
-    let mut labels = live.marks[from..]
-        .iter()
-        .filter_map(|mark| Some((mark.at.index, mark.at.label?)));
-    let Some((graph, label)) = labels.find(|(graph, label)| live.drops.has(*graph, label)) else {
-        return false;
+    let marks = &live.marks[from..];
+    // Each label once, in case nodes of more than one layer have it.
+    let first = |at: usize, (graph, label): (usize, &str)| {
+        !marks[..at]
+            .iter()
+            .any(|mark| (mark.at.index, mark.at.label) == (graph, Some(label)))
     };
+    let found: Vec<(usize, &'static str)> = marks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, mark)| {
+            let label = (mark.at.index, mark.at.label?);
+            (first(index, label) && live.drops.has(label.0, label.1)).then_some(label)
+        })
+        .collect();
     let of = MarksOf {
         marks: &live.marks[from..],
         steps: &live.steps,
@@ -1665,12 +1675,14 @@ fn dropped<S>(
         asks: None,
         connection: None,
         deciding,
+        filters: (&[], &[]),
     };
-    let Some(key) = Marks(Some(&of)).key(bit, label) else {
-        return false;
-    };
-    let rule = Rule { graph, label, key };
-    live.drops.hit(&rule, now)
+    let keys: Vec<_> = found
+        .into_iter()
+        .filter_map(|(graph, label)| Some(((graph, label), Marks(Some(&of)).key(bit, label)?)))
+        .collect();
+    keys.iter()
+        .any(|(at, key)| live.drops.hit_any(*at, key, now))
 }
 
 /// A layer on the path that a tap's filter took, or a label there; the step is its tag.
@@ -1706,24 +1718,30 @@ struct MarksOf<'a> {
     connection: Option<(usize, Option<InStreams<'a>>)>,
     /// The layer that the filters are decided at, if it is not a step yet.
     deciding: Option<Deciding>,
+    /// The filter's graphs, and which are of which tap.
+    filters: TapGraphs<'a>,
 }
+
+/// The filter's graphs, and which are of which tap.
+type TapGraphs<'a> = (&'a [Graph], &'a [(Range<usize>, u64)]);
 
 impl<'a> MarksOf<'a> {
     /// Kept by whoever makes the events, which point to it, so that those stay small.
-    fn new(
+    fn new<S>(
         (marks, steps, tracker): (&'a [Mark], &'a [Step], &'a Tracker),
         (buffer, keys): (&'a Buffer<'a>, &'a Keys<'a>),
-        registry: &'a Registry,
+        setup: &'a Setup<S>,
     ) -> Option<Self> {
         (!marks.is_empty()).then_some(MarksOf {
             marks,
             steps,
             keys: &keys.0,
             buffer,
-            entries: registry.entries(),
+            entries: setup.registry.entries(),
             asks: Some(tracker.asks()),
             connection: None,
             deciding: None,
+            filters: (setup.plan.graphs(), &setup.filters.groups),
         })
     }
 }
@@ -1787,6 +1805,7 @@ impl<'a> Marks<'a> {
             at.index == graph && at.label.is_none() && at.tag <= last
         };
         let mut key = FlowKey::default();
+        key.made_at(graph, mark.at.label.unwrap_or_default());
         for mark in self.own(bit).filter(on_way) {
             let label = self.own(bit).find_map(|other| {
                 let at = other.at;
@@ -1827,19 +1846,8 @@ impl<'a> Marks<'a> {
             return false;
         };
         let bit = asks.current.get();
-        if let Some(mark) = self.labelled(bit, label) {
-            let (graph, step) = (mark.at.index, mark.at.tag);
-            let label = mark.at.label.unwrap_or_default();
-            let Some(key) = self.key(bit, label) else {
-                return false;
-            };
-            asks.drop_flow((bit, Rule { graph, label, key }));
-            if let (Some(connection), Some((at, _))) = (connection, of.connection) {
-                if step <= at {
-                    connection.skip();
-                }
-            }
-            return true;
+        if let Some(key) = self.key(bit, label) {
+            return self.drop(asks, key, connection);
         }
         let (Some(connection), Some((_, Some(streams)))) = (connection, of.connection) else {
             return false;
@@ -1848,6 +1856,44 @@ impl<'a> Marks<'a> {
             return false;
         };
         connection.skip_within(entries);
+        true
+    }
+
+    /// The calling tap drops the flow with this key, made by [`Self::key`] for this tap
+    /// and maybe shortened since. If the key is two-way and its layer is this packet's
+    /// connection's or one below it, the connection is skipped too.
+    pub(crate) fn drop(
+        self,
+        asks: &Asks,
+        key: FlowKey,
+        connection: Option<Connection<'_>>,
+    ) -> bool {
+        let Some(of) = self.0 else {
+            return false;
+        };
+        let bit = asks.current.get();
+        let Some((graph, label)) = key.origin() else {
+            return false;
+        };
+        let (graphs, groups) = of.filters;
+        let of_tap = groups
+            .iter()
+            .any(|(range, of)| *of == bit && range.contains(&graph));
+        let known = |label: &str| graphs.get(graph).is_some_and(|g| g.has_label(label));
+        if !of_tap || !key.left_out().iter().all(|label| known(label)) {
+            return false;
+        }
+        let step = self
+            .own(bit)
+            .find(|mark| (mark.at.index, mark.at.label) == (graph, Some(label)))
+            .map(|mark| mark.at.tag);
+        let skip = !key.is_one_way();
+        asks.drop_flow((bit, Rule { graph, label, key }));
+        if let (Some(connection), Some((at, _)), Some(step)) = (connection, of.connection, step) {
+            if skip && step <= at {
+                connection.skip();
+            }
+        }
         true
     }
 }
@@ -2398,6 +2444,14 @@ impl<'a> PacketEvent<'a> {
             return false;
         };
         self.marks.drop_at(asks, label, (None, Path::NOWHERE))
+    }
+
+    /// Drops the flow of this key; see [`Notice::drop`].
+    pub fn drop(&self, key: FlowKey) -> bool {
+        let Some(asks) = self.asks() else {
+            return false;
+        };
+        self.marks.drop(asks, key, None)
     }
 }
 

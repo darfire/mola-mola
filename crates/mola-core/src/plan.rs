@@ -38,6 +38,11 @@ pub enum BuildError {
     /// A filter's graph can come back to a node of this protocol that does not
     /// [repeat](crate::NodeMut::repeat).
     Cycle(ProtocolId),
+    /// Two nodes of a filter's graph have this label; a label names one node.
+    SameLabel(&'static str),
+    /// A node that [repeats](crate::NodeMut::repeat) has this label, which would name
+    /// more than one layer.
+    LabelRepeats(&'static str),
 }
 
 impl fmt::Display for BuildError {
@@ -65,6 +70,13 @@ impl fmt::Display for BuildError {
             Self::NoDistributionKey => f.write_str("workers need a distribution key"),
             Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
             Self::Cycle(id) => write!(f, "a filter comes back to `{id}`, which does not repeat"),
+            Self::SameLabel(label) => write!(f, "two nodes of a filter are labelled `{label}`"),
+            Self::LabelRepeats(label) => {
+                write!(
+                    f,
+                    "node `{label}` repeats, so its label would name more than one layer"
+                )
+            }
         }
     }
 }
@@ -267,6 +279,7 @@ pub(crate) fn check(graph: &Graph, registry: &Registry) -> Result<(), BuildError
     if let Some(protocol) = graph.cycle() {
         return Err(BuildError::Cycle(protocol));
     }
+    graph.check_labels()?;
     let is_stream = |protocol| registry.streams().iter().any(|s| s.protocol() == protocol);
     for protocol in graph.protocols() {
         if registry.index(protocol).is_none() && !is_stream(protocol) {

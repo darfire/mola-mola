@@ -35,8 +35,8 @@ use crate::{FieldId, ProtocolId, Value};
 /// # }
 /// let mut graph = Graph::new();
 /// let vlan = graph.start(ETHERNET).maybe(VLAN).id();
-/// let dns = graph.at(vlan).then(IPV4).label("ip").then(UDP).with(DST_PORT, 53u16).id();
-/// graph.at(vlan).then(IPV6).label("ip").link(dns);
+/// let dns = graph.at(vlan).then(IPV4).label("ip4").then(UDP).with(DST_PORT, 53u16).id();
+/// graph.at(vlan).then(IPV6).label("ip6").link(dns);
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Graph {
@@ -318,6 +318,30 @@ impl Graph {
         once.map(|(_, node)| node.protocol)
     }
 
+    /// Whether each label names one node, which does not repeat.
+    pub(crate) fn check_labels(&self) -> Result<(), crate::BuildError> {
+        for (at, node) in self.nodes.iter().enumerate() {
+            let Some(label) = node.label else {
+                continue;
+            };
+            if node.count == Count::Repeat {
+                return Err(crate::BuildError::LabelRepeats(label));
+            }
+            if self.nodes[..at]
+                .iter()
+                .any(|other| other.label == Some(label))
+            {
+                return Err(crate::BuildError::SameLabel(label));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a node has this label.
+    pub(crate) fn has_label(&self, label: &str) -> bool {
+        self.nodes.iter().any(|node| node.label == Some(label))
+    }
+
     /// Every protocol that the graph names.
     pub(crate) fn protocols(&self) -> impl Iterator<Item = ProtocolId> + '_ {
         self.nodes.iter().map(|node| node.protocol)
@@ -481,8 +505,13 @@ impl NodeMut<'_> {
         self
     }
 
-    /// Names this node, so that callbacks can tell which layer matched it. Several nodes
-    /// can have one name, such as both IPv4 and IPv6.
+    /// Names this node, so that callbacks can tell which layer matched it. Each label is
+    /// of one node of the graph, which does not repeat, such as `outer4` and `outer6`
+    /// for the IPv4 and IPv6 nodes of a tunnel; see [`BuildError::SameLabel`] and
+    /// [`BuildError::LabelRepeats`].
+    ///
+    /// [`BuildError::SameLabel`]: crate::BuildError::SameLabel
+    /// [`BuildError::LabelRepeats`]: crate::BuildError::LabelRepeats
     pub fn label(self, label: &'static str) -> Self {
         self.graph.change(self.id, |node| node.label = Some(label));
         self
@@ -810,10 +839,10 @@ mod tests {
     fn branching() -> Graph {
         graph(|g| {
             let vlan = g.start(ETH).maybe(VLAN).id();
-            let v4 = g.at(vlan).then(IPV4).label("ip").id();
+            let v4 = g.at(vlan).then(IPV4).label("ip4").id();
             let udp = g.at(v4).then(UDP).with(DST, 53u16).id();
             let tcp = g.at(v4).then(TCP).id();
-            g.at(vlan).then(IPV6).label("ip").link(udp).link(tcp);
+            g.at(vlan).then(IPV6).label("ip6").link(udp).link(tcp);
         })
     }
 
@@ -856,9 +885,27 @@ mod tests {
     fn labels_and_ids() {
         let graph = branching();
         let labels: Vec<_> = graph.nodes.iter().map(|node| node.label).collect();
-        let ip = Some("ip");
-        assert_eq!(labels, [None, None, ip, None, None, ip]);
+        let (v4, v6) = (Some("ip4"), Some("ip6"));
+        assert_eq!(labels, [None, None, v4, None, None, v6]);
         assert_eq!(graph_of(&[ETH, IPV4]).nodes.len(), 2);
+        assert_eq!(graph.check_labels(), Ok(()));
+        assert!(graph.has_label("ip6") && !graph.has_label("ip"));
+    }
+
+    #[test]
+    fn a_label_names_one_layer() {
+        let same = graph(|g| {
+            let eth = g.start(ETH).id();
+            g.at(eth).then(IPV4).label("ip");
+            g.at(eth).then(IPV6).label("ip");
+        });
+        let error = crate::BuildError::SameLabel("ip");
+        assert_eq!(same.check_labels(), Err(error));
+        let repeats = graph(|g| {
+            g.start(ETH).repeat(VLAN).label("tags");
+        });
+        let error = crate::BuildError::LabelRepeats("tags");
+        assert_eq!(repeats.check_labels(), Err(error));
     }
 
     #[test]
@@ -1077,7 +1124,7 @@ mod tests {
     fn labels_on_the_path_taken() {
         let tagged = graph(|g| {
             let eth = g.start(ETH).label("eth").id();
-            let vlan = g.at(eth).repeat(VLAN).label("vlan").id();
+            let vlan = g.at(eth).repeat(VLAN).id();
             g.at(vlan).then(IPV4).label("v4").then(UDP);
             g.at(eth)
                 .then(IPV4)
@@ -1085,9 +1132,9 @@ mod tests {
                 .then(TCP)
                 .label("tcp");
         });
-        // Every VLAN tag takes the label; the dead branch gives none.
+        // The dead branch gives no labels.
         let found = labels(std::slice::from_ref(&tagged), &[ETH, VLAN, VLAN, IPV4, UDP]);
-        let all = [("eth", 0), ("vlan", 1), ("vlan", 2), ("v4", 3)];
+        let all = [("eth", 0), ("v4", 3)];
         assert_eq!(found, all);
         let plain = [("eth", 0), ("plain v4", 1), ("tcp", 2)];
         assert_eq!(

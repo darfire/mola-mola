@@ -95,7 +95,7 @@ impl<'a, T> Notice<'a, T> {
     /// # use mola_core::*;
     /// # fn example(notice: &Notice<'_, ()>) -> Option<()> {
     /// // The inner flow of a tunnel, whatever the tunnel, in this direction alone.
-    /// let key = notice.key_at("inner")?.without("outer")?.one_way();
+    /// let key = notice.key_at("inner")?.without("outer").one_way();
     /// # Some(())
     /// # }
     /// ```
@@ -135,6 +135,31 @@ impl<'a, T> Notice<'a, T> {
         };
         let connection = self.connection();
         self.marks.drop_at(asks, label, (connection, self.path))
+    }
+
+    /// The calling tap is done with the flow of this key, as [`drop_at`](Self::drop_at)
+    /// with the key's label, but the key can leave out layers, so that it drops more
+    /// than this flow, or be [one way](FlowKey::one_way), so that it drops this direction
+    /// alone; a one-way drop does not skip the connection.
+    ///
+    /// The key is from [`key_at`](Self::key_at) for the same tap, of this packet or an
+    /// earlier one. Returns false if it is not, or if it leaves out a label that the
+    /// tap's filter does not have.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(notice: &Notice<'_, ()>) -> Option<()> {
+    /// // Through any tunnel, IPv4 or IPv6.
+    /// let key = notice.key_at("inner")?.without("outer4").without("outer6");
+    /// notice.drop(key);
+    /// # Some(())
+    /// # }
+    /// ```
+    pub fn drop(&self, key: FlowKey) -> bool {
+        let Some(asks) = self.asks() else {
+            return false;
+        };
+        self.marks.drop(asks, key, self.connection())
     }
 
     /// The connection that this is about, or that carries it: both sides' addresses
