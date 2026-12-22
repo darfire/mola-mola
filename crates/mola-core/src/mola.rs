@@ -2,6 +2,7 @@
 //! decide how much work each packet takes.
 
 use std::borrow::Cow;
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -104,6 +105,8 @@ pub(crate) struct Live<S> {
     tracker: Tracker,
     /// Scratch space, kept to avoid allocating per packet.
     steps: Vec<Step>,
+    /// The layers that the labels of each tap's filter name in this packet.
+    marks: Vec<Mark>,
     /// What the events of those steps are about, within their layer.
     events: Vec<(EventId, Range<usize>)>,
     selectors: Vec<Selector>,
@@ -634,6 +637,7 @@ impl<S> Live<S> {
             ),
             tracker,
             steps: Vec::new(),
+            marks: Vec::new(),
             events: Vec::new(),
             selectors: Vec::new(),
             keys: Vec::new(),
@@ -673,6 +677,7 @@ impl<S> Live<S> {
                     connection: Link::None,
                     path: Path::NOWHERE,
                     choice: None,
+                    marks: Marks::NONE,
                 };
                 callback.call(&mut self.state, &mut notice);
             }
@@ -695,6 +700,7 @@ impl<S> Live<S> {
             self.state.active = accepted;
         }
         self.steps.clear();
+        self.marks.clear();
         self.events.clear();
         // Made anew for each packet, but cheap: references, numbers and flags on the stack.
         // Only `setup` stays the same for the whole run. Whatever takes memory is in `Live`
@@ -987,7 +993,8 @@ impl<S> Walk<'_, S> {
             if !self.matched {
                 let own = &keys.0[own_keys..];
                 let read = |id: FieldId| layer_value(id, layer_data, own);
-                live.matching.advance(plan.graphs(), protocol, &read);
+                let tag = plan.labels.then_some(live.steps.len());
+                live.matching.advance(plan.graphs(), protocol, &read, tag);
                 if !self.settle(false, buffer, keys) {
                     return;
                 }
@@ -1207,6 +1214,21 @@ impl<S> Walk<'_, S> {
                 self.pending &= !bit;
                 if passed {
                     self.accepted |= bit;
+                    if self.setup.plan.labels {
+                        let live = &mut *self.live;
+                        let from = live.marks.len();
+                        let marks = &mut live.marks;
+                        let graphs = self.setup.plan.graphs();
+                        live.matching
+                            .labels_in(graphs, range.clone(), |label, step| {
+                                marks.push(Mark {
+                                    bit: *bit,
+                                    label,
+                                    step,
+                                });
+                            });
+                        marks[from..].reverse();
+                    }
                 }
             }
         }
@@ -1271,6 +1293,8 @@ impl<S> Walk<'_, S> {
             return;
         };
         if !callbacks.is_empty() {
+            let marks = (&live.marks[..], &live.steps[..], &live.tracker);
+            let marks = MarksOf::new(marks, buffer, &self.setup.registry);
             let mut notice = Notice {
                 packet: self.packet.number,
                 timestamp: self.packet.timestamp,
@@ -1279,6 +1303,7 @@ impl<S> Walk<'_, S> {
                 connection: Link::within(&live.tracker, &self.within),
                 path: Path::NOWHERE,
                 choice: None,
+                marks: Marks(marks.as_ref()),
             };
             for callback in callbacks {
                 callback.call(&mut live.state, &mut notice);
@@ -1304,6 +1329,9 @@ impl<S> Walk<'_, S> {
         let wanted = &setup.layer_callbacks[place.entry];
         if !wanted.is_empty() {
             let mut notice = layer(entry, buffer, *place, *error, self.packet);
+            let marks = (&live.marks[..], &live.steps[..], &live.tracker);
+            let marks = MarksOf::new(marks, buffer, &setup.registry);
+            notice.marks = Marks(marks.as_ref());
             // Its own connection, if it is to have one, is not known yet.
             if track.is_none() {
                 notice.connection = Link::within(&live.tracker, &self.within);
@@ -1336,6 +1364,8 @@ impl<S> Walk<'_, S> {
             return;
         }
         live.state.active = inside;
+        let marks = (&live.marks[..], &live.steps[..], &live.tracker);
+        let marks = MarksOf::new(marks, buffer, &setup.registry);
         for (id, range) in &live.events[events.clone()] {
             let Notice {
                 packet,
@@ -1358,6 +1388,7 @@ impl<S> Walk<'_, S> {
                 connection: Link::within(&live.tracker, &self.within),
                 path: Path::NOWHERE,
                 choice: None,
+                marks: Marks(marks.as_ref()),
             };
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
                 callback.call(&mut live.state, &mut notice);
@@ -1377,6 +1408,8 @@ impl<S> Walk<'_, S> {
             return;
         }
         let live = &mut *self.live;
+        let marks = (&live.marks[..], &live.steps[..], &live.tracker);
+        let marks = MarksOf::new(marks, buffer, &self.setup.registry);
         let mut event = PacketEvent {
             packet: self.packet,
             registry: &self.setup.registry,
@@ -1385,6 +1418,7 @@ impl<S> Walk<'_, S> {
             selectors: &mut live.selectors,
             keys: &mut live.keys,
             connection: Link::within(&live.tracker, &self.within),
+            marks: Marks(marks.as_ref()),
         };
         // About the packet, so for every tap that took it.
         live.state.active = self.accepted;
@@ -1516,6 +1550,108 @@ fn layer<'a>(
         connection: Link::None,
         path: Path::NOWHERE,
         choice: None,
+        marks: Marks::NONE,
+    }
+}
+
+fn layer_of<'a>(
+    entry: &'a Entry,
+    buffer: &Buffer<'a>,
+    place: Place,
+    error: Option<DissectError>,
+) -> Layer<'a> {
+    let buffer = buffer.at(place.depth);
+    Layer {
+        protocol: entry.protocol,
+        offset: place.offset,
+        len: place.len,
+        error,
+        source: FieldSource::Dissector {
+            dissector: &*entry.dissector,
+            data: &buffer.data[place.offset..place.offset + place.len],
+        },
+    }
+}
+
+/// A labelled node of a tap's filter, and the step of the layer that took it.
+#[derive(Debug, Clone, Copy)]
+struct Mark {
+    bit: u64,
+    label: &'static str,
+    step: usize,
+}
+
+/// What callbacks can ask about the layers that the labels of their filter name.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Marks<'a>(Option<&'a MarksOf<'a>>);
+
+impl fmt::Debug for Marks<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.labels()).finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MarksOf<'a> {
+    marks: &'a [Mark],
+    steps: &'a [Step],
+    buffer: &'a Buffer<'a>,
+    entries: &'a [Entry],
+    asks: &'a Asks,
+}
+
+impl<'a> MarksOf<'a> {
+    /// Kept by whoever makes the events, which point to it, so that those stay small.
+    fn new(
+        (marks, steps, tracker): (&'a [Mark], &'a [Step], &'a Tracker),
+        buffer: &'a Buffer<'a>,
+        registry: &'a Registry,
+    ) -> Option<Self> {
+        (!marks.is_empty()).then_some(MarksOf {
+            marks,
+            steps,
+            buffer,
+            entries: registry.entries(),
+            asks: tracker.asks(),
+        })
+    }
+}
+
+impl<'a> Marks<'a> {
+    pub(crate) const NONE: Self = Self(None);
+
+    /// Where the calling tap's callbacks are told who they are.
+    pub(crate) fn asks(&self) -> Option<&'a Asks> {
+        self.0.map(|of| of.asks)
+    }
+
+    /// The marks of the tap whose callback runs.
+    fn own(self) -> impl Iterator<Item = &'a Mark> {
+        let current = self.0.map_or(0, |of| of.asks.current.get());
+        let marks = self.0.map_or(&[][..], |of| of.marks);
+        marks.iter().filter(move |mark| mark.bit == current)
+    }
+
+    pub(crate) fn labels(self) -> impl Iterator<Item = &'static str> {
+        let first = move |(at, mark): (usize, &'a Mark)| {
+            let earlier = self.own().take(at).any(|other| other.label == mark.label);
+            (!earlier).then_some(mark.label)
+        };
+        self.own().enumerate().filter_map(first)
+    }
+
+    pub(crate) fn layer(self, label: &str) -> Option<Layer<'a>> {
+        let of = self.0?;
+        let mark = self.own().filter(|mark| mark.label == label).last()?;
+        let Step::Layer { place, error, .. } = &of.steps[mark.step] else {
+            return None;
+        };
+        Some(layer_of(
+            &of.entries[place.entry],
+            of.buffer,
+            *place,
+            *error,
+        ))
     }
 }
 
@@ -1614,6 +1750,7 @@ impl<'a> Source<'a> {
             connection: Link::Known(connection),
             path: Path::connection(connection.protocol()),
             choice: None,
+            marks: Marks::NONE,
         }
     }
 }
@@ -1884,6 +2021,7 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                         connection: Link::Known(of),
                         path,
                         choice: Some(choice),
+                        marks: Marks::NONE,
                     },
                 );
             }
@@ -1917,6 +2055,7 @@ fn discarded<S>(
             connection: Link::None,
             path: Path::NOWHERE,
             choice: None,
+            marks: Marks::NONE,
         };
         callback.call(state, &mut notice);
     }
@@ -1943,11 +2082,30 @@ pub struct PacketEvent<'a> {
     selectors: &'a mut Vec<Selector>,
     keys: &'a mut Vec<Vec<Key<'static>>>,
     connection: Link<'a>,
+    marks: Marks<'a>,
 }
 
 impl Asking for PacketEvent<'_> {
     fn asks(&self) -> Option<&Asks> {
-        self.connection.asks()
+        self.connection.asks().or(self.marks.asks())
+    }
+}
+
+impl<'a> PacketEvent<'a> {
+    /// The labels that the calling tap's filter gave the packet's layers; see
+    /// [`Notice::labels`].
+    pub fn labels(&self) -> impl Iterator<Item = &'static str> + 'a {
+        self.marks.labels()
+    }
+
+    /// The layer that matched the node with this label; see [`Notice::layer_at`].
+    pub fn layer_at(&self, label: &str) -> Option<Layer<'a>> {
+        self.marks.layer(label)
+    }
+
+    /// A value of that layer; see [`Notice::value_at`].
+    pub fn value_at(&self, label: &str, field: FieldId) -> Option<Value<'a>> {
+        self.marks.layer(label)?.lasting_value(field)
     }
 }
 

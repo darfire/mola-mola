@@ -43,6 +43,8 @@ pub struct Graph {
     /// node, and whether that is the end.
     start: u64,
     after: Vec<u64>,
+    /// The nodes that have a label.
+    labelled: u64,
 }
 
 /// One node of a graph: a protocol, what its layer must hold, and how often it may come.
@@ -120,6 +122,7 @@ impl Graph {
             roots: 0,
             start: DONE,
             after: Vec::new(),
+            labelled: 0,
         }
     }
 
@@ -201,6 +204,11 @@ impl Graph {
     /// Where the graph can be before the first layer and after each node.
     fn work_out(&mut self) {
         let last = self.last();
+        let nodes = self.nodes.iter().enumerate();
+        self.labelled = nodes.fold(0, |set, (at, node)| match node.label {
+            Some(_) => set | 1 << at,
+            None => set,
+        });
         self.start = self.next(self.roots, false, last);
         self.after = (0..self.nodes.len())
             .map(|at| {
@@ -304,23 +312,30 @@ impl Graph {
     }
 
     /// Where the graph can be after this layer.
+    /// Where the graph can be after this layer, and the nodes that took it.
     fn advance<'v>(
         &self,
         positions: u64,
         protocol: ProtocolId,
         read: &dyn Fn(FieldId) -> Option<Value<'v>>,
-    ) -> u64 {
+    ) -> (u64, u64) {
         // Only fields of the layer's own protocol are there.
         let own = |id: FieldId| id.is_of(protocol).then(|| read(id)).flatten();
         // Done, and more layers may follow: it stays done.
-        let mut next = positions & DONE;
+        let (mut next, mut took) = (positions & DONE, 0);
         for at in bits(positions & !(DONE | DONE_ENDED)) {
             let node = &self.nodes[at];
             if node.protocol == protocol && node.tests.iter().all(|t| t.holds(&own)) {
                 next |= self.after[at];
+                took |= 1 << at;
             }
         }
-        next
+        (next, took)
+    }
+
+    /// Whether any node has a label.
+    pub(crate) fn has_labels(&self) -> bool {
+        self.labelled != 0
     }
 
     /// Whether a layer of this protocol can come next.
@@ -450,6 +465,10 @@ fn bits(mut set: u64) -> impl Iterator<Item = usize> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Matching {
     positions: Vec<u64>,
+    /// With labels: for each layer so far, the nodes of each graph that took it, and
+    /// what the caller calls that layer.
+    trail: Vec<u64>,
+    tags: Vec<usize>,
 }
 
 impl Matching {
@@ -458,18 +477,74 @@ impl Matching {
         self.positions.clear();
         self.positions
             .extend(graphs.iter().map(|graph| graph.start));
+        self.trail.clear();
+        self.tags.clear();
     }
 
-    /// Takes one more layer into account.
+    /// Takes one more layer into account. With a `tag`, notes which nodes took it, to
+    /// tell later which layer has which label.
     pub(crate) fn advance<'v>(
         &mut self,
         graphs: &[Graph],
         protocol: ProtocolId,
         read: &dyn Fn(FieldId) -> Option<Value<'v>>,
+        tag: Option<usize>,
     ) {
         for (positions, graph) in self.positions.iter_mut().zip(graphs) {
+            let mut took = 0;
             if *positions != 0 {
-                *positions = graph.advance(*positions, protocol, read);
+                (*positions, took) = graph.advance(*positions, protocol, read);
+            }
+            if tag.is_some() {
+                self.trail.push(took);
+            }
+        }
+        self.tags.extend(tag);
+    }
+
+    /// The labels on the path that each graph in `range` took, if it matched, with the
+    /// tags of their layers, innermost first. Only the path counts: a node that took a
+    /// layer on a way that went nowhere does not. A path ends as late as it can, so that
+    /// it names as many layers as it can.
+    pub(crate) fn labels_in(
+        &self,
+        graphs: &[Graph],
+        range: Range<usize>,
+        mut found: impl FnMut(&'static str, usize),
+    ) {
+        let (count, layers) = (graphs.len(), self.tags.len());
+        for (index, graph) in graphs.iter().enumerate().take(range.end).skip(range.start) {
+            if graph.labelled == 0 {
+                continue;
+            }
+            let took = |layer: usize| self.trail[layer * count + index];
+            let after = |layer: usize, wanted: u64| {
+                bits(took(layer)).fold(0, |on, at| match graph.after[at] & wanted {
+                    0 => on,
+                    _ => on | 1 << at,
+                })
+            };
+            // The last layer that a path can end at; an end that lets nothing follow,
+            // only at the last one.
+            let end = (0..layers).rev().find_map(|layer| {
+                let ends = if layer + 1 == layers {
+                    DONE | DONE_ENDED
+                } else {
+                    DONE
+                };
+                let on = after(layer, ends);
+                (on != 0).then_some((layer, on))
+            });
+            let Some((end, mut on)) = end else {
+                continue;
+            };
+            for layer in (0..=end).rev() {
+                if layer < end {
+                    on = after(layer, on);
+                }
+                for at in bits(on & graph.labelled) {
+                    found(graph.nodes[at].label.unwrap_or_default(), self.tags[layer]);
+                }
             }
         }
     }
@@ -551,7 +626,7 @@ mod tests {
                 let value = values.iter().find(|(f, _)| *f == id);
                 value.map(|(_, v)| Value::Unsigned(*v))
             };
-            matching.advance(graphs, *protocol, &read);
+            matching.advance(graphs, *protocol, &read, None);
             decisions.push(matching.decided(graphs));
         }
         (decisions, matching.finish(graphs))
@@ -863,6 +938,64 @@ mod tests {
         assert_eq!(walk(&[ended], &longer), after);
         // Every packet matches an empty graph.
         assert_eq!(walk(&[Graph::new()], PLAIN).0, [Some(true); 3]);
+    }
+
+    /// The labels of each graph's path, with the index of their layer, outermost first.
+    fn labels(graphs: &[Graph], protocols: &[ProtocolId]) -> Vec<(&'static str, usize)> {
+        let mut matching = Matching::default();
+        matching.start(graphs);
+        for (at, protocol) in protocols.iter().enumerate() {
+            matching.advance(graphs, *protocol, &|_| None, Some(at));
+        }
+        let mut found = Vec::new();
+        matching.labels_in(graphs, 0..graphs.len(), |label, at| found.push((label, at)));
+        found.reverse();
+        found
+    }
+
+    #[test]
+    fn labels_on_the_path_taken() {
+        let tagged = graph(|g| {
+            let eth = g.start(ETH).label("eth").id();
+            let vlan = g.at(eth).repeat(VLAN).label("vlan").id();
+            g.at(vlan).then(IPV4).label("v4").then(UDP);
+            g.at(eth)
+                .then(IPV4)
+                .label("plain v4")
+                .then(TCP)
+                .label("tcp");
+        });
+        // Every VLAN tag takes the label; the dead branch gives none.
+        let found = labels(std::slice::from_ref(&tagged), &[ETH, VLAN, VLAN, IPV4, UDP]);
+        let all = [("eth", 0), ("vlan", 1), ("vlan", 2), ("v4", 3)];
+        assert_eq!(found, all);
+        let plain = [("eth", 0), ("plain v4", 1), ("tcp", 2)];
+        assert_eq!(
+            labels(std::slice::from_ref(&tagged), &[ETH, IPV4, TCP, DNS]),
+            plain
+        );
+        // Repeated nodes may take no layer at all.
+        let untagged = labels(std::slice::from_ref(&tagged), &[ETH, IPV4, UDP]);
+        assert_eq!(untagged, [("eth", 0), ("v4", 1)]);
+        // No match, no labels.
+        assert_eq!(labels(std::slice::from_ref(&tagged), &[ETH, IPV6]), []);
+        // Each graph its own, and the path that ends last.
+        let open = graph(|g| {
+            let ip = g.start(IPV4).label("ip").id();
+            g.at(ip).maybe(UDP).label("udp");
+        });
+        let both = labels(&[open.clone(), tagged], &[IPV4, UDP]);
+        assert_eq!(both, [("ip", 0), ("udp", 1)]);
+        assert_eq!(labels(&[open], &[IPV4, TCP]), [("ip", 0)]);
+        // An end counts only at the last layer.
+        let ended = graph(|g| {
+            g.start(IPV4).label("ip").then(UDP).label("udp").end();
+        });
+        assert_eq!(
+            labels(std::slice::from_ref(&ended), &[IPV4, UDP]),
+            [("ip", 0), ("udp", 1)]
+        );
+        assert_eq!(labels(&[ended], &[IPV4, UDP, DNS]), []);
     }
 
     #[test]

@@ -69,6 +69,8 @@ type Set = Box<[bool]>;
 pub(crate) struct Plan {
     /// The filter's graphs, if there is a filter.
     graphs: Option<Box<[Graph]>>,
+    /// Whether a graph has labels, so that the layers they name are noted.
+    pub labels: bool,
     /// Whether an event can happen after each protocol, however far in.
     wanted_after: Set,
     /// The same, or at that protocol itself.
@@ -205,6 +207,7 @@ impl Plan {
         }
         Ok(Self {
             graphs: filter.map(Into::into),
+            labels: filter.is_some_and(|graphs| graphs.iter().any(Graph::has_labels)),
             wanted_after,
             wanted_from,
             track,

@@ -12,6 +12,7 @@ use crate::connection::{Connection, Link, Stream};
 use crate::connections::Id;
 
 use crate::keys::Key;
+use crate::mola::Marks;
 use crate::panics;
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, FieldId, Layer, Origin,
@@ -37,9 +38,49 @@ pub struct Notice<'a, T> {
     pub(crate) connection: Link<'a>,
     pub(crate) path: Path<'a>,
     pub(crate) choice: Option<&'a Cell<Option<ReadAs>>>,
+    pub(crate) marks: Marks<'a>,
 }
 
-impl<T> Notice<'_, T> {
+impl<'a, T> Notice<'a, T> {
+    /// The [labels](crate::NodeMut::label) that the calling tap's filter gave the
+    /// packet's layers, outermost first, each once: those of the nodes on the way that
+    /// the packet took through the filter's graph. With several ways, the one that ends
+    /// last counts.
+    ///
+    /// None without a filter or labels, nor yet for the events of connections and of
+    /// what they carry.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(registry: Registry, filter: Graph, ip: ProtocolId) -> Builder<Vec<String>> {
+    /// Mola::new(registry).filter([filter]).on(OnLayer::new(ip), |log: &mut Vec<String>, layer| {
+    ///     let labels: Vec<_> = layer.labels().collect();
+    ///     log.push(labels.join(" "));
+    /// })
+    /// # }
+    /// ```
+    pub fn labels(&self) -> impl Iterator<Item = &'static str> + 'a {
+        self.marks.labels()
+    }
+
+    /// The layer that matched the node with this label in the calling tap's filter; the
+    /// innermost, if several did, as repeated ones can.
+    pub fn layer_at(&self, label: &str) -> Option<Layer<'a>> {
+        self.marks.layer(label)
+    }
+
+    /// A value of that layer, such as the address of the inner IP in a tunnel:
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(notice: &Notice<'_, ()>, src: FieldId) {
+    /// let inner = notice.value_at("inner", src);
+    /// # }
+    /// ```
+    pub fn value_at(&self, label: &str, field: FieldId) -> Option<Value<'a>> {
+        self.marks.layer(label)?.lasting_value(field)
+    }
+
     /// The connection that this is about, or that carries it: both sides' addresses
     /// and ports, and what was counted so far. `None` if
     /// [`connection_id`](Self::connection_id) is.
@@ -202,7 +243,7 @@ type Function<S, E> =
 pub struct Asks {
     /// The bit of the tap whose callback runs now: the application's own,
     /// unless a callback of another tap runs.
-    current: Cell<u64>,
+    pub(crate) current: Cell<u64>,
     /// Connections, or streams in them, that taps are done with, since the engine
     /// last looked.
     skips: RefCell<Vec<Asked>>,
@@ -272,7 +313,7 @@ pub trait Asking {
 
 impl<T> Asking for Notice<'_, T> {
     fn asks(&self) -> Option<&Asks> {
-        self.connection.asks()
+        self.connection.asks().or(self.marks.asks())
     }
 }
 

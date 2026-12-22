@@ -693,7 +693,7 @@ impl Only {
                 layer.get(position.clone())?;
                 Some((id.decoder())(layer, position))
             };
-            matching.advance(graphs, *protocol, &read);
+            matching.advance(graphs, *protocol, &read, None);
             if let Some(decided) = matching.decided(graphs) {
                 return Some(decided);
             }
@@ -1722,7 +1722,7 @@ impl<'r, H> Distributor<'r, H> {
             if passes.is_none() {
                 let own = &keys.0[own_keys..];
                 let read = |id: FieldId| layer_value(id, layer_data, own);
-                self.matching.advance(graphs, protocol, &read);
+                self.matching.advance(graphs, protocol, &read, None);
                 passes = self.matching.decided(graphs);
             }
             if !self.custom.is_empty() {

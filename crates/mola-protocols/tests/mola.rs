@@ -812,3 +812,91 @@ fn ends_reach_the_taps_that_saw_the_connection() {
     assert_eq!(ends(mola.state_of(elsewhere)), (0, 0));
     assert_eq!(ends(mola.state_of(all)), (1, 6));
 }
+
+/// TCP to port 443 inside VXLAN, then the same without the tunnel. The inner IP has
+/// other addresses than the outer one.
+fn tunneled_and_not() -> [Vec<u8>; 2] {
+    let mut inner = ipv4(6, 1, 0, &tcp(50000, 443, 0, 0x10, b""));
+    inner[12..20].copy_from_slice(&[192, 168, 0, 3, 192, 168, 0, 4]);
+    let mut tunneled = vec![8, 0, 0, 0, 0, 0, 7, 0];
+    tunneled.extend(ethernet(0x0800, &inner));
+    let plain = over_ip(6, &tcp(50000, 443, 0, 0x10, b""));
+    [over_ip(17, &udp(9999, 4789, &tunneled)), plain]
+}
+
+/// A tap that notes, for each TCP layer, the labels and what they name.
+fn labelled(graph: Graph) -> Tap<Vec<String>> {
+    Tap::new(Vec::new())
+        .filter([graph])
+        .on(tcp::LAYER, |log: &mut Vec<String>, layer| {
+            let labels: Vec<_> = layer.labels().collect();
+            let src = |label| layer.value_at(label, ipv4::SRC).map(|v| v.to_string());
+            let named = layer.layer_at("tcp").map(|named| named.protocol.name());
+            let (outer, inner) = (src("outer"), src("inner"));
+            log.push(format!(
+                "{} {outer:?} {inner:?} {named:?}",
+                labels.join(",")
+            ));
+        })
+}
+
+#[test]
+fn labels_name_the_layers_of_the_way_taken() {
+    // TCP to port 443, inside VXLAN or not.
+    let graph = Graph::build(|g| {
+        let outer = g
+            .start(ethernet::ETHERNET)
+            .then(ipv4::IPV4)
+            .label("outer")
+            .id();
+        let tcp = g
+            .at(outer)
+            .then(tcp::TCP)
+            .test(tcp::port(443))
+            .label("tcp")
+            .id();
+        let udp = g.at(outer).then(udp::UDP).with(udp::DST_PORT, 4789u16);
+        let inner = udp
+            .then(vxlan::VXLAN)
+            .then(ethernet::ETHERNET)
+            .then(ipv4::IPV4);
+        inner.label("inner").link(tcp);
+    });
+    // Two ways that start alike: only the one taken counts.
+    let alike = Graph::build(|g| {
+        let ethernet = g.start(ethernet::ETHERNET).id();
+        g.at(ethernet)
+            .then(ipv4::IPV4)
+            .label("udp ip")
+            .then(udp::UDP);
+        g.at(ethernet)
+            .then(ipv4::IPV4)
+            .label("tcp ip")
+            .then(tcp::TCP);
+    });
+    let (builder, tunnels) = Mola::new(registry()).tap(labelled(graph));
+    let (builder, alike) = builder.tap(labelled(alike));
+    let (builder, plain) = builder.tap(labelled(path(TCP, [])));
+    let mut mola = builder
+        .filter([path(IP, [])])
+        .on(PACKET, |labels: &mut Vec<usize>, event| {
+            labels.push(event.labels().count())
+        })
+        .build(Vec::new())
+        .unwrap();
+    run(&mut mola, &tunneled_and_not());
+    let outer = Some("10.0.0.1".to_string());
+    let inner = Some("192.168.0.3".to_string());
+    assert_eq!(
+        mola.state_of(tunnels),
+        &[
+            format!("outer,inner,tcp {outer:?} {inner:?} Some(\"tcp\")"),
+            format!("outer,tcp {outer:?} None Some(\"tcp\")"),
+        ]
+    );
+    // The tunnel is UDP over IPv4 too.
+    let alike_found = ["udp ip None None None", "tcp ip None None None"];
+    assert_eq!(mola.state_of(alike), &alike_found);
+    assert_eq!(mola.state_of(plain), &[" None None None"]);
+    assert_eq!(mola.finish(), [0, 0], "no labels of its own");
+}

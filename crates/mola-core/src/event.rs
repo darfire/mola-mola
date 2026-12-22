@@ -313,7 +313,7 @@ pub(crate) enum FieldSource<'a> {
     Owned(Vec<Field<'static>>),
 }
 
-impl Layer<'_> {
+impl<'a> Layer<'a> {
     /// Passes each field to `visit`: first those with a fixed position, then the
     /// others. Allocates nothing.
     pub fn visit_fields<'s>(&'s self, mut visit: impl FnMut(Field<'s>)) {
@@ -386,6 +386,29 @@ impl Layer<'_> {
     /// The value of the first field with this identity.
     pub fn value(&self, id: FieldId) -> Option<Value<'_>> {
         self.field(id).map(Field::into_value)
+    }
+
+    /// The same, borrowed from the bytes that the layer is in rather than from the
+    /// layer, so that it outlasts it.
+    pub(crate) fn lasting_value(&self, id: FieldId) -> Option<Value<'a>> {
+        let FieldSource::Dissector { data, .. } = &self.source else {
+            return self.value(id).map(Value::into_owned);
+        };
+        let data: &'a [u8] = data;
+        if !id.is_of(self.protocol) {
+            return None;
+        }
+        if id.position().is_some() {
+            return self.fixed(&id, data).map(Field::into_value);
+        }
+        let mut found = None;
+        self.search(|candidate, range| {
+            if *candidate == id {
+                found = Field::encoded(*candidate, data, self.offset, range);
+            }
+            found.is_some()
+        });
+        found.map(Field::into_value)
     }
 
     /// A field with a fixed position, if it has one and fits.
