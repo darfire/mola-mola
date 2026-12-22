@@ -92,24 +92,27 @@ pub fn distribution_keys() -> Vec<DistributionKey> {
     use sll::v2::SLL2;
     use vlan::VLAN;
     let mut keys = Vec::new();
-    let links: [&[ProtocolId]; 5] = [&[ETHERNET], &[ETHERNET, VLAN], &[], &[SLL], &[SLL2]];
+    let links = [
+        Some(
+            DistributionKey::stack()
+                .start(ETHERNET)
+                .unkeyed()
+                .maybe(VLAN)
+                .unkeyed(),
+        ),
+        None,
+        Some(DistributionKey::stack().start(SLL).unkeyed()),
+        Some(DistributionKey::stack().start(SLL2).unkeyed()),
+    ];
     for link in links {
-        for (ip, src, dst) in [
-            (ipv4::IPV4, ipv4::SRC, ipv4::DST),
-            (ipv6::IPV6, ipv6::SRC, ipv6::DST),
-        ] {
-            let base: Vec<ProtocolId> = link.iter().copied().chain([ip]).collect();
-            for (transport, src_port, dst_port) in [
-                (tcp::TCP, tcp::SRC_PORT, tcp::DST_PORT),
-                (udp::UDP, udp::SRC_PORT, udp::DST_PORT),
-            ] {
-                let stack = base.iter().copied().chain([transport]);
-                let key = DistributionKey::stack(stack)
-                    .pair(-2, src, dst)
-                    .pair(-1, src_port, dst_port);
-                keys.push(key.into());
-            }
-            keys.push(DistributionKey::stack(base).pair(-1, src, dst).into());
+        for ip in [ipv4::IPV4, ipv6::IPV6] {
+            let base = match &link {
+                Some(link) => link.clone().then(ip),
+                None => DistributionKey::stack().start(ip),
+            };
+            keys.push(base.clone().then(tcp::TCP).into());
+            keys.push(base.clone().then(udp::UDP).into());
+            keys.push(base.into());
         }
     }
     keys.push(

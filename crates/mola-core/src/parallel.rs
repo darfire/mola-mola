@@ -30,8 +30,9 @@ use crate::{
 /// Built from [keys](crate::PacketDissector::keys), so that the packets of one
 /// connection agree. There are three kinds:
 ///
-/// - [`DistributionKey::stack`]: fields of a fixed protocol stack, read at fixed
-///   offsets when the headers have their usual shape. The fastest.
+/// - [`DistributionKey::stack`]: the keys of the layers of a stack of protocols,
+///   some of them optional, read at fixed offsets when the headers have their usual
+///   shape. The fastest.
 /// - [`DistributionKey::new`]: fields wherever the packet has them, found by walking
 ///   its layers.
 /// - [`DistributionKey::custom`]: a function that sees each layer.
@@ -158,23 +159,25 @@ impl DistributionKey {
         Self::default()
     }
 
-    /// A key for packets that have exactly this stack of protocols, outermost
-    /// first. It compiles to checks and reads at fixed offsets, for headers of
-    /// their usual shape; packets with other shapes, such as IPv4 with options,
-    /// or fragments, are walked layer by layer instead, with the same result.
+    /// A key for packets of a stack of protocols, outermost first, made one layer
+    /// after the other: `DistributionKey::stack().start(ETHERNET).unkeyed().maybe(VLAN)`
+    /// `.unkeyed().then(IPV4).then(TCP)`. Each layer adds its
+    /// [keys](crate::PacketDissector::keys), such as addresses and ports, unless it is
+    /// [unkeyed](StackKey::unkeyed), those that swap between the two directions of a
+    /// conversation in one order, so that both go to the same worker. More layers may
+    /// follow the stack's last one.
     ///
-    /// Every protocol but the last needs a [`Layout`](crate::Layout).
+    /// It compiles to masks over the packet's first bytes, for headers of their usual
+    /// shape; packets with other shapes, such as IPv4 with options, or fragments, are
+    /// walked layer by layer instead, with the same result. Every protocol but the
+    /// last needs a [`Layout`](crate::Layout), and keys at fixed positions.
     ///
     /// Fixed offsets check the layout, not everything a dissector checks: a
     /// packet that a dissector would reject as malformed, such as an IPv4
     /// total length shorter than its header, may go to a different worker
     /// than the walk would choose. Well-formed packets go to the same one.
-    pub fn stack(protocols: impl IntoIterator<Item = ProtocolId>) -> StackKey {
-        StackKey {
-            protocols: protocols.into_iter().collect(),
-            checks: Vec::new(),
-            parts: Vec::new(),
-        }
+    pub fn stack() -> StackKey {
+        StackKey::default()
     }
 
     /// Adds a field.
@@ -219,13 +222,8 @@ impl DistributionKey {
 
     /// The fields the key reads, which must be keys.
     fn ids(&self) -> impl Iterator<Item = FieldId> + '_ {
-        let parts = self.parts.iter();
-        let stacked = self
-            .stack
+        self.parts
             .iter()
-            .flat_map(|s| s.parts.iter().map(|(_, p)| p));
-        parts
-            .chain(stacked)
             .flat_map(|part| match *part {
                 Part::One(id) => [Some(id), None],
                 Part::Pair(a, b) => [Some(a), Some(b)],
@@ -246,37 +244,112 @@ impl fmt::Debug for DistributionKey {
     }
 }
 
-/// A distribution key for one stack of protocols, made by [`DistributionKey::stack`].
-///
-/// Protocols are named by their position in the stack, from 0; negative
-/// positions count from the end, so -1 is the last.
-#[derive(Debug, Clone)]
+/// A distribution key for packets of one stack of protocols, made by
+/// [`DistributionKey::stack`]: each layer, outermost first, and whether it is part of
+/// the key.
+#[derive(Debug, Clone, Default)]
 pub struct StackKey {
-    protocols: Vec<ProtocolId>,
-    checks: Vec<(isize, FieldId, u64)>,
-    parts: Vec<(isize, Part)>,
+    layers: Vec<StackLayer>,
 }
 
+#[derive(Debug, Clone)]
+struct StackLayer {
+    protocol: ProtocolId,
+    optional: bool,
+    keyed: bool,
+    checks: Vec<(FieldId, Value<'static>)>,
+}
+
+/// Most stacks that one stack key stands for, with and without its optional layers.
+const MAX_STACKS: usize = 64;
+
 impl StackKey {
-    /// Requires a field of the protocol at `position` to have this value.
-    /// Flags count as 0 or 1. Needed after a protocol whose header does not
-    /// say what follows, such as UDP before VXLAN.
-    pub fn check(mut self, position: isize, id: FieldId, value: u64) -> Self {
-        self.checks.push((position, id, value));
+    /// The first layer.
+    ///
+    /// # Panics
+    ///
+    /// If the stack has a layer already.
+    pub fn start(self, protocol: ProtocolId) -> Self {
+        assert!(self.layers.is_empty(), "a stack starts once");
+        self.then(protocol)
+    }
+
+    /// A layer of this protocol next.
+    pub fn then(self, protocol: ProtocolId) -> Self {
+        self.add(protocol, false)
+    }
+
+    /// A layer of this protocol next, or none, such as a VLAN tag. The key stands for
+    /// both stacks, the one with the layer first.
+    pub fn maybe(self, protocol: ProtocolId) -> Self {
+        self.add(protocol, true)
+    }
+
+    fn add(mut self, protocol: ProtocolId, optional: bool) -> Self {
+        self.layers.push(StackLayer {
+            protocol,
+            optional,
+            keyed: true,
+            checks: Vec::new(),
+        });
         self
     }
 
-    /// Adds a field of the protocol at `position`.
-    pub fn field(mut self, position: isize, id: FieldId) -> Self {
-        self.parts.push((position, Part::One(id)));
+    /// Leaves the last layer's keys out, such as MAC addresses, which differ from one
+    /// capture point to the other.
+    ///
+    /// # Panics
+    ///
+    /// If there is no layer yet.
+    pub fn unkeyed(mut self) -> Self {
+        self.last().keyed = false;
         self
     }
 
-    /// Adds two fields of the protocol at `position` that swap between the
-    /// directions of a conversation.
-    pub fn pair(mut self, position: isize, a: FieldId, b: FieldId) -> Self {
-        self.parts.push((position, Part::Pair(a, b)));
+    /// The last layer must have this value in a field at a fixed position. Needed
+    /// after a protocol whose header does not say what follows, such as UDP before
+    /// VXLAN. Flags count as 0 or 1.
+    ///
+    /// # Panics
+    ///
+    /// If there is no layer yet.
+    pub fn with(mut self, field: FieldId, value: impl Into<Value<'static>>) -> Self {
+        self.last().checks.push((field, value.into()));
         self
+    }
+
+    fn last(&mut self) -> &mut StackLayer {
+        self.layers.last_mut().expect("a stack starts with a layer")
+    }
+
+    /// Each stack that the key stands for, with and without each optional layer, in
+    /// that order.
+    fn expand(&self) -> Vec<Vec<&StackLayer>> {
+        let mut stacks = vec![Vec::new()];
+        for layer in &self.layers {
+            stacks = stacks
+                .into_iter()
+                .flat_map(|stack: Vec<&StackLayer>| {
+                    let mut with = stack.clone();
+                    with.push(layer);
+                    if layer.optional {
+                        vec![with, stack]
+                    } else {
+                        vec![with]
+                    }
+                })
+                .collect();
+        }
+        stacks.retain(|stack| !stack.is_empty());
+        assert!(
+            !stacks.is_empty(),
+            "a distribution key stack needs a protocol"
+        );
+        assert!(
+            stacks.len() <= MAX_STACKS,
+            "a distribution key stack stands for more than {MAX_STACKS} stacks"
+        );
+        stacks
     }
 }
 
@@ -289,48 +362,177 @@ impl From<StackKey> for DistributionKey {
     }
 }
 
-/// A stack key, compiled against a registry.
+/// One stack of a stack key, compiled against a registry: masks over the first bytes
+/// of a packet.
 #[derive(Debug, Clone)]
 struct Program {
     link_types: Vec<LinkType>,
-    /// The shortest packet the checks and reads fit in.
+    /// The shortest packet the masks and reads fit in.
     len: usize,
-    steps: Vec<Step>,
+    /// Each 8 bytes that have something to check, by where they start, big-endian:
+    /// what says which protocols these are, and what says that their headers have
+    /// their usual shape.
+    words: Vec<(usize, Word)>,
+    /// Fields that must have a value, by where their layer starts; they say which
+    /// protocols these are.
+    checks: Vec<(usize, FieldId, u64)>,
+    /// Numbers that announce a fragment, which the walk must see.
+    fragments: Vec<(Range<usize>, &'static [u64])>,
+    /// Where the first layer says what the second is, and what it says.
+    head: Option<(Range<usize>, u64)>,
+    /// Whether it is the first of its stack's programs, which differ only in the
+    /// numbers that a walk does not look at.
+    walked: bool,
     /// Absolute byte ranges of the parts, for the fast path.
     reads: Vec<(FieldId, Range<usize>, Option<Range<usize>>)>,
-    /// The same key by position in the stack, for walked packets.
+    /// The same key by layer, for walked packets.
     protocols: Vec<ProtocolId>,
     /// Where they start, for the fast path.
     starts: Vec<usize>,
-    checks: Vec<(usize, FieldId, u64)>,
+    layer_checks: Vec<(usize, FieldId, u64)>,
     parts: Vec<(usize, Part)>,
 }
 
-#[derive(Debug, Clone)]
-enum Step {
-    /// A big-endian number at these bytes is one of these.
-    Number { at: Range<usize>, any_of: Vec<u64> },
-    /// A big-endian number at these bytes, masked, has this value, or the
-    /// packet needs walking.
-    Masked {
-        at: Range<usize>,
-        mask: u64,
-        value: u64,
-    },
-    /// A big-endian number at these bytes is none of these, or the packet
-    /// needs walking.
-    NotNumber {
-        at: Range<usize>,
-        none_of: &'static [u64],
-    },
-    /// A field of the layer that starts here has this value.
-    Field {
-        id: FieldId,
-        start: usize,
-        want: u64,
-        /// Whether it says which protocol this is, rather than which shape.
-        identity: bool,
-    },
+/// The programs of the stack keys that come first, by link type and by the number
+/// that their first layer gives the second, such as an EtherType, so that a packet
+/// tries only those that can fit it, in their order. One left out would find another
+/// number at a place that the first layer's shape does not change.
+#[derive(Debug, Default)]
+struct Index {
+    links: Vec<(LinkType, Lookup)>,
+}
+
+/// The programs of one link type.
+#[derive(Debug, Default)]
+struct Lookup {
+    /// Where all of them find the number, if they do at one place.
+    at: Option<Range<usize>>,
+    by_number: Vec<(u64, Vec<(usize, usize)>)>,
+    /// All of them, for packets too short to have the number, or if they do not
+    /// find it at one place.
+    all: Vec<(usize, usize)>,
+}
+
+impl Index {
+    /// Indexes the programs of the stack keys before the first other key.
+    fn new(programs: &[Vec<Program>]) -> Self {
+        let mut index = Self::default();
+        let leading = programs.iter().take_while(|programs| !programs.is_empty());
+        for (i, programs) in leading.enumerate() {
+            for (j, program) in programs.iter().enumerate() {
+                for link in &program.link_types {
+                    let lookup = match index.links.iter().position(|(l, _)| l == link) {
+                        Some(at) => &mut index.links[at].1,
+                        None => {
+                            let at = program.head.as_ref().map(|(at, _)| at.clone());
+                            let lookup = Lookup {
+                                at,
+                                ..Lookup::default()
+                            };
+                            index.links.push((*link, lookup));
+                            &mut index.links.last_mut().expect("just pushed").1
+                        }
+                    };
+                    lookup.all.push((i, j));
+                    match &program.head {
+                        Some((at, number)) if lookup.at.as_ref() == Some(at) => {
+                            match lookup.by_number.iter_mut().find(|(n, _)| n == number) {
+                                Some((_, those)) => those.push((i, j)),
+                                None => lookup.by_number.push((*number, vec![(i, j)])),
+                            }
+                        }
+                        _ => lookup.at = None,
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// The programs that a packet can fit, in their order.
+    fn candidates(&self, link: LinkType, data: &[u8]) -> &[(usize, usize)] {
+        let Some((_, lookup)) = self.links.iter().find(|(l, _)| *l == link) else {
+            return &[];
+        };
+        let Some(at) = &lookup.at else {
+            return &lookup.all;
+        };
+        let Some(bytes) = data.get(at.clone()) else {
+            return &lookup.all;
+        };
+        let number = big_endian(bytes);
+        let found = lookup.by_number.iter().find(|(n, _)| *n == number);
+        found.map_or(&[], |(_, those)| those)
+    }
+}
+
+/// Eight bytes of a packet: a mask and a value for which protocols these are, and
+/// another for the usual shape of their headers.
+#[derive(Debug, Clone, Copy, Default)]
+struct Word {
+    protocol: (u64, u64),
+    shape: (u64, u64),
+}
+
+/// Bits that must have a value, byte by byte.
+#[derive(Debug, Clone, Default)]
+struct Bytes {
+    mask: Vec<u8>,
+    value: Vec<u8>,
+}
+
+impl Bytes {
+    /// The big-endian number at `at`, masked, must be `value`.
+    fn set(&mut self, at: Range<usize>, mask: u64, value: u64) {
+        if self.mask.len() < at.end {
+            self.mask.resize(at.end, 0);
+            self.value.resize(at.end, 0);
+        }
+        let width = at.len();
+        for (j, i) in at.enumerate() {
+            let shift = 8 * (width - 1 - j);
+            let (m, v) = (
+                (mask >> shift) as u8,
+                (value >> shift) as u8 & (mask >> shift) as u8,
+            );
+            assert!(
+                self.mask[i] & m & (self.value[i] ^ v) == 0,
+                "a distribution key stack wants two values of byte {i}"
+            );
+            self.mask[i] |= m;
+            self.value[i] |= v;
+        }
+    }
+
+    /// Byte `i`'s mask and value, none past the end.
+    fn at(&self, i: usize) -> (u8, u8) {
+        (
+            self.mask.get(i).copied().unwrap_or(0),
+            self.value.get(i).copied().unwrap_or(0),
+        )
+    }
+}
+
+/// A mask of every bit of `width` bytes.
+fn all(width: usize) -> u64 {
+    if width >= 8 {
+        u64::MAX
+    } else {
+        (1 << (8 * width)) - 1
+    }
+}
+
+/// Eight bytes from `start`, big-endian, with zeros past the end.
+fn word(data: &[u8], start: usize) -> u64 {
+    match data.get(start..start + 8) {
+        Some(bytes) => u64::from_be_bytes(bytes.try_into().expect("8 bytes")),
+        None => {
+            let mut bytes = [0; 8];
+            let rest = data.get(start..).unwrap_or_default();
+            bytes[..rest.len()].copy_from_slice(rest);
+            u64::from_be_bytes(bytes)
+        }
+    }
 }
 
 /// What the fast path found.
@@ -340,16 +542,6 @@ enum Fast {
     Other,
     /// Maybe this stack, in an unusual shape: walk the packet.
     Unsure,
-}
-
-/// Turns a position in a stack of `len` into an index.
-fn index(position: isize, len: usize) -> Option<usize> {
-    let index = if position < 0 {
-        len.checked_sub(position.unsigned_abs())?
-    } else {
-        position as usize
-    };
-    (index < len).then_some(index)
 }
 
 /// A flag or number as compared by checks.
@@ -375,24 +567,27 @@ pub(crate) fn big_endian(bytes: &[u8]) -> u64 {
 }
 
 impl Program {
-    /// Compiles a stack key. Panics with the reason if it cannot be.
-    fn compile(registry: &Registry, key: &StackKey) -> Self {
-        let protocols = &key.protocols;
-        let n = protocols.len();
-        assert!(n > 0, "a distribution key stack needs a protocol");
-        let at = |position: isize| {
-            index(position, n)
-                .unwrap_or_else(|| panic!("position {position} is outside a stack of {n}"))
-        };
-        let layouts: Vec<Option<Layout>> = protocols
+    /// Compiles each stack of a stack key. Panics with the reason if one cannot be.
+    fn compile_key(registry: &Registry, key: &StackKey) -> Vec<Self> {
+        let stacks = key.expand();
+        stacks
             .iter()
-            .map(|p| {
-                let dissector = registry
-                    .dissector(*p)
-                    .unwrap_or_else(|| panic!("`{p}` is not registered"));
-                dissector.layout()
-            })
-            .collect();
+            .flat_map(|stack| Self::compile(registry, stack))
+            .collect()
+    }
+
+    /// Compiles one stack: a program for each number that can announce each of its
+    /// layers.
+    fn compile(registry: &Registry, stack: &[&StackLayer]) -> Vec<Self> {
+        let protocols: Vec<ProtocolId> = stack.iter().map(|layer| layer.protocol).collect();
+        let n = protocols.len();
+        let dissector = |p: ProtocolId| {
+            registry
+                .dissector(p)
+                .unwrap_or_else(|| panic!("`{p}` is not registered"))
+        };
+        let layouts: Vec<Option<Layout>> =
+            protocols.iter().map(|p| dissector(*p).layout()).collect();
         let mut starts = vec![0];
         for (i, layout) in layouts[..n - 1].iter().enumerate() {
             let layout = layout
@@ -406,12 +601,6 @@ impl Program {
             "no link-layer type starts with `{}`",
             protocols[0]
         );
-        let checks: Vec<(usize, FieldId, u64)> = key
-            .checks
-            .iter()
-            .map(|&(p, id, v)| (at(p), id, v))
-            .collect();
-        let parts: Vec<(usize, Part)> = key.parts.iter().map(|&(p, part)| (at(p), part)).collect();
         let fixed = |i: usize, id: FieldId| {
             assert!(
                 id.is_of(protocols[i]),
@@ -421,8 +610,30 @@ impl Program {
             id.position()
                 .unwrap_or_else(|| panic!("`{id}` has no fixed position"))
         };
+        let mut layer_checks = Vec::new();
+        for (i, layer) in stack.iter().enumerate() {
+            for (id, value) in &layer.checks {
+                let want = as_number(value)
+                    .unwrap_or_else(|| panic!("`{id}` can only be checked against a number"));
+                fixed(i, *id);
+                layer_checks.push((i, *id, want));
+            }
+        }
+        // Each keyed layer's keys: the pairs that swap between directions, then the
+        // others.
+        let mut parts = Vec::new();
+        for (i, layer) in stack.iter().enumerate().filter(|(_, layer)| layer.keyed) {
+            let dissector = dissector(layer.protocol);
+            let pairs = dissector.endpoints();
+            parts.extend(pairs.iter().map(|&(a, b)| (i, Part::Pair(a, b))));
+            let in_pairs = |id: &FieldId| pairs.iter().any(|(a, b)| a == id || b == id);
+            let others = dissector.keys().iter().filter(|id| !in_pairs(id));
+            parts.extend(others.map(|&id| (i, Part::One(id))));
+        }
 
-        let mut steps = Vec::new();
+        let mut shape = Bytes::default();
+        let mut numbers = Vec::new();
+        let mut fragments = Vec::new();
         for i in 0..n {
             if i > 0 {
                 match &layouts[i - 1].as_ref().expect("checked above").next {
@@ -435,10 +646,7 @@ impl Program {
                             protocols[i]
                         );
                         let start = starts[i - 1];
-                        steps.push(Step::Number {
-                            at: start + bytes.start..start + bytes.end,
-                            any_of,
-                        });
+                        numbers.push((start + bytes.start..start + bytes.end, any_of, i));
                     }
                     NextProtocol::Always(next) => assert_eq!(
                         *next,
@@ -447,20 +655,11 @@ impl Program {
                         protocols[i - 1]
                     ),
                     NextProtocol::AnyOf(..) | NextProtocol::Unknown => assert!(
-                        checks.iter().any(|(j, _, _)| *j == i - 1),
+                        layer_checks.iter().any(|(j, _, _)| *j == i - 1),
                         "`{}` does not say what it carries: check one of its fields",
                         protocols[i - 1]
                     ),
                 }
-            }
-            for &(_, id, want) in checks.iter().filter(|(j, _, _)| *j == i) {
-                fixed(i, id);
-                steps.push(Step::Field {
-                    id,
-                    start: starts[i],
-                    want,
-                    identity: true,
-                });
             }
             // A fragment announced anywhere, the last layer included, needs the
             // walk.
@@ -468,10 +667,8 @@ impl Program {
                 if let (NextProtocol::Number(bytes, _), false) =
                     (&layout.next, layout.fragments.is_empty())
                 {
-                    steps.push(Step::NotNumber {
-                        at: starts[i] + bytes.start..starts[i] + bytes.end,
-                        none_of: layout.fragments,
-                    });
+                    let at = starts[i] + bytes.start..starts[i] + bytes.end;
+                    fragments.push((at, layout.fragments));
                 }
             }
             // The last layer's length does not matter, so neither does its shape.
@@ -479,14 +676,15 @@ impl Program {
                 let layout = layouts[i].as_ref().expect("checked above");
                 for require in layout.requires {
                     let start = starts[i];
-                    steps.push(Step::Masked {
-                        at: start + require.at.start..start + require.at.end,
-                        mask: require.mask,
-                        value: require.value,
-                    });
+                    let at = start + require.at.start..start + require.at.end;
+                    shape.set(at, require.mask, require.value);
                 }
             }
         }
+        let checks: Vec<(usize, FieldId, u64)> = layer_checks
+            .iter()
+            .map(|&(i, id, want)| (starts[i], id, want))
+            .collect();
         let absolute = |i: usize, id: FieldId| {
             let position = fixed(i, id);
             starts[i] + position.start..starts[i] + position.end
@@ -498,30 +696,83 @@ impl Program {
                 Part::Pair(a, b) => (a, absolute(i, a), Some(absolute(i, b))),
             })
             .collect::<Vec<_>>();
-        let ends = steps.iter().map(|step| match step {
-            Step::Number { at, .. } | Step::NotNumber { at, .. } | Step::Masked { at, .. } => {
-                at.end
-            }
-            Step::Field { id, start, .. } => start + id.position().map_or(0, |p| p.end),
-        });
+        let ends = [shape.mask.len()].into_iter();
+        let ends = ends.chain(numbers.iter().map(|(at, _, _)| at.end));
+        let ends = ends.chain(fragments.iter().map(|(at, _)| at.end));
+        let ends = ends.chain(
+            checks
+                .iter()
+                .map(|(start, id, _)| start + id.position().map_or(0, |p| p.end)),
+        );
         let read_ends = reads
             .iter()
             .flat_map(|(_, a, b)| [Some(a.end), b.as_ref().map(|b| b.end)])
             .flatten();
         let len = ends.chain(read_ends).max().unwrap_or(0);
-        Self {
-            link_types,
-            len,
-            steps,
-            reads,
-            protocols: protocols.clone(),
-            starts,
-            checks,
-            parts,
+
+        // A program for each choice of the numbers that announce the layers.
+        let mut choices: Vec<Vec<u64>> = vec![Vec::new()];
+        for (_, any_of, _) in &numbers {
+            choices = choices
+                .into_iter()
+                .flat_map(|choice| {
+                    any_of.iter().map(move |number| {
+                        let mut choice = choice.clone();
+                        choice.push(*number);
+                        choice
+                    })
+                })
+                .collect();
         }
+        choices
+            .into_iter()
+            .enumerate()
+            .map(|(c, choice)| {
+                let mut protocol = Bytes::default();
+                for ((at, _, _), number) in numbers.iter().zip(&choice) {
+                    protocol.set(at.clone(), all(at.len()), *number);
+                }
+                let head = match (numbers.first(), choice.first()) {
+                    (Some((at, _, 1)), Some(number)) => Some((at.clone(), *number)),
+                    _ => None,
+                };
+                let pack = |bytes: &Bytes, start: usize| {
+                    (0..8).fold((0, 0), |(mask, value), j| {
+                        let (m, v) = bytes.at(start + j);
+                        (mask << 8 | u64::from(m), value << 8 | u64::from(v))
+                    })
+                };
+                let words = (0..len.div_ceil(8))
+                    .map(|w| {
+                        let word = Word {
+                            protocol: pack(&protocol, 8 * w),
+                            shape: pack(&shape, 8 * w),
+                        };
+                        (8 * w, word)
+                    })
+                    .filter(|(_, word)| word.protocol.0 | word.shape.0 != 0)
+                    .collect();
+                Self {
+                    link_types: link_types.clone(),
+                    len,
+                    words,
+                    checks: checks.clone(),
+                    fragments: fragments.clone(),
+                    head,
+                    walked: c == 0,
+                    reads: reads.clone(),
+                    protocols: protocols.clone(),
+                    starts: starts.clone(),
+                    layer_checks: layer_checks.clone(),
+                    parts: parts.clone(),
+                }
+            })
+            .collect()
     }
 
-    /// Checks whether the key fits at fixed offsets.
+    /// Checks whether the key fits at fixed offsets. What fails first decides: bytes
+    /// further on are only where they are said to be if the headers before them have
+    /// their usual shape.
     fn run(&self, packet: &Packet<'_>) -> Fast {
         if !self.link_types.contains(&packet.link_type) {
             return Fast::Other;
@@ -530,36 +781,37 @@ impl Program {
         if data.len() < self.len {
             return Fast::Unsure;
         }
-        for step in &self.steps {
-            match step {
-                Step::Number { at, any_of } => {
-                    if !any_of.contains(&big_endian(&data[at.clone()])) {
-                        return Fast::Other;
-                    }
-                }
-                Step::Masked { at, mask, value } => {
-                    if big_endian(&data[at.clone()]) & mask != *value {
-                        return Fast::Unsure;
-                    }
-                }
-                Step::NotNumber { at, none_of } => {
-                    if none_of.contains(&big_endian(&data[at.clone()])) {
-                        return Fast::Unsure;
-                    }
-                }
-                Step::Field {
-                    id,
-                    start,
-                    want,
-                    identity,
-                } => {
-                    if field_number(data, *start, *id) != Some(*want) {
-                        return if *identity { Fast::Other } else { Fast::Unsure };
-                    }
-                }
+        // The first byte that rules this stack out, and the first that needs the walk.
+        let (mut other, mut unsure) = (usize::MAX, usize::MAX);
+        for &(start, word) in &self.words {
+            let bytes = self::word(data, start);
+            let first = |(mask, value): (u64, u64)| {
+                let diff = (bytes ^ value) & mask;
+                (diff != 0).then(|| start + diff.leading_zeros() as usize / 8)
+            };
+            let (protocol, shape) = (first(word.protocol), first(word.shape));
+            if protocol.is_some() || shape.is_some() {
+                other = protocol.unwrap_or(usize::MAX);
+                unsure = shape.unwrap_or(usize::MAX);
+                break;
             }
         }
-        Fast::Match
+        for &(start, id, want) in &self.checks {
+            if field_number(data, start, id) != Some(want) {
+                let at = start + id.position().map_or(0, |p| p.start);
+                other = other.min(at);
+            }
+        }
+        for (at, none_of) in &self.fragments {
+            if none_of.contains(&big_endian(&data[at.clone()])) {
+                unsure = unsure.min(at.start);
+            }
+        }
+        match (unsure <= other, other) {
+            (true, _) if unsure != usize::MAX => Fast::Unsure,
+            (_, usize::MAX) => Fast::Match,
+            _ => Fast::Other,
+        }
     }
 
     /// Reads the key of a packet that fits.
@@ -586,7 +838,7 @@ impl Program {
         {
             return false;
         }
-        for &(i, id, want) in &self.checks {
+        for &(i, id, want) in &self.layer_checks {
             if field_number(data, layers[i].1, id) != Some(want) {
                 return false;
             }
@@ -651,7 +903,8 @@ pub struct Parallel<S> {
     workers: usize,
     keys: Vec<DistributionKey>,
     /// The stack keys among `keys`, compiled.
-    programs: Vec<Option<Program>>,
+    programs: Vec<Vec<Program>>,
+    index: Index,
     only: Option<Only>,
     fast: bool,
     seed: Option<u64>,
@@ -666,9 +919,9 @@ struct Only {
     /// Whether it is the union of the taps' filters, rather than one of its own.
     union: bool,
     plan: Plan,
-    /// For each stack key, the shortest packet its filter fields fit in, or
-    /// `None` if some need the walk.
-    fits: Vec<Option<usize>>,
+    /// For each program of each stack key, the shortest packet its filter fields fit
+    /// in, or `None` if some need the walk.
+    fits: Vec<Vec<Option<usize>>>,
 }
 
 impl Only {
@@ -676,12 +929,12 @@ impl Only {
     /// if the key's layers are enough to tell.
     fn decide(
         &self,
-        i: usize,
+        (i, j): (usize, usize),
         program: &Program,
         data: &[u8],
         matching: &mut Matching,
     ) -> Option<bool> {
-        if data.len() < self.fits[i]? {
+        if data.len() < self.fits[i][j]? {
             return None;
         }
         let graphs = self.plan.graphs();
@@ -829,10 +1082,10 @@ impl<S> Parallel<S> {
         if let Some(id) = keys.iter().flat_map(DistributionKey::ids).find(not_key) {
             return Err(BuildError::NotAKey(id));
         }
-        let compile = |stack| Program::compile(&setup.registry, stack);
+        let compile = |stack| Program::compile_key(&setup.registry, stack);
         let programs: Vec<_> = keys
             .iter()
-            .map(|key| key.stack.as_ref().map(compile))
+            .map(|key| key.stack.as_ref().map(compile).unwrap_or_default())
             .collect();
         let mut keys = keys;
         if setup.catches {
@@ -843,6 +1096,7 @@ impl<S> Parallel<S> {
             }
         }
         let mut parallel = Self {
+            index: Index::new(&programs),
             programs,
             setup,
             board: Board::new(workers.max(1)),
@@ -899,7 +1153,7 @@ impl<S> Parallel<S> {
         let fits = self
             .programs
             .iter()
-            .map(|p| p.as_ref().and_then(|p| fits(p, &graphs)));
+            .map(|programs| programs.iter().map(|p| fits(p, &graphs)).collect());
         let fits = fits.collect();
         Ok(Only { union, plan, fits })
     }
@@ -1414,7 +1668,8 @@ impl To {
 struct Distributor<'r, H> {
     registry: &'r Registry,
     keys: &'r [DistributionKey],
-    programs: &'r [Option<Program>],
+    programs: &'r [Vec<Program>],
+    index: &'r Index,
     only: Option<&'r Only>,
     verify: bool,
     fast: bool,
@@ -1457,10 +1712,10 @@ impl<H> Drop for Distributor<'_, H> {
 impl<'r, H> Distributor<'r, H> {
     fn new<S>(parallel: &'r Parallel<S>, seed: u64, timeout: Duration) -> Self {
         let deepest = parallel
-            .keys
+            .programs
             .iter()
-            .filter_map(|key| key.stack.as_ref())
-            .map(|stack| stack.protocols.len())
+            .flatten()
+            .map(|program| program.protocols.len())
             .max()
             .unwrap_or(0);
         // Field keys stop where they say; custom ones say as they go.
@@ -1475,6 +1730,7 @@ impl<'r, H> Distributor<'r, H> {
             registry: &parallel.setup.registry,
             keys: &parallel.keys,
             programs: &parallel.programs,
+            index: &parallel.index,
             only: parallel.only.as_ref(),
             verify: parallel.setup.plan.verify,
             fast: parallel.fast,
@@ -1512,14 +1768,12 @@ impl<'r, H> Distributor<'r, H> {
             self.now = Some(self.now.map_or(time, |now| now.max(time)));
         }
         if self.fast {
-            for (i, program) in self.programs.iter().enumerate() {
-                let Some(program) = program else {
-                    break;
-                };
+            for &(i, j) in self.index.candidates(packet.link_type, packet.data) {
+                let program = &self.programs[i][j];
                 match program.run(packet) {
                     Fast::Match => {
                         if let Some(only) = self.only {
-                            match only.decide(i, program, packet.data, &mut self.matching) {
+                            match only.decide((i, j), program, packet.data, &mut self.matching) {
                                 Some(true) => {}
                                 Some(false) => return To::Nowhere,
                                 None => break,
@@ -1824,11 +2078,13 @@ impl<'r, H> Distributor<'r, H> {
     /// The first key that fits the walked packet.
     fn build(&mut self, keys: &Keys<'_>, data: &[u8], seen: &Seen) -> KeyBuilder {
         let mut customs = std::mem::take(&mut self.custom).into_iter();
-        for (key, program) in self.keys.iter().zip(self.programs) {
+        for (key, programs) in self.keys.iter().zip(self.programs) {
             let mut builder = KeyBuilder::new(self.seed);
-            if let Some(program) = program {
-                if program.matches(&self.layers, data, &mut builder) {
-                    return builder;
+            if key.stack.is_some() {
+                for program in programs.iter().filter(|program| program.walked) {
+                    if program.matches(&self.layers, data, &mut builder) {
+                        return builder;
+                    }
                 }
             } else if key.custom.is_some() {
                 let (custom, _) = customs.next().expect("one per custom key");

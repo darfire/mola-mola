@@ -616,18 +616,20 @@ fn options_and_tags_keep_a_conversation_on_one_worker() {
 #[test]
 fn a_vxlan_key_follows_the_inner_conversation() {
     use mola_protocols::{ethernet, vxlan};
-    let key = DistributionKey::stack([
-        ethernet::ETHERNET,
-        ipv4::IPV4,
-        udp::UDP,
-        vxlan::VXLAN,
-        ethernet::ETHERNET,
-        ipv4::IPV4,
-        tcp::TCP,
-    ])
-    .check(2, udp::DST_PORT, 4789)
-    .pair(-2, ipv4::SRC, ipv4::DST)
-    .pair(-1, tcp::SRC_PORT, tcp::DST_PORT);
+    let key = DistributionKey::stack()
+        .start(ethernet::ETHERNET)
+        .unkeyed()
+        .then(ipv4::IPV4)
+        .unkeyed()
+        .then(udp::UDP)
+        .with(udp::DST_PORT, 4789u16)
+        .unkeyed()
+        .then(vxlan::VXLAN)
+        .unkeyed()
+        .then(ethernet::ETHERNET)
+        .unkeyed()
+        .then(ipv4::IPV4)
+        .then(tcp::TCP);
     let frames: Vec<_> = (0..50u16)
         .flat_map(|entropy| [vxlan(1000 + entropy, 5000), vxlan(1000 + entropy, 6000)])
         .map(|data| (LinkType::ETHERNET, data))
@@ -662,33 +664,28 @@ fn stack_keys_that_cannot_compile_are_refused() {
             .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
             .unwrap_or_default()
     };
-    let eth = ethernet::ETHERNET;
-    let message = refused(DistributionKey::stack([
-        eth,
-        ipv4::IPV4,
-        udp::UDP,
-        vxlan::VXLAN,
-    ]));
+    let eth = || DistributionKey::stack().start(ethernet::ETHERNET);
+    let message = refused(eth().then(ipv4::IPV4).then(udp::UDP).then(vxlan::VXLAN));
     assert!(
         message.contains("does not say what it carries"),
         "{message}"
     );
-    let message = refused(DistributionKey::stack([eth, tcp::TCP]));
+    let message = refused(eth().then(tcp::TCP));
     assert!(message.contains("nothing leads from"), "{message}");
-    let message = refused(DistributionKey::stack([eth, ipv4::IPV4]).field(5, ipv4::SRC));
-    assert!(message.contains("outside a stack"), "{message}");
-    let message = refused(DistributionKey::stack([eth, ipv4::IPV4]).field(0, ipv4::SRC));
+    let message = refused(eth().then(ipv4::IPV4).with(tcp::SRC_PORT, 1u16));
     assert!(message.contains("is not a field of"), "{message}");
-    let message = refused(DistributionKey::stack([
-        eth,
-        ipv4::IPV4,
-        tcp::TCP,
-        udp::UDP,
-    ]));
+    let message = refused(eth().then(ipv4::IPV4).with(ipv4::SRC, "1.2.3.4"));
+    assert!(message.contains("against a number"), "{message}");
+    let message = refused(DistributionKey::stack());
+    assert!(message.contains("needs a protocol"), "{message}");
+    let message = refused(eth().then(ipv4::IPV4).then(tcp::TCP).then(udp::UDP));
     assert!(
         message.contains("does not say what it carries"),
         "{message}"
     );
+    let many = (0..7).fold(eth(), |key, _| key.maybe(mola_protocols::vlan::VLAN));
+    let message = refused(many);
+    assert!(message.contains("more than 64 stacks"), "{message}");
 }
 
 /// The packets that reach workers with a filter, by whether it is also decided
