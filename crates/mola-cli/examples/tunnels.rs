@@ -7,9 +7,10 @@
 //! ```
 //!
 //! Packets outside VXLAN are not dissected past their UDP layer. Once a pair of inner
-//! hosts has sent [`ENOUGH`] packets, its flow is
-//! [dropped](mola_core::Notice::drop_at) at the inner IP layer: the rest of its packets
-//! are not dissected past the outer layers, and it shows as `ENOUGH+`.
+//! hosts has sent [`ENOUGH`] packets through a tunnel, its flow is
+//! [dropped](mola_core::Notice::drop) by a [key](mola_core::FlowKey) that leaves out the
+//! outer layers: the rest of its packets, through any tunnel of the same VNI, are not
+//! dissected past the outer layers, and it shows as `ENOUGH+`.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -42,11 +43,12 @@ fn main() -> ExitCode {
     }
 }
 
-/// VXLAN over IPv4 or IPv6, with IPv4 or IPv6 inside. The outer IP nodes are "outer4"
-/// and "outer6", the inner ones "inner4" and "inner6".
+/// VXLAN over IPv4 or IPv6, with IPv4 or IPv6 inside. The outer Ethernet node is
+/// "link", the outer IP nodes "outer4" and "outer6", the inner ones "inner4" and
+/// "inner6".
 fn in_vxlan() -> Graph {
     Graph::build(|graph| {
-        let link = graph.start(ethernet::ETHERNET).id();
+        let link = graph.start(ethernet::ETHERNET).label("link").id();
         let udp = graph
             .at(link)
             .then(ipv4::IPV4)
@@ -89,9 +91,13 @@ fn counter() -> Result<Mola<Pairs>, BuildError> {
             if let (Some((inner, label)), Some((outer, _))) = (inner, outer) {
                 let count = pairs.entry((inner, outer)).or_default();
                 *count += 1;
-                // The flow is dropped both ways: the count of its replies stops too.
+                // The flow is dropped both ways, so the count of its replies stops too,
+                // and through any tunnel: whatever the routers and the tunnel ends.
                 if *count == ENOUGH {
-                    packet.drop_at(label);
+                    if let Some(key) = packet.key_at(label) {
+                        let key = key.without("link").without("outer4").without("outer6");
+                        packet.drop(key);
+                    }
                 }
             }
         })

@@ -93,7 +93,7 @@ graph LR
 | `PacketEvent` | What `PACKET` callbacks get: the packet, whose layers are found as they are asked for. |
 | `Layer`, `Field`, `Value` | A layer found in a packet, one of its fields, and that field's value. |
 | `Path` | Which protocols an event sits on, such as `tcp > tls > http2[5] > http`. |
-| `FlowKey` | Whose traffic a packet is, up to a labelled layer: the keys of the layers on the way, the same both ways; `key_at` gives it, `drop_at` drops it. |
+| `FlowKey` | Whose traffic a packet is, up to a labelled layer: the keys of the layers on the way, the same both ways unless `one_way`; `without(label)` leaves a labelled layer out; `key_at` gives it, `drop` and `drop_at` drop it. |
 
 ## How they relate
 
@@ -178,21 +178,21 @@ has its own copy of each tap's state; `Parallel::take` gives them all back.
 
 ### Labels and stream nodes
 
-A node of a filter can have a label, such as `outer` and `inner` for the two IP layers of
-a tunnel. Once the filter matched, `Matching` goes back from the node where the
+A node of a filter can have a label, such as `outer4` and `inner4` for the two IPv4
+layers of a tunnel; a label is of one node of its graph. Once the filter matched, `Matching` goes back from the node where the
 packet's way through the graph ended, keeping only nodes on that way, and notes which
 layer each label names. Callbacks of that tap ask with `labels()`, `layer_at` and
 `value_at`; nothing is noted when no graph has labels.
 
 ```mermaid
 graph LR
-    E[ethernet] --> O4["ipv4: outer"]
-    E --> O6["ipv6: outer"]
+    E[ethernet] --> O4["ipv4: outer4"]
+    E --> O6["ipv6: outer6"]
     O4 --> U["udp 4789"]
     O6 --> U
     U --> V[vxlan] --> E2[ethernet]
-    E2 --> I4["ipv4: inner"]
-    E2 --> I6["ipv6: inner"]
+    E2 --> I4["ipv4: inner4"]
+    E2 --> I6["ipv6: inner6"]
 ```
 
 Nodes after that of a connection can be stream protocols, by protocol alone: TCP, then
@@ -203,7 +203,7 @@ through the graph.
 
 ### Dropping flows
 
-A callback can drop a flow at a label of its tap's filter: `notice.drop_at("inner")`.
+A callback can drop a flow at a label of its tap's filter: `notice.drop_at("inner4")`.
 The flow's key is that of the layers on the packet's way through the graph, from the
 first one to the labelled one: the key fields of each layer's dissector, such as MACs,
 VLAN ids, IP addresses, the VNI and ports, but for nodes that are `unkeyed()`. Pairs
@@ -215,6 +215,18 @@ flow; a bit per layer says which way the packet went.
 | a packet layer, such as an IP | a rule in `Drops`, for that tap; the tap no longer gets packets with that key there |
 | the connection's layer, or one below it | the same, and the connection is skipped at once |
 | a stream node, such as HTTP/2 | the stream of the event's path that the node took is skipped; stream protocols have no keys |
+
+A key can be made shorter before it is dropped, by whole labelled layers:
+`notice.key_at("inner4")?.without("outer4").without("outer6")` is the inner flow
+through any tunnel, over IPv4 or IPv6; a label that names no layer of the packet changes
+nothing in its key, but still in those of the packets that a rule made from it is
+checked against. `one_way()` makes the key, and a rule, of the packet's direction alone;
+a one-way drop does not skip the connection. `notice.drop(key)` makes the rule;
+`drop_at(label)` is `drop(key_at(label))`.
+
+`FlowKey` keeps its graph, its label, and its shape: the labels it leaves out and whether
+it is one way. `Drops` counts its rules by graph, label and shape; for a packet, the
+key at each label that has rules is made once, then shortened to each shape there.
 
 Rules are checked when a tap's filter passes a packet, for the labels that have rules;
 if no tap is left, dissection stops. They are forgotten after `drop_idle` without a
