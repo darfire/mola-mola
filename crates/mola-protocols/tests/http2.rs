@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use mola_core::*;
 use mola_protocols::{http, http2, registry};
 
+mod common;
+
 /// A side's bytes: whether they are the server's, what they are, and whether they were
 /// seen.
 type Part = (bool, Vec<u8>, bool);
@@ -887,9 +889,7 @@ fn workers_skip_streams_as_one_engine_does() {
     segments.iter().for_each(|data| one.process(&packet(data)));
     let mut expected = one.finish();
     expected.sort();
-    let parallel = skipping()
-        .parallel(3, mola_protocols::distribution_keys())
-        .unwrap();
+    let parallel = skipping().parallel(3, common::distribution_keys()).unwrap();
     let packets = segments.iter().map(|data| packet(data));
     let mut all = parallel.run(packets, |_| Log::new()).unwrap().concat();
     all.sort();

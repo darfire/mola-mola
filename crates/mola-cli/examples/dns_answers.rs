@@ -20,7 +20,7 @@ use mola_core::{
 };
 use mola_io::ChunkReader;
 use mola_protocols::dns::{self, Section};
-use mola_protocols::{distribution_keys, registry};
+use mola_protocols::registry;
 
 /// What a response has in common with its query.
 #[derive(PartialEq, Eq, Hash)]
@@ -192,4 +192,31 @@ fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
         Some(error) => Err(error.into()),
         None => Ok(()),
     }
+}
+
+/// Spreads conversations over workers by addresses and ports, both directions on one
+/// worker: Ethernet, with a VLAN tag or not, then IPv4 or IPv6 and UDP or TCP at fixed
+/// offsets, and any other shape walked.
+fn distribution_keys() -> Vec<mola_core::DistributionKey> {
+    use mola_core::DistributionKey;
+    use mola_protocols::{ethernet, ipv4, ipv6, tcp, udp, vlan};
+    let mut keys: Vec<DistributionKey> = Vec::new();
+    for ip in [ipv4::IPV4, ipv6::IPV6] {
+        let link = DistributionKey::stack()
+            .start(ethernet::ETHERNET)
+            .unkeyed()
+            .maybe(vlan::VLAN)
+            .unkeyed()
+            .then(ip);
+        keys.push(link.clone().then(udp::UDP).into());
+        keys.push(link.clone().then(tcp::TCP).into());
+    }
+    let walked = DistributionKey::new()
+        .pair(ipv4::SRC, ipv4::DST)
+        .pair(ipv6::SRC, ipv6::DST)
+        .pair(tcp::SRC_PORT, tcp::DST_PORT)
+        .pair(udp::SRC_PORT, udp::DST_PORT)
+        .stop_after([tcp::TCP, udp::UDP]);
+    keys.push(walked);
+    keys
 }

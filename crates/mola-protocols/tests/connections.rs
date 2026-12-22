@@ -312,7 +312,7 @@ fn workers_number_connections_apart() {
         .on(CONNECTION_PACKET, |counts: &mut HashMap<_, _>, info| {
             *counts.entry(info.id).or_insert(0) += 1;
         })
-        .parallel(4, mola_protocols::distribution_keys())
+        .parallel(4, common::distribution_keys())
         .unwrap()
         .run(packets.iter().copied(), |_| HashMap::new())
         .unwrap();

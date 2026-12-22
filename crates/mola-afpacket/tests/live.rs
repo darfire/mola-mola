@@ -259,7 +259,7 @@ fn workers_follow_connections_until_stopped() {
                 found.0 += 1;
             })
             .on(CONNECTION_END, |found, end| found.1.push(end.reason))
-            .parallel(workers, mola_protocols::distribution_keys())
+            .parallel(workers, distribution_keys())
             .unwrap()
             .run_capture(&mut capture, |_| Default::default())
             .unwrap();
@@ -364,4 +364,31 @@ fn problems_are_explained() {
     let error = capture.next(soon()).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NetworkDown, "{error}");
     assert!(matches!(capture.next(soon()), Ok(Captured::End)));
+}
+
+/// Spreads conversations over workers by addresses and ports, both directions on one
+/// worker: Ethernet, with a VLAN tag or not, then IPv4 or IPv6 and TCP or UDP at fixed
+/// offsets, and any other shape walked.
+fn distribution_keys() -> Vec<mola_core::DistributionKey> {
+    use mola_core::DistributionKey;
+    use mola_protocols::{ethernet, ipv4, ipv6, tcp, udp, vlan};
+    let mut keys: Vec<DistributionKey> = Vec::new();
+    for ip in [ipv4::IPV4, ipv6::IPV6] {
+        let link = DistributionKey::stack()
+            .start(ethernet::ETHERNET)
+            .unkeyed()
+            .maybe(vlan::VLAN)
+            .unkeyed()
+            .then(ip);
+        keys.push(link.clone().then(tcp::TCP).into());
+        keys.push(link.clone().then(udp::UDP).into());
+    }
+    let walked = DistributionKey::new()
+        .pair(ipv4::SRC, ipv4::DST)
+        .pair(ipv6::SRC, ipv6::DST)
+        .pair(tcp::SRC_PORT, tcp::DST_PORT)
+        .pair(udp::SRC_PORT, udp::DST_PORT)
+        .stop_after([tcp::TCP, udp::UDP]);
+    keys.push(walked);
+    keys
 }

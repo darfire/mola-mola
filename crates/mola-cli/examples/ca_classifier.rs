@@ -18,7 +18,7 @@ use mola_core::{
 };
 use mola_io::ChunkReader;
 use mola_protocols::x509::{Certificate, Name};
-use mola_protocols::{distribution_keys, over_ip, registry, tcp, tls};
+use mola_protocols::{over_ip, registry, tcp, tls};
 
 /// What each worker finds.
 #[derive(Default)]
@@ -199,4 +199,30 @@ fn report(all: &Found) {
     println!("\nConnections that showed none (TLS 1.3, a resumed session or lost packets):");
     println!("{assumed:>8}  assumed, from others with the same server name");
     println!("{unknown:>8}  unknown");
+}
+
+/// Spreads conversations over workers by addresses and ports, both directions on one
+/// worker: Ethernet, with a VLAN tag or not, then IPv4 or IPv6 and TCP at fixed
+/// offsets, and any other shape walked.
+fn distribution_keys() -> Vec<mola_core::DistributionKey> {
+    use mola_core::DistributionKey;
+    use mola_protocols::{ethernet, ipv4, ipv6, tcp, udp, vlan};
+    let mut keys: Vec<DistributionKey> = Vec::new();
+    for ip in [ipv4::IPV4, ipv6::IPV6] {
+        let link = DistributionKey::stack()
+            .start(ethernet::ETHERNET)
+            .unkeyed()
+            .maybe(vlan::VLAN)
+            .unkeyed()
+            .then(ip);
+        keys.push(link.then(tcp::TCP).into());
+    }
+    let walked = DistributionKey::new()
+        .pair(ipv4::SRC, ipv4::DST)
+        .pair(ipv6::SRC, ipv6::DST)
+        .pair(tcp::SRC_PORT, tcp::DST_PORT)
+        .pair(udp::SRC_PORT, udp::DST_PORT)
+        .stop_after([tcp::TCP, udp::UDP]);
+    keys.push(walked);
+    keys
 }

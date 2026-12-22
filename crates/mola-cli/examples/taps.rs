@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 use mola_core::{Graph, Mola, Tap};
 use mola_io::ChunkReader;
-use mola_protocols::{distribution_keys, dns, over_ip, registry, tcp, tls, udp};
+use mola_protocols::{dns, over_ip, registry, tcp, tls, udp};
 
 /// How many times each name was seen.
 type Names = HashMap<String, u64>;
@@ -108,4 +108,31 @@ fn show(title: &str, workers: Vec<Names>) {
 /// Names can hold anything, such as terminal commands.
 fn clean(name: &str) -> String {
     name.replace(char::is_control, "?")
+}
+
+/// Spreads conversations over workers by addresses and ports, both directions on one
+/// worker: Ethernet, with a VLAN tag or not, then IPv4 or IPv6 and TCP or UDP at fixed
+/// offsets, and any other shape walked.
+fn distribution_keys() -> Vec<mola_core::DistributionKey> {
+    use mola_core::DistributionKey;
+    use mola_protocols::{ethernet, ipv4, ipv6, tcp, udp, vlan};
+    let mut keys: Vec<DistributionKey> = Vec::new();
+    for ip in [ipv4::IPV4, ipv6::IPV6] {
+        let link = DistributionKey::stack()
+            .start(ethernet::ETHERNET)
+            .unkeyed()
+            .maybe(vlan::VLAN)
+            .unkeyed()
+            .then(ip);
+        keys.push(link.clone().then(tcp::TCP).into());
+        keys.push(link.clone().then(udp::UDP).into());
+    }
+    let walked = DistributionKey::new()
+        .pair(ipv4::SRC, ipv4::DST)
+        .pair(ipv6::SRC, ipv6::DST)
+        .pair(tcp::SRC_PORT, tcp::DST_PORT)
+        .pair(udp::SRC_PORT, udp::DST_PORT)
+        .stop_after([tcp::TCP, udp::UDP]);
+    keys.push(walked);
+    keys
 }

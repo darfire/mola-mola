@@ -1,7 +1,10 @@
 //! Which checksums are called wrong, and which cannot be told.
 
+use common::distribution_keys;
 use mola_core::*;
-use mola_protocols::{distribution_keys, dns, icmp, icmpv6, ipv4, registry, tcp, udp};
+use mola_protocols::{dns, icmp, icmpv6, ipv4, registry, tcp, udp};
+
+mod common;
 
 const V4: [u8; 8] = [10, 0, 0, 1, 10, 0, 0, 2];
 const V6: [u8; 32] = {

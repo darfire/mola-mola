@@ -1,7 +1,10 @@
 //! Events about what is unusual in a TCP connection.
 
+use common::distribution_keys;
 use mola_core::*;
-use mola_protocols::{distribution_keys, registry, tcp};
+use mola_protocols::{registry, tcp};
+
+mod common;
 
 const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;

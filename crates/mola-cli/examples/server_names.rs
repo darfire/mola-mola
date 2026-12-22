@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 use mola_core::{BuildError, CONNECTION_END, ConnectionId, Mola, Parallel, Value};
 use mola_io::ChunkReader;
-use mola_protocols::{distribution_keys, registry, tls};
+use mola_protocols::{registry, tls};
 
 /// What each worker finds.
 #[derive(Default)]
@@ -119,4 +119,30 @@ fn show(version: Option<u16>) -> String {
             name.map_or_else(|| format!("{version:#06x}"), str::to_owned)
         }
     }
+}
+
+/// Spreads conversations over workers by addresses and ports, both directions on one
+/// worker: Ethernet, with a VLAN tag or not, then IPv4 or IPv6 and TCP at fixed
+/// offsets, and any other shape walked.
+fn distribution_keys() -> Vec<mola_core::DistributionKey> {
+    use mola_core::DistributionKey;
+    use mola_protocols::{ethernet, ipv4, ipv6, tcp, udp, vlan};
+    let mut keys: Vec<DistributionKey> = Vec::new();
+    for ip in [ipv4::IPV4, ipv6::IPV6] {
+        let link = DistributionKey::stack()
+            .start(ethernet::ETHERNET)
+            .unkeyed()
+            .maybe(vlan::VLAN)
+            .unkeyed()
+            .then(ip);
+        keys.push(link.then(tcp::TCP).into());
+    }
+    let walked = DistributionKey::new()
+        .pair(ipv4::SRC, ipv4::DST)
+        .pair(ipv6::SRC, ipv6::DST)
+        .pair(tcp::SRC_PORT, tcp::DST_PORT)
+        .pair(udp::SRC_PORT, udp::DST_PORT)
+        .stop_after([tcp::TCP, udp::UDP]);
+    keys.push(walked);
+    keys
 }

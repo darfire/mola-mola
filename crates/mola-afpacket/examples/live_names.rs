@@ -18,6 +18,7 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::distribution_keys;
     use std::error::Error;
     use std::process::ExitCode;
     use std::sync::Arc;
@@ -26,7 +27,7 @@ mod linux {
 
     use mola_afpacket::AfPacket;
     use mola_core::{FieldId, Metrics, Mola, Notice, ProtocolEvent, Until};
-    use mola_protocols::{distribution_keys, dns, registry, tls};
+    use mola_protocols::{dns, registry, tls};
 
     const WORKERS: usize = 2;
 
@@ -109,4 +110,32 @@ mod linux {
         let name = name.to_string().replace(char::is_control, "?");
         println!("{kind}  {}  {name}", connection.initiator());
     }
+}
+
+/// Spreads conversations over workers by addresses and ports, both directions on one
+/// worker: Ethernet, with a VLAN tag or not, then IPv4 or IPv6 and UDP or TCP at fixed
+/// offsets, and any other shape walked.
+#[cfg(target_os = "linux")]
+fn distribution_keys() -> Vec<mola_core::DistributionKey> {
+    use mola_core::DistributionKey;
+    use mola_protocols::{ethernet, ipv4, ipv6, tcp, udp, vlan};
+    let mut keys: Vec<DistributionKey> = Vec::new();
+    for ip in [ipv4::IPV4, ipv6::IPV6] {
+        let link = DistributionKey::stack()
+            .start(ethernet::ETHERNET)
+            .unkeyed()
+            .maybe(vlan::VLAN)
+            .unkeyed()
+            .then(ip);
+        keys.push(link.clone().then(udp::UDP).into());
+        keys.push(link.clone().then(tcp::TCP).into());
+    }
+    let walked = DistributionKey::new()
+        .pair(ipv4::SRC, ipv4::DST)
+        .pair(ipv6::SRC, ipv6::DST)
+        .pair(tcp::SRC_PORT, tcp::DST_PORT)
+        .pair(udp::SRC_PORT, udp::DST_PORT)
+        .stop_after([tcp::TCP, udp::UDP]);
+    keys.push(walked);
+    keys
 }

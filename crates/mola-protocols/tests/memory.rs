@@ -7,11 +7,14 @@ use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use common::distribution_keys;
 use mola_core::{
     Builder, CONNECTION_PACKET, Capture, CaptureStats, Captured, Checksums, LinkType, Mola, Packet,
     PacketBlock, Stats, Timestamp,
 };
-use mola_protocols::{distribution_keys, http, http2, registry, tcp};
+use mola_protocols::{http, http2, registry, tcp};
+
+mod common;
 
 #[path = "common/veil.rs"]
 mod veil;

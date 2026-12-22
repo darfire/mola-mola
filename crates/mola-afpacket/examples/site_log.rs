@@ -32,6 +32,7 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use super::distribution_keys;
     use std::collections::{HashMap, VecDeque};
     use std::error::Error;
     use std::process::ExitCode;
@@ -45,7 +46,7 @@ mod linux {
     };
     use mola_protocols::keys::KeyLog;
     use mola_protocols::x509::{Certificate, Name};
-    use mola_protocols::{distribution_keys, http, quic, registry, tls};
+    use mola_protocols::{http, quic, registry, tls};
 
     /// How long packets wait for their keys.
     const WAIT: Duration = Duration::from_millis(500);
@@ -286,4 +287,32 @@ mod linux {
         let (hour, minute, second) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
         format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
     }
+}
+
+/// Spreads conversations over workers by addresses and ports, both directions on one
+/// worker: Ethernet, with a VLAN tag or not, then IPv4 or IPv6 and TCP or UDP at fixed
+/// offsets, and any other shape walked.
+#[cfg(target_os = "linux")]
+fn distribution_keys() -> Vec<mola_core::DistributionKey> {
+    use mola_core::DistributionKey;
+    use mola_protocols::{ethernet, ipv4, ipv6, tcp, udp, vlan};
+    let mut keys: Vec<DistributionKey> = Vec::new();
+    for ip in [ipv4::IPV4, ipv6::IPV6] {
+        let link = DistributionKey::stack()
+            .start(ethernet::ETHERNET)
+            .unkeyed()
+            .maybe(vlan::VLAN)
+            .unkeyed()
+            .then(ip);
+        keys.push(link.clone().then(tcp::TCP).into());
+        keys.push(link.clone().then(udp::UDP).into());
+    }
+    let walked = DistributionKey::new()
+        .pair(ipv4::SRC, ipv4::DST)
+        .pair(ipv6::SRC, ipv6::DST)
+        .pair(tcp::SRC_PORT, tcp::DST_PORT)
+        .pair(udp::SRC_PORT, udp::DST_PORT)
+        .stop_after([tcp::TCP, udp::UDP]);
+    keys.push(walked);
+    keys
 }

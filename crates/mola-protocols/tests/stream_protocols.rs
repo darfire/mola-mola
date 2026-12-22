@@ -3,6 +3,8 @@
 use mola_core::*;
 use mola_protocols::{registry, tcp, udp};
 
+mod common;
+
 /// Each message is the length of its text, a letter that says what to do with it,
 /// and the text.
 const NOTES: ProtocolId = ProtocolId::new("notes");
@@ -459,7 +461,7 @@ fn several_workers_find_the_same() {
         datas.push(segment(client, PORT, false, 7, ACK, &message[1..]));
     }
     let gather = |workers| {
-        let keys = mola_protocols::distribution_keys();
+        let keys = common::distribution_keys();
         let logs = notes().parallel(workers, keys).unwrap();
         let logs = logs.run(packets(&datas), |_| Log::new()).unwrap();
         let mut all: Log = logs.into_iter().flatten().collect();

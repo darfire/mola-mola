@@ -3,8 +3,11 @@
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
+use common::distribution_keys;
 use mola_core::*;
-use mola_protocols::{distribution_keys, dns, ipv4, registry, tcp, tls, udp};
+use mola_protocols::{dns, ipv4, registry, tcp, tls, udp};
+
+mod common;
 
 fn ip(protocol: u8, client: u16, port: u16, rest: &[u8], data: &[u8]) -> Vec<u8> {
     let len = (24 + rest.len() + data.len()) as u16;

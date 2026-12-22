@@ -104,7 +104,7 @@ fn packets(frames: &[Vec<u8>]) -> Vec<Packet<'_>> {
 
 /// Workers that keep every event.
 fn parallel(workers: usize) -> Parallel<Vec<Event>> {
-    by(workers, mola_protocols::distribution_keys()).unwrap()
+    by(workers, common::distribution_keys()).unwrap()
 }
 
 /// The same, with other keys.
@@ -344,7 +344,7 @@ fn timeouts_happen_on_a_quiet_link() {
             .on(CONNECTION_END, |ends: &mut Vec<EndReason>, end| {
                 ends.push(end.reason);
             })
-            .parallel(workers, mola_protocols::distribution_keys())
+            .parallel(workers, common::distribution_keys())
             .unwrap()
             .run_capture(&mut source, |_| Vec::new())
             .unwrap();
@@ -407,7 +407,7 @@ fn a_panicking_worker_ends_the_run_with_an_error() {
                 panic!("on purpose");
             }
         })
-        .parallel(3, mola_protocols::distribution_keys())
+        .parallel(3, common::distribution_keys())
         .unwrap()
         .run(packets.iter().copied(), |worker| worker);
     let error = result.err().unwrap();
@@ -695,7 +695,7 @@ fn distributed(filter: &[Graph], packets: &[Packet<'_>], fast: bool) -> Vec<u64>
         .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number);
         })
-        .parallel(3, mola_protocols::distribution_keys())
+        .parallel(3, common::distribution_keys())
         .unwrap()
         .fixed_offsets(fast)
         .distribute_only(filter.to_vec())
@@ -883,7 +883,7 @@ fn workers_give_each_tap_what_one_engine_does() {
     for workers in [1, 3] {
         let (parallel, web, dns) = builder();
         let parallel = parallel
-            .parallel(workers, mola_protocols::distribution_keys())
+            .parallel(workers, common::distribution_keys())
             .unwrap();
         parallel.run(packets.iter().copied(), |_| ()).unwrap();
         let web = parallel.take(web);
@@ -903,9 +903,7 @@ fn packets_that_no_tap_takes_are_not_distributed() {
             let count = Tap::new(0u64).on(PACKET, |count, _| *count += 1);
             builder = builder.tap(count).0;
         }
-        let parallel = builder
-            .parallel(2, mola_protocols::distribution_keys())
-            .unwrap();
+        let parallel = builder.parallel(2, common::distribution_keys()).unwrap();
         let metrics = parallel.metrics();
         parallel.run(packets.iter().copied(), |_| ()).unwrap();
         metrics.read().filtered_out

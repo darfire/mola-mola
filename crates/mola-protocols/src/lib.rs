@@ -42,7 +42,7 @@ pub mod vxlan;
 pub mod websocket;
 pub mod x509;
 
-use mola_core::{DistributionKey, Graph, LinkType, NodeMut, ProtocolId, Registry, Selector};
+use mola_core::{Graph, LinkType, NodeMut, ProtocolId, Registry, Selector};
 
 /// Adds IP over any link that this crate reads, then `protocol`, to a filter's graph:
 /// Ethernet, a Linux cooked capture, loopback or nothing at all, up to two VLAN tags, then
@@ -76,54 +76,6 @@ pub fn over_ip(graph: &mut Graph, protocol: ProtocolId) -> NodeMut<'_> {
     let routing = options.maybe(ipv6_ext::IPV6_ROUTING);
     routing.maybe(ipv6_ext::IPV6_OPTIONS).link(next);
     graph.at(next)
-}
-
-/// The usual way to spread traffic over workers: by addresses, ports and
-/// protocol, the same in both directions, from the first layer with ports.
-///
-/// Stacks of Ethernet, an optional VLAN tag, IPv4 or IPv6, then TCP or UDP are
-/// read at fixed offsets; so are raw IP and Linux cooked captures. ICMP and other protocols
-/// without ports go by their addresses. A walk-based key comes last, for
-/// everything else. UDP tunnels such as VXLAN set their outer source port from
-/// the inner flow, so tunneled traffic spreads too.
-pub fn distribution_keys() -> Vec<DistributionKey> {
-    use ethernet::ETHERNET;
-    use sll::SLL;
-    use sll::v2::SLL2;
-    use vlan::VLAN;
-    let mut keys = Vec::new();
-    let links = [
-        Some(
-            DistributionKey::stack()
-                .start(ETHERNET)
-                .unkeyed()
-                .maybe(VLAN)
-                .unkeyed(),
-        ),
-        None,
-        Some(DistributionKey::stack().start(SLL).unkeyed()),
-        Some(DistributionKey::stack().start(SLL2).unkeyed()),
-    ];
-    for link in links {
-        for ip in [ipv4::IPV4, ipv6::IPV6] {
-            let base = match &link {
-                Some(link) => link.clone().then(ip),
-                None => DistributionKey::stack().start(ip),
-            };
-            keys.push(base.clone().then(tcp::TCP).into());
-            keys.push(base.clone().then(udp::UDP).into());
-            keys.push(base.into());
-        }
-    }
-    keys.push(
-        DistributionKey::new()
-            .pair(ipv4::SRC, ipv4::DST)
-            .pair(ipv6::SRC, ipv6::DST)
-            .pair(tcp::SRC_PORT, tcp::DST_PORT)
-            .pair(udp::SRC_PORT, udp::DST_PORT)
-            .stop_after([tcp::TCP, udp::UDP, icmp::ICMP, icmpv6::ICMPV6]),
-    );
-    keys
 }
 
 /// A registry with every built-in protocol.

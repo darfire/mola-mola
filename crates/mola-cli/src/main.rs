@@ -2,6 +2,7 @@
 
 mod allocations;
 mod bench;
+mod keys;
 mod list;
 
 use std::ffi::OsString;

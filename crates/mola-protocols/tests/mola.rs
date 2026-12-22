@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use mola_core::*;
 use mola_protocols::{arp, ethernet, ip, ipv4, registry, tcp, udp, vlan, vxlan};
 
+mod common;
+
 const A: [u8; 4] = [10, 0, 0, 1];
 const B: [u8; 4] = [10, 0, 0, 2];
 
@@ -640,9 +642,7 @@ fn each_worker_has_a_copy_of_each_tap() {
         checksums: Checksums::Unknown,
         data,
     });
-    let parallel = builder
-        .parallel(3, mola_protocols::distribution_keys())
-        .unwrap();
+    let parallel = builder.parallel(3, common::distribution_keys()).unwrap();
     parallel.run(packets, |_| ()).unwrap();
     assert_eq!(seen.load(Ordering::Relaxed), 40);
 }

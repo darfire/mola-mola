@@ -2,8 +2,11 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use common::distribution_keys;
 use mola_core::*;
-use mola_protocols::{distribution_keys, registry, tcp, udp};
+use mola_protocols::{registry, tcp, udp};
+
+mod common;
 
 /// Panics at whatever its data says, in datagrams and in streams.
 const BAD: ProtocolId = ProtocolId::new("bad");

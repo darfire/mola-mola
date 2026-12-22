@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use mola_core::*;
 use mola_protocols::tcp;
 
+mod common;
+
 const A: [u8; 4] = [10, 0, 0, 1];
 const B: [u8; 4] = [10, 0, 0, 2];
 const SYN: u8 = 0x02;
@@ -279,7 +281,7 @@ fn several_workers_give_the_same_streams() {
     let packets = packets(&datas);
     let gather = |workers| {
         let states = Streams::builder()
-            .parallel(workers, mola_protocols::distribution_keys())
+            .parallel(workers, common::distribution_keys())
             .unwrap()
             .run(packets.iter().copied(), |_| Streams::default())
             .unwrap();
