@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 use mola_core::{BuildError, CONNECTION_END, ConnectionId, Mola, Parallel, Value};
 use mola_io::ChunkReader;
-use mola_protocols::{flow_keys, registry, tls};
+use mola_protocols::{distribution_keys, registry, tls};
 
 /// What each worker finds.
 #[derive(Default)]
@@ -86,7 +86,7 @@ fn harvester(workers: usize) -> Result<Parallel<Found>, BuildError> {
                 *found.names.entry((name, None)).or_default() += 1;
             }
         })
-        .parallel(workers, flow_keys())
+        .parallel(workers, distribution_keys())
 }
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {

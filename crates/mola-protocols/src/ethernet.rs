@@ -62,6 +62,10 @@ impl PacketDissector for Ethernet {
         &[SRC, DST]
     }
 
+    fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
+        &[(SRC, DST)]
+    }
+
     fn layout(&self) -> Option<Layout> {
         // Ethernet II; IEEE 802.3 frames have a length there instead, which no
         // Ethernet type matches.

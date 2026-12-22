@@ -3,7 +3,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use mola_core::*;
-use mola_protocols::{flow_keys, registry, tcp, udp};
+use mola_protocols::{distribution_keys, registry, tcp, udp};
 
 /// Panics at whatever its data says, in datagrams and in streams.
 const BAD: ProtocolId = ProtocolId::new("bad");
@@ -394,12 +394,12 @@ fn workers_and_the_distributor_go_on() {
     };
     assert_eq!(one.len(), 199 * 2);
     // Walks every packet, since a custom key may want any layer.
-    let custom = FlowKey::custom(|layer, key| {
+    let custom = DistributionKey::custom(|layer, key| {
         key.add(layer.value(udp::SRC_PORT));
         assert!(layer.protocol != udp::UDP, "no more");
         Walk::Continue
     });
-    for keys in [flow_keys().into_iter().collect(), vec![custom]] {
+    for keys in [distribution_keys().into_iter().collect(), vec![custom]] {
         for workers in [1, 3] {
             let parallel = builder().parallel(workers, keys.clone()).unwrap();
             let run = parallel.run(packets(&datas), |_| Log::new());

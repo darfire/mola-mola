@@ -1,7 +1,7 @@
 //! Which checksums are called wrong, and which cannot be told.
 
 use mola_core::*;
-use mola_protocols::{dns, flow_keys, icmp, icmpv6, ipv4, registry, tcp, udp};
+use mola_protocols::{distribution_keys, dns, icmp, icmpv6, ipv4, registry, tcp, udp};
 
 const V4: [u8; 8] = [10, 0, 0, 1, 10, 0, 0, 2];
 const V6: [u8; 32] = {
@@ -335,7 +335,7 @@ fn workers_agree() {
         .on(tcp::BAD_CHECKSUM, |log: &mut Vec<u64>, event| {
             log.push(event.packet);
         })
-        .parallel(3, flow_keys())
+        .parallel(3, distribution_keys())
         .unwrap();
     let states = mola.run(packets, |_| Vec::new()).unwrap();
     let mut found: Vec<u64> = states.into_iter().flatten().collect();
@@ -526,7 +526,10 @@ fn forged_fragments_change_nothing() {
             true => builder.verify_checksums(),
             false => builder,
         };
-        let parallel = builder.parallel(workers, flow_keys()).unwrap().seed(1);
+        let parallel = builder
+            .parallel(workers, distribution_keys())
+            .unwrap()
+            .seed(1);
         let metrics = parallel.metrics();
         let found: u64 = parallel
             .run(packets.iter().copied(), |_| 0)

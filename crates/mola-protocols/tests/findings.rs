@@ -1,7 +1,7 @@
 //! Events about what is unusual in a TCP connection.
 
 use mola_core::*;
-use mola_protocols::{flow_keys, registry, tcp};
+use mola_protocols::{distribution_keys, registry, tcp};
 
 const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;
@@ -157,7 +157,7 @@ fn findings_can_skip_the_connection_and_workers_agree() {
     packets(&datas).iter().for_each(|p| mola.process(p));
     assert_eq!(mola.finish(), ["4 10.0.0.1:40000: 5 again at 0"]);
 
-    let workers = everything().parallel(3, flow_keys()).unwrap();
+    let workers = everything().parallel(3, distribution_keys()).unwrap();
     let logs = workers.run(packets(&datas), |_| Log::new()).unwrap();
     assert_eq!(logs.concat().len(), 6);
 }

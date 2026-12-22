@@ -45,7 +45,7 @@ mod linux {
     };
     use mola_protocols::keys::KeyLog;
     use mola_protocols::x509::{Certificate, Name};
-    use mola_protocols::{flow_keys, http, quic, registry, tls};
+    use mola_protocols::{distribution_keys, http, quic, registry, tls};
 
     /// How long packets wait for their keys.
     const WAIT: Duration = Duration::from_millis(500);
@@ -204,7 +204,7 @@ mod linux {
                 }
             })
             // With more workers, each would only know the authorities that it saw itself.
-            .parallel(1, flow_keys())
+            .parallel(1, distribution_keys())
     }
 
     fn certificate(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {

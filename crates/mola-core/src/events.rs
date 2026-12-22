@@ -15,7 +15,7 @@ use crate::keys::Key;
 use crate::mola::Marks;
 use crate::panics;
 use crate::{
-    ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, FieldId, Layer, Origin,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, FieldId, FlowKey, Layer, Origin,
     PacketEvent, Panicked, Path, PathEntry, ProtocolId, ReadAs, StreamConflict, StreamData,
     StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason,
     Value,
@@ -79,6 +79,13 @@ impl<'a, T> Notice<'a, T> {
     /// ```
     pub fn value_at(&self, label: &str, field: FieldId) -> Option<Value<'a>> {
         self.marks.layer(label)?.lasting_value(field)
+    }
+
+    /// Whose traffic this is, up to the layer with this label: the keys of the layers on
+    /// the calling tap's filter's way there, but for [unkeyed](crate::NodeMut::unkeyed)
+    /// ones. Both directions of a flow have equal keys.
+    pub fn key_at(&self, label: &str) -> Option<FlowKey> {
+        self.marks.key(label)
     }
 
     /// The connection that this is about, or that carries it: both sides' addresses

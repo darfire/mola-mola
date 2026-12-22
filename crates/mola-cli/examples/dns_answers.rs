@@ -20,7 +20,7 @@ use mola_core::{
 };
 use mola_io::ChunkReader;
 use mola_protocols::dns::{self, Section};
-use mola_protocols::{flow_keys, registry};
+use mola_protocols::{distribution_keys, registry};
 
 /// What a response has in common with its query.
 #[derive(PartialEq, Eq, Hash)]
@@ -125,7 +125,7 @@ fn matcher(workers: usize) -> Result<Parallel<Found>, BuildError> {
                 });
             }
         })
-        .parallel(workers, flow_keys())
+        .parallel(workers, distribution_keys())
 }
 
 /// The ID and first question of a message, if it has one.

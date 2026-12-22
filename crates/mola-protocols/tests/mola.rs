@@ -640,7 +640,9 @@ fn each_worker_has_a_copy_of_each_tap() {
         checksums: Checksums::Unknown,
         data,
     });
-    let parallel = builder.parallel(3, mola_protocols::flow_keys()).unwrap();
+    let parallel = builder
+        .parallel(3, mola_protocols::distribution_keys())
+        .unwrap();
     parallel.run(packets, |_| ()).unwrap();
     assert_eq!(seen.load(Ordering::Relaxed), 40);
 }
@@ -899,4 +901,98 @@ fn labels_name_the_layers_of_the_way_taken() {
     assert_eq!(mola.state_of(alike), &alike_found);
     assert_eq!(mola.state_of(plain), &[" None None None"]);
     assert_eq!(mola.finish(), [0, 0], "no labels of its own");
+}
+
+/// UDP between two hosts inside VXLAN, from the first to the second or back. Each layer
+/// swaps its addresses on the way back, but the tunnel goes to port 4789 both ways.
+fn in_tunnel(back: bool, vni: u8, mac: u8) -> Vec<u8> {
+    let swap = |a: Vec<u8>, b: Vec<u8>| {
+        if back {
+            [b, a].concat()
+        } else {
+            [a, b].concat()
+        }
+    };
+    let ethernet = |macs: Vec<u8>, payload: &[u8]| [macs, vec![8, 0], payload.to_vec()].concat();
+    let ipv4 = |addresses: Vec<u8>, payload: &[u8]| {
+        let mut packet = vec![0x45, 0];
+        packet.extend((20 + payload.len() as u16).to_be_bytes());
+        packet.extend([0, 1, 0, 0, 64, 17, 0, 0]);
+        [packet, addresses, payload.to_vec()].concat()
+    };
+    let ports = swap(1000u16.to_be_bytes().into(), 2000u16.to_be_bytes().into());
+    let inner = udp(0, 0, b"hi");
+    let inner = [ports, inner[4..].to_vec()].concat();
+    let inner = ipv4(swap(vec![192, 168, 0, 3], vec![192, 168, 0, 4]), &inner);
+    let inner = ethernet(swap(vec![2, 0, 0, 0, 0, 3], vec![2, 0, 0, 0, 0, 4]), &inner);
+    let vxlan = [vec![8, 0, 0, 0, 0, 0, vni, 0], inner].concat();
+    let outer = ipv4(swap(A.into(), B.into()), &udp(50000, 4789, &vxlan));
+    ethernet(
+        swap(vec![2, 0, 0, 0, 0, mac], vec![2, 0, 0, 0, 0, 2]),
+        &outer,
+    )
+}
+
+/// VXLAN with "outer" and "inner" IP layers; `link` makes the first Ethernet node.
+fn tunnel_graph(link: impl Fn(&mut Graph) -> NodeId) -> Graph {
+    Graph::build(|g| {
+        let link = link(g);
+        let udp = g.at(link).then(ipv4::IPV4).label("outer").then(udp::UDP);
+        let inside = udp.with(udp::DST_PORT, 4789u16).then(vxlan::VXLAN);
+        inside
+            .then(ethernet::ETHERNET)
+            .then(ipv4::IPV4)
+            .label("inner")
+            .then(udp::UDP);
+    })
+}
+
+/// The keys of each packet up to the outer and the inner IP layer.
+fn keys_of(graph: Graph, packets: &[Vec<u8>]) -> Vec<(FlowKey, FlowKey)> {
+    let mut mola = Mola::new(registry())
+        .filter([graph])
+        .on(PACKET, |keys: &mut Vec<_>, packet| {
+            let (outer, inner) = (packet.key_at("outer"), packet.key_at("inner"));
+            assert!(packet.key_at("nowhere").is_none());
+            keys.push((outer.unwrap(), inner.unwrap()));
+        })
+        .build(Vec::new())
+        .unwrap();
+    run(&mut mola, packets);
+    mola.finish()
+}
+
+#[test]
+fn keys_of_layers() {
+    let packets = [
+        in_tunnel(false, 7, 1),
+        in_tunnel(true, 7, 1),
+        in_tunnel(false, 8, 1),
+        in_tunnel(false, 7, 9),
+    ];
+    let keys = keys_of(tunnel_graph(|g| g.start(ethernet::ETHERNET).id()), &packets);
+    let [
+        (outer, inner),
+        (outer_back, inner_back),
+        (_, other_vni),
+        (_, other_mac),
+    ] = &keys[..]
+    else {
+        panic!("{keys:?}");
+    };
+    // Both directions are one flow, but not the same way.
+    assert_eq!((outer, inner), (outer_back, inner_back));
+    assert!(inner.same_way(inner) && !inner.same_way(inner_back));
+    // The outer layers and the VNI are part of the inner key; nothing inner is part of
+    // the outer one.
+    assert_ne!(inner, other_vni);
+    assert_ne!(inner, other_mac);
+    assert_eq!(outer, &keys[2].0);
+    assert_ne!(outer, inner);
+    assert_eq!(format!("{outer:?}").matches('=').count(), 4, "{outer:?}");
+    // Without the outer MACs, a router on the way does not matter.
+    let unkeyed = tunnel_graph(|g| g.start(ethernet::ETHERNET).unkeyed().id());
+    let keys = keys_of(unkeyed, &packets);
+    assert_eq!(keys[0].1, keys[3].1);
+    assert_ne!(keys[0].1, keys[2].1);
 }

@@ -12,7 +12,8 @@ use crate::event::FieldSource;
 use crate::events::{
     Asking, Asks, Callback, Callbacks, ConnectionStart, ProtocolEvent, Slot, States, bit,
 };
-use crate::graph::Matching;
+use crate::graph::{Matching, OnPath};
+use crate::keys::FlowKey;
 use crate::keys::Key;
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
@@ -24,8 +25,8 @@ use crate::streams::StreamOut;
 use crate::tap::Source as Initial;
 use crate::{
     BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction, Discard,
-    DissectError, EventId, EventType, FieldId, FlowKey, Fragment, Graph, Keys, Layer, LayerContext,
-    Next, Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId,
+    DissectError, DistributionKey, EventId, EventType, FieldId, Fragment, Graph, Keys, Layer,
+    LayerContext, Next, Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId,
     ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal, Stats, StreamConflict,
     StreamData, StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Tap, TapHandle,
     Timestamp, Undissected, UndissectedReason, Value,
@@ -285,12 +286,12 @@ impl<S> Builder<S> {
     ///
     /// # Panics
     ///
-    /// If a [stack key](crate::FlowKey::stack) does not work with the registered
+    /// If a [stack key](crate::DistributionKey::stack) does not work with the registered
     /// protocols; the message says why.
     pub fn parallel(
         self,
         workers: usize,
-        keys: impl IntoIterator<Item = FlowKey>,
+        keys: impl IntoIterator<Item = DistributionKey>,
     ) -> Result<Parallel<S>, BuildError> {
         Parallel::new(self.setup()?, workers, keys.into_iter().collect())
     }
@@ -727,7 +728,7 @@ impl<S> Live<S> {
             verifiable: true,
         };
         if matched && !setup.plan.wants_layers() {
-            walk.end(&whole, false);
+            walk.end(&whole, &Keys::new(), false);
             return;
         }
         let mut keys = Keys(recycle(walk.live.keys.pop().unwrap_or_default()));
@@ -852,8 +853,8 @@ enum Step {
     Layer {
         place: Place,
         error: Option<DissectError>,
-        /// How many keys there were, its own included.
-        keys: usize,
+        /// Which keys are its own; those before are of the layers below.
+        keys: Range<usize>,
         track: Option<Track>,
         /// Where its events are in [`Live::events`].
         events: Range<usize>,
@@ -1039,7 +1040,7 @@ impl<S> Walk<'_, S> {
             let step = Step::Layer {
                 place,
                 error: parsed.next.as_ref().err().copied(),
-                keys: keys.0.len(),
+                keys: own_keys..keys.0.len(),
                 track,
                 events,
             };
@@ -1089,7 +1090,7 @@ impl<S> Walk<'_, S> {
             self.settle(true, buffer, keys);
         }
         let complete = self.all;
-        self.end(buffer, complete);
+        self.end(buffer, keys, complete);
     }
 
     /// Handles a piece of a larger payload. Returns `None` if it can be analyzed
@@ -1221,14 +1222,9 @@ impl<S> Walk<'_, S> {
                         let from = live.marks.len();
                         let marks = &mut live.marks;
                         let graphs = self.setup.plan.graphs();
-                        live.matching
-                            .labels_in(graphs, range.clone(), |label, step| {
-                                marks.push(Mark {
-                                    bit: *bit,
-                                    label,
-                                    step,
-                                });
-                            });
+                        live.matching.path_in(graphs, range.clone(), |at| {
+                            marks.push(Mark { bit: *bit, at });
+                        });
                         marks[from..].reverse();
                     }
                 }
@@ -1272,7 +1268,7 @@ impl<S> Walk<'_, S> {
             }
             self.live.state.active = inside;
             match &self.live.steps[index] {
-                Step::Undissected { .. } => self.report_rest(index, buffer),
+                Step::Undissected { .. } => self.report_rest(index, buffer, keys),
                 Step::Layer { .. } => self.report_layer(index, buffer, keys),
             }
             self.apply_skips();
@@ -1288,7 +1284,7 @@ impl<S> Walk<'_, S> {
         }
     }
 
-    fn report_rest(&mut self, index: usize, buffer: &Buffer<'_>) {
+    fn report_rest(&mut self, index: usize, buffer: &Buffer<'_>, keys: &Keys<'_>) {
         let callbacks = &self.setup.callbacks.undissected;
         let live = &mut *self.live;
         let Step::Undissected { depth, what } = &live.steps[index] else {
@@ -1296,7 +1292,7 @@ impl<S> Walk<'_, S> {
         };
         if !callbacks.is_empty() {
             let marks = (&live.marks[..], &live.steps[..], &live.tracker);
-            let marks = MarksOf::new(marks, buffer, &self.setup.registry);
+            let marks = MarksOf::new(marks, (buffer, keys), &self.setup.registry);
             let mut notice = Notice {
                 packet: self.packet.number,
                 timestamp: self.packet.timestamp,
@@ -1332,7 +1328,7 @@ impl<S> Walk<'_, S> {
         if !wanted.is_empty() {
             let mut notice = layer(entry, buffer, *place, *error, self.packet);
             let marks = (&live.marks[..], &live.steps[..], &live.tracker);
-            let marks = MarksOf::new(marks, buffer, &setup.registry);
+            let marks = MarksOf::new(marks, (buffer, keys), &setup.registry);
             notice.marks = Marks(marks.as_ref());
             // Its own connection, if it is to have one, is not known yet.
             if track.is_none() {
@@ -1344,7 +1340,7 @@ impl<S> Walk<'_, S> {
         }
         if let Some(track) = track {
             let (tracker, state) = (&mut live.tracker, &mut live.state);
-            let keys = &keys.0[..*count];
+            let keys = &keys.0[..count.end];
             let streams = InStreams::of(setup, live.matching.after_tag(index));
             let (within, done) = follow(
                 setup,
@@ -1368,7 +1364,7 @@ impl<S> Walk<'_, S> {
         }
         live.state.active = inside;
         let marks = (&live.marks[..], &live.steps[..], &live.tracker);
-        let marks = MarksOf::new(marks, buffer, &setup.registry);
+        let marks = MarksOf::new(marks, (buffer, keys), &setup.registry);
         for (id, range) in &live.events[events.clone()] {
             let Notice {
                 packet,
@@ -1405,14 +1401,14 @@ impl<S> Walk<'_, S> {
     }
 
     /// The packet is done. `complete` says that every layer was noted.
-    fn end(&mut self, buffer: &Buffer<'_>, complete: bool) {
+    fn end(&mut self, buffer: &Buffer<'_>, keys: &Keys<'_>, complete: bool) {
         let callbacks = &self.setup.callbacks.packet;
         if !self.matched || callbacks.is_empty() {
             return;
         }
         let live = &mut *self.live;
         let marks = (&live.marks[..], &live.steps[..], &live.tracker);
-        let marks = MarksOf::new(marks, buffer, &self.setup.registry);
+        let marks = MarksOf::new(marks, (buffer, keys), &self.setup.registry);
         let mut event = PacketEvent {
             packet: self.packet,
             registry: &self.setup.registry,
@@ -1576,12 +1572,11 @@ fn layer_of<'a>(
     }
 }
 
-/// A labelled node of a tap's filter, and the step of the layer that took it.
+/// A layer on the path that a tap's filter took, or a label there; the step is its tag.
 #[derive(Debug, Clone, Copy)]
 struct Mark {
     bit: u64,
-    label: &'static str,
-    step: usize,
+    at: OnPath,
 }
 
 /// What callbacks can ask about the layers that the labels of their filter name.
@@ -1598,6 +1593,7 @@ impl fmt::Debug for Marks<'_> {
 struct MarksOf<'a> {
     marks: &'a [Mark],
     steps: &'a [Step],
+    keys: &'a [Key<'a>],
     buffer: &'a Buffer<'a>,
     entries: &'a [Entry],
     asks: &'a Asks,
@@ -1607,12 +1603,13 @@ impl<'a> MarksOf<'a> {
     /// Kept by whoever makes the events, which point to it, so that those stay small.
     fn new(
         (marks, steps, tracker): (&'a [Mark], &'a [Step], &'a Tracker),
-        buffer: &'a Buffer<'a>,
+        (buffer, keys): (&'a Buffer<'a>, &'a Keys<'a>),
         registry: &'a Registry,
     ) -> Option<Self> {
         (!marks.is_empty()).then_some(MarksOf {
             marks,
             steps,
+            keys: &keys.0,
             buffer,
             entries: registry.entries(),
             asks: tracker.asks(),
@@ -1636,17 +1633,30 @@ impl<'a> Marks<'a> {
     }
 
     pub(crate) fn labels(self) -> impl Iterator<Item = &'static str> {
-        let first = move |(at, mark): (usize, &'a Mark)| {
-            let earlier = self.own().take(at).any(|other| other.label == mark.label);
-            (!earlier).then_some(mark.label)
-        };
-        self.own().enumerate().filter_map(first)
+        let labels = self
+            .own()
+            .enumerate()
+            .filter_map(|(at, mark)| Some((at, mark.at.label?)));
+        labels.filter_map(move |(at, label)| {
+            let earlier = self
+                .own()
+                .take(at)
+                .any(|other| other.at.label == Some(label));
+            (!earlier).then_some(label)
+        })
+    }
+
+    /// The innermost mark of this label.
+    fn labelled(self, label: &str) -> Option<&'a Mark> {
+        self.own()
+            .filter(|mark| mark.at.label == Some(label))
+            .last()
     }
 
     pub(crate) fn layer(self, label: &str) -> Option<Layer<'a>> {
         let of = self.0?;
-        let mark = self.own().filter(|mark| mark.label == label).last()?;
-        let Step::Layer { place, error, .. } = &of.steps[mark.step] else {
+        let mark = self.labelled(label)?;
+        let Step::Layer { place, error, .. } = &of.steps[mark.at.tag] else {
             return None;
         };
         Some(layer_of(
@@ -1655,6 +1665,32 @@ impl<'a> Marks<'a> {
             *place,
             *error,
         ))
+    }
+
+    /// The key of the flow up to the layer of this label: those of the layers on the way
+    /// of the same graph, outermost first, but for the unkeyed ones.
+    pub(crate) fn key(self, label: &str) -> Option<FlowKey> {
+        let of = self.0?;
+        let mark = self.labelled(label)?;
+        let (graph, last) = (mark.at.index, mark.at.tag);
+        let on_way = |other: &&Mark| {
+            let at = other.at;
+            at.index == graph && at.label.is_none() && at.tag <= last && at.keyed
+        };
+        let mut key = FlowKey::default();
+        for (layer, mark) in self.own().filter(on_way).enumerate() {
+            let Step::Layer { place, keys, .. } = &of.steps[mark.at.tag] else {
+                continue;
+            };
+            let entry = &of.entries[place.entry];
+            key.push(
+                layer,
+                entry.protocol,
+                &of.keys[keys.clone()],
+                entry.endpoints,
+            );
+        }
+        Some(key)
     }
 }
 
@@ -2170,6 +2206,11 @@ impl<'a> PacketEvent<'a> {
     /// A value of that layer; see [`Notice::value_at`].
     pub fn value_at(&self, label: &str, field: FieldId) -> Option<Value<'a>> {
         self.marks.layer(label)?.lasting_value(field)
+    }
+
+    /// Whose traffic this is, up to that layer; see [`Notice::key_at`].
+    pub fn key_at(&self, label: &str) -> Option<FlowKey> {
+        self.marks.key(label)
     }
 }
 

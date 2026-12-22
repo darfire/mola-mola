@@ -80,8 +80,8 @@ pub(crate) fn take() -> Vec<Panicked> {
     WAITING.take()
 }
 
-/// Runs a flow key's function. One that panics adds nothing more to the key.
-pub(crate) fn flow_key(run: impl FnOnce() -> crate::Walk) -> crate::Walk {
+/// Runs a distribution key's function. One that panics adds nothing more to the key.
+pub(crate) fn distribution_key(run: impl FnOnce() -> crate::Walk) -> crate::Walk {
     guard(None, run).unwrap_or(crate::Walk::Stop)
 }
 

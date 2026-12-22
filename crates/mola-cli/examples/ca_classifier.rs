@@ -18,7 +18,7 @@ use mola_core::{
 };
 use mola_io::ChunkReader;
 use mola_protocols::x509::{Certificate, Name};
-use mola_protocols::{flow_keys, over_ip, registry, tcp, tls};
+use mola_protocols::{distribution_keys, over_ip, registry, tcp, tls};
 
 /// What each worker finds.
 #[derive(Default)]
@@ -83,7 +83,7 @@ fn classifier(workers: usize) -> Result<Parallel<Found>, BuildError> {
         })
         // Both sides of a connection go to the same worker. Other packets go to
         // none.
-        .parallel(workers, flow_keys())?
+        .parallel(workers, distribution_keys())?
         .distribute_only([https()])
 }
 

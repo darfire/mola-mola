@@ -26,7 +26,7 @@ mod linux {
 
     use mola_afpacket::AfPacket;
     use mola_core::{FieldId, Metrics, Mola, Notice, ProtocolEvent, Until};
-    use mola_protocols::{dns, flow_keys, registry, tls};
+    use mola_protocols::{distribution_keys, dns, registry, tls};
 
     const WORKERS: usize = 2;
 
@@ -74,7 +74,7 @@ mod linux {
                     connection.skip();
                 }
             })
-            .parallel(WORKERS, flow_keys())?;
+            .parallel(WORKERS, distribution_keys())?;
         let metrics = parallel.metrics();
         let current = metrics.clone();
         std::thread::spawn(move || {

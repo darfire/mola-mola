@@ -217,7 +217,8 @@ pub trait PacketDissector: Send + Sync {
     fn fields(&self) -> &'static [FieldId];
 
     /// The fields that tell the protocol's traffic apart, such as addresses or
-    /// ports. Flow keys use them, and a [`Graph`](crate::Graph) can test them.
+    /// ports. [Flow keys](crate::FlowKey) and distribution keys use them, and a
+    /// [`Graph`](crate::Graph) can test them.
     ///
     /// They are located in every packet, so list only what is needed.
     fn keys(&self) -> &'static [FieldId] {
@@ -270,7 +271,7 @@ pub trait PacketDissector: Send + Sync {
     }
 
     /// The shape of the protocol's header in the usual case, if it has a fixed
-    /// one. Flow keys at fixed offsets need it for every protocol but the last
+    /// one. Distribution keys at fixed offsets need it for every protocol but the last
     /// in their stack.
     fn layout(&self) -> Option<Layout> {
         None
@@ -349,10 +350,10 @@ pub enum NextProtocol {
     /// Always this protocol, such as Ethernet inside VXLAN.
     Always(ProtocolId),
     /// Perhaps as one of several big-endian numbers, at these places, such as a
-    /// port. Nothing else can follow. A flow key that goes further must check
+    /// port. Nothing else can follow. A distribution key that goes further must check
     /// something itself.
     AnyOf(&'static [Range<usize>], ProtocolId),
-    /// Not in a way that a fixed offset can check. A flow key that goes further
+    /// Not in a way that a fixed offset can check. A distribution key that goes further
     /// must check something itself.
     Unknown,
 }

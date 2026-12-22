@@ -60,11 +60,11 @@ pub struct RunStats {
     /// Fragments held back now, until the first of their payload tells where they
     /// go.
     pub fragments_waiting: usize,
-    /// Panics caught in [custom flow keys](crate::FlowKey::custom), which no event
+    /// Panics caught in [custom distribution keys](crate::DistributionKey::custom), which no event
     /// reports.
     pub key_panics: u64,
     /// Each worker, in order. One with much more than the others has a connection
-    /// that cannot be split, or a flow key that spreads badly.
+    /// that cannot be split, or a distribution key that spreads badly.
     pub workers: Vec<Stats>,
 }
 

@@ -56,7 +56,7 @@ graph LR
 |---|---|
 | `Parallel<S>` | Several engines, one per worker thread, sharing the `Setup`; each has its own `Live` and its own copy of each tap's state. |
 | `Distributor` (internal) | Reads only the layers that the key needs, and sends each packet to its worker. |
-| `FlowKey`, `KeyBuilder`, `StackKey` | The distribution key, which keeps both sides of a conversation on one worker. |
+| `DistributionKey`, `KeyBuilder`, `StackKey` | The distribution key, which keeps both sides of a conversation on one worker. |
 | `Capture`, `CaptureRun` | Where packets come from (a file, live), and each worker's result of a run over it. |
 
 ### Dissectors

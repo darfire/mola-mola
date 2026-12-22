@@ -17,7 +17,7 @@ use std::process::ExitCode;
 
 use mola_core::{Graph, Mola, Tap};
 use mola_io::ChunkReader;
-use mola_protocols::{dns, flow_keys, over_ip, registry, tcp, tls, udp};
+use mola_protocols::{distribution_keys, dns, over_ip, registry, tcp, tls, udp};
 
 /// How many times each name was seen.
 type Names = HashMap<String, u64>;
@@ -77,7 +77,7 @@ fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     let (builder, dns) = Mola::new(registry()).tap(dns_names());
     let (builder, tls) = builder.tap(tls_names());
     // Both sides of a connection go to the same worker.
-    let parallel = builder.parallel(workers, flow_keys())?;
+    let parallel = builder.parallel(workers, distribution_keys())?;
     let mut capture = ChunkReader::open(file)?;
     let run = parallel.run_capture(&mut capture, |_| ())?;
 

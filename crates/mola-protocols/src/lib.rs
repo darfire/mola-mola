@@ -42,7 +42,7 @@ pub mod vxlan;
 pub mod websocket;
 pub mod x509;
 
-use mola_core::{FlowKey, Graph, LinkType, NodeMut, ProtocolId, Registry, Selector};
+use mola_core::{DistributionKey, Graph, LinkType, NodeMut, ProtocolId, Registry, Selector};
 
 /// Adds IP over any link that this crate reads, then `protocol`, to a filter's graph:
 /// Ethernet, a Linux cooked capture, loopback or nothing at all, any VLAN tags, then IPv4,
@@ -89,7 +89,7 @@ pub fn over_ip(graph: &mut Graph, protocol: ProtocolId) -> NodeMut<'_> {
 /// without ports go by their addresses. A walk-based key comes last, for
 /// everything else. UDP tunnels such as VXLAN set their outer source port from
 /// the inner flow, so tunneled traffic spreads too.
-pub fn flow_keys() -> Vec<FlowKey> {
+pub fn distribution_keys() -> Vec<DistributionKey> {
     use ethernet::ETHERNET;
     use sll::SLL;
     use sll::v2::SLL2;
@@ -107,16 +107,16 @@ pub fn flow_keys() -> Vec<FlowKey> {
                 (udp::UDP, udp::SRC_PORT, udp::DST_PORT),
             ] {
                 let stack = base.iter().copied().chain([transport]);
-                let key = FlowKey::stack(stack)
+                let key = DistributionKey::stack(stack)
                     .pair(-2, src, dst)
                     .pair(-1, src_port, dst_port);
                 keys.push(key.into());
             }
-            keys.push(FlowKey::stack(base).pair(-1, src, dst).into());
+            keys.push(DistributionKey::stack(base).pair(-1, src, dst).into());
         }
     }
     keys.push(
-        FlowKey::new()
+        DistributionKey::new()
             .pair(ipv4::SRC, ipv4::DST)
             .pair(ipv6::SRC, ipv6::DST)
             .pair(tcp::SRC_PORT, tcp::DST_PORT)

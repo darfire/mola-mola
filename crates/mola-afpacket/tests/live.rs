@@ -259,7 +259,7 @@ fn workers_follow_connections_until_stopped() {
                 found.0 += 1;
             })
             .on(CONNECTION_END, |found, end| found.1.push(end.reason))
-            .parallel(workers, mola_protocols::flow_keys())
+            .parallel(workers, mola_protocols::distribution_keys())
             .unwrap()
             .run_capture(&mut capture, |_| Default::default())
             .unwrap();

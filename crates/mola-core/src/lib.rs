@@ -60,11 +60,13 @@ pub use events::{
 };
 pub use graph::{Graph, NodeId, NodeMut, Test};
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
-pub use keys::Keys;
+pub use keys::{FlowKey, Keys};
 pub use mola::{Builder, Layers, MAX_LAYERS, Mola, PacketEvent};
 pub use packet::{Checksums, LinkType, Packet, Timestamp};
 pub use panics::Panicked;
-pub use parallel::{FlowKey, KeyBuilder, PacketBlock, Parallel, StackKey, Walk, WorkerPanicked};
+pub use parallel::{
+    DistributionKey, KeyBuilder, PacketBlock, Parallel, StackKey, Walk, WorkerPanicked,
+};
 pub use path::{Path, PathEntry};
 pub use plan::BuildError;
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};

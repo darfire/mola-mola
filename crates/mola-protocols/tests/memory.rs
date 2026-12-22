@@ -11,7 +11,7 @@ use mola_core::{
     Builder, CONNECTION_PACKET, Capture, CaptureStats, Captured, Checksums, LinkType, Mola, Packet,
     PacketBlock, Stats, Timestamp,
 };
-use mola_protocols::{flow_keys, http, http2, registry, tcp};
+use mola_protocols::{distribution_keys, http, http2, registry, tcp};
 
 #[path = "common/veil.rs"]
 mod veil;
@@ -359,7 +359,7 @@ fn the_limit_holds() {
         // Not because nothing was kept.
         let kept = most.connections.open + most.fragments.open;
         assert!(kept > 5, "{name}: {most:?}");
-        let parallel = builder(limit).parallel(2, flow_keys()).unwrap();
+        let parallel = builder(limit).parallel(2, distribution_keys()).unwrap();
         let several = peak(|| {
             let mut source = Source {
                 flood,

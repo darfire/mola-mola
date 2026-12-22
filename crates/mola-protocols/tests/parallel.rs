@@ -104,13 +104,13 @@ fn packets(frames: &[Vec<u8>]) -> Vec<Packet<'_>> {
 
 /// Workers that keep every event.
 fn parallel(workers: usize) -> Parallel<Vec<Event>> {
-    by(workers, mola_protocols::flow_keys()).unwrap()
+    by(workers, mola_protocols::distribution_keys()).unwrap()
 }
 
 /// The same, with other keys.
 fn by(
     workers: usize,
-    keys: impl IntoIterator<Item = FlowKey>,
+    keys: impl IntoIterator<Item = DistributionKey>,
 ) -> Result<Parallel<Vec<Event>>, BuildError> {
     keep_streams(keep_connections(keep_layers(mola_protocols::registry()))).parallel(workers, keys)
 }
@@ -344,7 +344,7 @@ fn timeouts_happen_on_a_quiet_link() {
             .on(CONNECTION_END, |ends: &mut Vec<EndReason>, end| {
                 ends.push(end.reason);
             })
-            .parallel(workers, mola_protocols::flow_keys())
+            .parallel(workers, mola_protocols::distribution_keys())
             .unwrap()
             .run_capture(&mut source, |_| Vec::new())
             .unwrap();
@@ -374,7 +374,7 @@ fn a_custom_key_decides_too() {
     let frames = traffic();
     let packets = packets(&frames);
     // By source address only.
-    let key = FlowKey::custom(|layer, key| {
+    let key = DistributionKey::custom(|layer, key| {
         if layer.protocol == ipv4::IPV4 {
             key.add(layer.value(ipv4::SRC));
             return Walk::Stop;
@@ -407,7 +407,7 @@ fn a_panicking_worker_ends_the_run_with_an_error() {
                 panic!("on purpose");
             }
         })
-        .parallel(3, mola_protocols::flow_keys())
+        .parallel(3, mola_protocols::distribution_keys())
         .unwrap()
         .run(packets.iter().copied(), |worker| worker);
     let error = result.err().unwrap();
@@ -416,9 +416,9 @@ fn a_panicking_worker_ends_the_run_with_an_error() {
 
 #[test]
 fn workers_need_keys_that_are_keys() {
-    let refused = |keys: Vec<FlowKey>| by(2, keys).err();
-    assert_eq!(refused(vec![]), Some(BuildError::NoFlowKey));
-    let ttl = FlowKey::new().field(ipv4::TTL);
+    let refused = |keys: Vec<DistributionKey>| by(2, keys).err();
+    assert_eq!(refused(vec![]), Some(BuildError::NoDistributionKey));
+    let ttl = DistributionKey::new().field(ipv4::TTL);
     assert_eq!(refused(vec![ttl]), Some(BuildError::NotAKey(ipv4::TTL)));
     let mss = ip(&[tcp::TCP], [Test::Is(tcp::MSS, 1460u16.into())]);
     let refused = parallel(2).distribute_only([mss]).err();
@@ -611,7 +611,7 @@ fn options_and_tags_keep_a_conversation_on_one_worker() {
 #[test]
 fn a_vxlan_key_follows_the_inner_conversation() {
     use mola_protocols::{ethernet, vxlan};
-    let key = FlowKey::stack([
+    let key = DistributionKey::stack([
         ethernet::ETHERNET,
         ipv4::IPV4,
         udp::UDP,
@@ -658,18 +658,28 @@ fn stack_keys_that_cannot_compile_are_refused() {
             .unwrap_or_default()
     };
     let eth = ethernet::ETHERNET;
-    let message = refused(FlowKey::stack([eth, ipv4::IPV4, udp::UDP, vxlan::VXLAN]));
+    let message = refused(DistributionKey::stack([
+        eth,
+        ipv4::IPV4,
+        udp::UDP,
+        vxlan::VXLAN,
+    ]));
     assert!(
         message.contains("does not say what it carries"),
         "{message}"
     );
-    let message = refused(FlowKey::stack([eth, tcp::TCP]));
+    let message = refused(DistributionKey::stack([eth, tcp::TCP]));
     assert!(message.contains("nothing leads from"), "{message}");
-    let message = refused(FlowKey::stack([eth, ipv4::IPV4]).field(5, ipv4::SRC));
+    let message = refused(DistributionKey::stack([eth, ipv4::IPV4]).field(5, ipv4::SRC));
     assert!(message.contains("outside a stack"), "{message}");
-    let message = refused(FlowKey::stack([eth, ipv4::IPV4]).field(0, ipv4::SRC));
+    let message = refused(DistributionKey::stack([eth, ipv4::IPV4]).field(0, ipv4::SRC));
     assert!(message.contains("is not a field of"), "{message}");
-    let message = refused(FlowKey::stack([eth, ipv4::IPV4, tcp::TCP, udp::UDP]));
+    let message = refused(DistributionKey::stack([
+        eth,
+        ipv4::IPV4,
+        tcp::TCP,
+        udp::UDP,
+    ]));
     assert!(
         message.contains("does not say what it carries"),
         "{message}"
@@ -683,7 +693,7 @@ fn distributed(filter: &[Graph], packets: &[Packet<'_>], fast: bool) -> Vec<u64>
         .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number);
         })
-        .parallel(3, mola_protocols::flow_keys())
+        .parallel(3, mola_protocols::distribution_keys())
         .unwrap()
         .fixed_offsets(fast)
         .distribute_only(filter.to_vec())
@@ -867,7 +877,7 @@ fn workers_give_each_tap_what_one_engine_does() {
     for workers in [1, 3] {
         let (parallel, web, dns) = builder();
         let parallel = parallel
-            .parallel(workers, mola_protocols::flow_keys())
+            .parallel(workers, mola_protocols::distribution_keys())
             .unwrap();
         parallel.run(packets.iter().copied(), |_| ()).unwrap();
         let web = parallel.take(web);
@@ -887,7 +897,9 @@ fn packets_that_no_tap_takes_are_not_distributed() {
             let count = Tap::new(0u64).on(PACKET, |count, _| *count += 1);
             builder = builder.tap(count).0;
         }
-        let parallel = builder.parallel(2, mola_protocols::flow_keys()).unwrap();
+        let parallel = builder
+            .parallel(2, mola_protocols::distribution_keys())
+            .unwrap();
         let metrics = parallel.metrics();
         parallel.run(packets.iter().copied(), |_| ()).unwrap();
         metrics.read().filtered_out

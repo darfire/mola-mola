@@ -459,7 +459,7 @@ fn several_workers_find_the_same() {
         datas.push(segment(client, PORT, false, 7, ACK, &message[1..]));
     }
     let gather = |workers| {
-        let keys = mola_protocols::flow_keys();
+        let keys = mola_protocols::distribution_keys();
         let logs = notes().parallel(workers, keys).unwrap();
         let logs = logs.run(packets(&datas), |_| Log::new()).unwrap();
         let mut all: Log = logs.into_iter().flatten().collect();

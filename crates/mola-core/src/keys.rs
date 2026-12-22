@@ -1,6 +1,7 @@
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
-use crate::{Field, FieldId, Value};
+use crate::{Field, FieldId, ProtocolId, Value};
 
 /// The key fields found so far in one packet, outermost layer first.
 ///
@@ -81,6 +82,11 @@ impl<'a> Key<'a> {
         self.id.decoder()(self.layer, self.start as usize..self.end as usize)
     }
 
+    /// Its bytes.
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        &self.layer[self.start as usize..self.end as usize]
+    }
+
     pub(crate) fn field(&self) -> Field<'a> {
         Field::located(
             self.id,
@@ -88,6 +94,92 @@ impl<'a> Key<'a> {
             self.offset as usize,
             self.start as usize..self.end as usize,
         )
+    }
+}
+
+/// Whose traffic a packet is, up to one of its layers: the [keys](crate::PacketDissector::keys)
+/// of the layers on the way of a filter to a node, outermost first, such as the MAC
+/// addresses, the outer IP addresses, the ports, the VXLAN VNI and the inner IP
+/// addresses. See [`Notice::key_at`](crate::Notice::key_at).
+///
+/// Both directions of a flow have equal keys: keys that swap places in replies, such as
+/// source and destination addresses, are kept in one order.
+/// [`same_way`](Self::same_way) also tells the directions apart.
+#[derive(Clone, Default)]
+pub struct FlowKey {
+    bytes: Vec<u8>,
+    /// A bit for each layer: whether this packet had its pairs the other way around.
+    swapped: u64,
+    /// For showing it: each value.
+    shown: Vec<(FieldId, Value<'static>)>,
+}
+
+impl FlowKey {
+    /// Whether this is the same flow in the same direction.
+    pub fn same_way(&self, other: &Self) -> bool {
+        self == other && self.swapped == other.swapped
+    }
+
+    /// Adds the layer at `index` among those of the key: its protocol, then its keys
+    /// that swap places, in one order, then its others.
+    pub(crate) fn push(
+        &mut self,
+        index: usize,
+        protocol: ProtocolId,
+        keys: &[Key<'_>],
+        pairs: &[(FieldId, FieldId)],
+    ) {
+        self.bytes.extend(protocol.number().to_le_bytes());
+        let find = |id: FieldId| keys.iter().find(|key| key.id == id);
+        let side = |of: fn(&(FieldId, FieldId)) -> FieldId| {
+            let mut side = Vec::new();
+            for pair in pairs {
+                let bytes = find(of(pair)).map_or(&[][..], Key::bytes);
+                side.extend((bytes.len() as u16).to_le_bytes());
+                side.extend(bytes);
+            }
+            side
+        };
+        let (a, b) = (side(|pair| pair.0), side(|pair| pair.1));
+        let swapped = a > b;
+        if swapped && index < 64 {
+            self.swapped |= 1 << index;
+        }
+        let (first, second) = if swapped { (b, a) } else { (a, b) };
+        self.bytes.extend(first);
+        self.bytes.extend(second);
+        let in_pairs = |id: FieldId| pairs.iter().any(|(x, y)| *x == id || *y == id);
+        for key in keys.iter().filter(|key| !in_pairs(key.id)) {
+            self.bytes.extend(key.id.number().to_le_bytes());
+            self.bytes.extend((key.bytes().len() as u16).to_le_bytes());
+            self.bytes.extend(key.bytes());
+        }
+        self.shown
+            .extend(keys.iter().map(|key| (key.id, key.value().into_owned())));
+    }
+}
+
+impl PartialEq for FlowKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for FlowKey {}
+
+impl Hash for FlowKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
+
+impl std::fmt::Debug for FlowKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut list = f.debug_list();
+        for (id, value) in &self.shown {
+            list.entry(&format_args!("{id}={value}"));
+        }
+        list.finish()
     }
 }
 

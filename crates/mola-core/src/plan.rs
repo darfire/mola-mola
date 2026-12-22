@@ -15,9 +15,9 @@ pub enum BuildError {
     UnknownProtocol(ProtocolId),
     /// No registered protocol declares this event.
     UnknownEvent(EventId),
-    /// A flow key uses a field of a protocol that is not registered.
+    /// A distribution key uses a field of a protocol that is not registered.
     UnknownField(FieldId),
-    /// A flow key uses a field that its protocol does not list as a
+    /// A distribution key uses a field that its protocol does not list as a
     /// [key](crate::PacketDissector::keys).
     NotAKey(FieldId),
     /// A node of a filter tests a field that is not of its protocol.
@@ -31,8 +31,8 @@ pub enum BuildError {
     /// A stream event is of a protocol that provides no streams, or none that have such
     /// events.
     NoStreams(ProtocolId),
-    /// Workers need a flow key, and there is none.
-    NoFlowKey,
+    /// Workers need a distribution key, and there is none.
+    NoDistributionKey,
     /// There are more than [`MAX_TAPS`](crate::MAX_TAPS) taps.
     TooManyTaps,
     /// A filter's graph can come back to a node of this protocol that does not
@@ -62,7 +62,7 @@ impl fmt::Display for BuildError {
                 )
             }
             Self::NoStreams(id) => write!(f, "protocol `{id}` has no such stream events"),
-            Self::NoFlowKey => f.write_str("workers need a flow key"),
+            Self::NoDistributionKey => f.write_str("workers need a distribution key"),
             Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
             Self::Cycle(id) => write!(f, "a filter comes back to `{id}`, which does not repeat"),
         }

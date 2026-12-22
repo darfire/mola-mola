@@ -30,28 +30,28 @@ use crate::{
 /// Built from [keys](crate::PacketDissector::keys), so that the packets of one
 /// connection agree. There are three kinds:
 ///
-/// - [`FlowKey::stack`]: fields of a fixed protocol stack, read at fixed
+/// - [`DistributionKey::stack`]: fields of a fixed protocol stack, read at fixed
 ///   offsets when the headers have their usual shape. The fastest.
-/// - [`FlowKey::new`]: fields wherever the packet has them, found by walking
+/// - [`DistributionKey::new`]: fields wherever the packet has them, found by walking
 ///   its layers.
-/// - [`FlowKey::custom`]: a function that sees each layer.
+/// - [`DistributionKey::custom`]: a function that sees each layer.
 ///
 /// Fields that a packet lacks are left out; a packet that matches no key at
 /// all goes to any worker.
 ///
 /// ```
-/// use mola_core::{FieldId, FlowKey, ProtocolId, decode, field};
+/// use mola_core::{FieldId, DistributionKey, ProtocolId, decode, field};
 ///
 /// const UDP: ProtocolId = ProtocolId::new("udp");
 /// const SRC_PORT: FieldId = field!(FieldId::new(UDP, "src_port", decode::unsigned).at(0..2));
 /// const DST_PORT: FieldId = field!(FieldId::new(UDP, "dst_port", decode::unsigned).at(2..4));
 ///
 /// // Both directions of a conversation go to the same worker.
-/// let key = FlowKey::new().pair(SRC_PORT, DST_PORT).stop_after([UDP]);
+/// let key = DistributionKey::new().pair(SRC_PORT, DST_PORT).stop_after([UDP]);
 /// # let _ = key;
 /// ```
 #[derive(Clone, Default)]
-pub struct FlowKey {
+pub struct DistributionKey {
     parts: Vec<Part>,
     innermost: bool,
     stop_after: Vec<ProtocolId>,
@@ -67,7 +67,7 @@ enum Part {
     Pair(FieldId, FieldId),
 }
 
-/// Whether a [`FlowKey::custom`] function wants to see further layers.
+/// Whether a [`DistributionKey::custom`] function wants to see further layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Walk {
     /// Look at the next layer, if there is one.
@@ -76,7 +76,7 @@ pub enum Walk {
     Stop,
 }
 
-/// Collects the values of a flow key.
+/// Collects the values of a distribution key.
 pub struct KeyBuilder {
     hasher: KeyHasher,
     empty: bool,
@@ -152,7 +152,7 @@ impl fmt::Debug for KeyBuilder {
     }
 }
 
-impl FlowKey {
+impl DistributionKey {
     /// An empty key, to add fields to. As it is, it sends packets to any worker.
     pub fn new() -> Self {
         Self::default()
@@ -234,9 +234,9 @@ impl FlowKey {
     }
 }
 
-impl fmt::Debug for FlowKey {
+impl fmt::Debug for DistributionKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FlowKey")
+        f.debug_struct("DistributionKey")
             .field("parts", &self.parts)
             .field("innermost", &self.innermost)
             .field("stop_after", &self.stop_after)
@@ -246,7 +246,7 @@ impl fmt::Debug for FlowKey {
     }
 }
 
-/// A flow key for one stack of protocols, made by [`FlowKey::stack`].
+/// A distribution key for one stack of protocols, made by [`DistributionKey::stack`].
 ///
 /// Protocols are named by their position in the stack, from 0; negative
 /// positions count from the end, so -1 is the last.
@@ -280,7 +280,7 @@ impl StackKey {
     }
 }
 
-impl From<StackKey> for FlowKey {
+impl From<StackKey> for DistributionKey {
     fn from(stack: StackKey) -> Self {
         Self {
             stack: Some(stack),
@@ -379,7 +379,7 @@ impl Program {
     fn compile(registry: &Registry, key: &StackKey) -> Self {
         let protocols = &key.protocols;
         let n = protocols.len();
-        assert!(n > 0, "a flow key stack needs a protocol");
+        assert!(n > 0, "a distribution key stack needs a protocol");
         let at = |position: isize| {
             index(position, n)
                 .unwrap_or_else(|| panic!("position {position} is outside a stack of {n}"))
@@ -635,7 +635,7 @@ impl PacketBlock for Vec<Packet<'_>> {
 /// [`Builder::parallel`](crate::Builder::parallel).
 ///
 /// A distributor on the calling thread decides each packet's worker by its
-/// [`FlowKey`]. Workers call the same callbacks, each with a state of its own, so
+/// [`DistributionKey`]. Workers call the same callbacks, each with a state of its own, so
 /// nothing needs a lock; the states are merged after the run. The limits hold for
 /// all workers together.
 ///
@@ -649,7 +649,7 @@ impl PacketBlock for Vec<Packet<'_>> {
 pub struct Parallel<S> {
     setup: Setup<S>,
     workers: usize,
-    keys: Vec<FlowKey>,
+    keys: Vec<DistributionKey>,
     /// The stack keys among `keys`, compiled.
     programs: Vec<Option<Program>>,
     only: Option<Only>,
@@ -819,14 +819,14 @@ impl<S> Parallel<S> {
     pub(crate) fn new(
         setup: Setup<S>,
         workers: usize,
-        keys: Vec<FlowKey>,
+        keys: Vec<DistributionKey>,
     ) -> Result<Self, BuildError> {
         if keys.is_empty() {
-            return Err(BuildError::NoFlowKey);
+            return Err(BuildError::NoDistributionKey);
         }
         // Other fields could split a connection between workers.
         let not_key = |id: &FieldId| setup.registry.rules_out(*id);
-        if let Some(id) = keys.iter().flat_map(FlowKey::ids).find(not_key) {
+        if let Some(id) = keys.iter().flat_map(DistributionKey::ids).find(not_key) {
             return Err(BuildError::NotAKey(id));
         }
         let compile = |stack| Program::compile(&setup.registry, stack);
@@ -838,7 +838,8 @@ impl<S> Parallel<S> {
         if setup.catches {
             for custom in keys.iter_mut().filter_map(|key| key.custom.as_mut()) {
                 let function = Arc::clone(custom);
-                *custom = Arc::new(move |layer, key| panics::flow_key(|| function(layer, key)));
+                *custom =
+                    Arc::new(move |layer, key| panics::distribution_key(|| function(layer, key)));
             }
         }
         let mut parallel = Self {
@@ -862,7 +863,7 @@ impl<S> Parallel<S> {
     /// Hands only packets that match to the workers. The rest costs no more than
     /// the distributor's look at it. Replaces any earlier filter.
     ///
-    /// A packet in a usual shape for a [stack key](FlowKey::stack) is judged at
+    /// A packet in a usual shape for a [stack key](DistributionKey::stack) is judged at
     /// fixed offsets if the key's layers are enough to tell and the fields tested
     /// there have fixed positions. Other packets are walked layer by layer.
     ///
@@ -1070,7 +1071,7 @@ impl<S> Parallel<S> {
     }
 
     /// Runs only the distributor, and counts the packets that each worker would
-    /// get. Shows how evenly a flow key spreads some traffic, and what
+    /// get. Shows how evenly a distribution key spreads some traffic, and what
     /// distributing costs.
     pub fn distribution<'p>(&self, packets: impl IntoIterator<Item = Packet<'p>>) -> Vec<u64> {
         let mut distributor = self.distributor::<()>();
@@ -1381,7 +1382,7 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
 
 type Id = (ProtocolId, FragmentKey);
 
-/// Fragments seen while looking for a flow key.
+/// Fragments seen while looking for a distribution key.
 enum Seen {
     None,
     /// The first piece, which goes where its key says.
@@ -1412,7 +1413,7 @@ impl To {
 /// that it holds back.
 struct Distributor<'r, H> {
     registry: &'r Registry,
-    keys: &'r [FlowKey],
+    keys: &'r [DistributionKey],
     programs: &'r [Option<Program>],
     only: Option<&'r Only>,
     verify: bool,
@@ -1852,7 +1853,7 @@ impl<'r, H> Distributor<'r, H> {
 }
 
 /// Adds a field key's fields, as their raw bytes.
-fn add_parts(key: &FlowKey, keys: &Keys<'_>, data: &[u8], builder: &mut KeyBuilder) {
+fn add_parts(key: &DistributionKey, keys: &Keys<'_>, data: &[u8], builder: &mut KeyBuilder) {
     let bytes = |id: FieldId| {
         let mut matches = keys.0.iter().filter(|field| field.id() == id);
         let field = if key.innermost {

@@ -63,6 +63,8 @@ pub(crate) struct Node {
     count: Count,
     label: Option<&'static str>,
     end: bool,
+    /// Whether its layer is part of the keys of flows.
+    keyed: bool,
 }
 
 /// What a field of a layer must hold. A layer without the field fails every test,
@@ -187,6 +189,7 @@ impl Graph {
             count,
             label: None,
             end: false,
+            keyed: true,
         });
         self.children.push(0);
         match parent {
@@ -461,6 +464,14 @@ impl NodeMut<'_> {
         self
     }
 
+    /// Leaves this node's layer out of the key of a flow, which is otherwise made of the
+    /// [keys](crate::PacketDissector::keys) of every layer on the way to the node that it
+    /// is asked for, such as MAC addresses that differ by router or capture point.
+    pub fn unkeyed(self) -> Self {
+        self.graph.change(self.id, |node| node.keyed = false);
+        self
+    }
+
     /// No more layers may follow this one, if nothing follows it in the graph.
     pub fn end(self) -> Self {
         self.graph.change(self.id, |node| node.end = true);
@@ -506,6 +517,19 @@ fn bits(mut set: u64) -> impl Iterator<Item = usize> {
             at as usize
         })
     })
+}
+
+/// A layer on the path that a graph took: once for the layer, then once for each label
+/// that it has there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OnPath {
+    /// Which graph.
+    pub index: usize,
+    /// What the caller calls the layer.
+    pub tag: usize,
+    /// Whether the layer is part of the keys of flows.
+    pub keyed: bool,
+    pub label: Option<&'static str>,
 }
 
 /// How far each graph of a filter got in one packet.
@@ -559,15 +583,15 @@ impl Matching {
         Some(&self.held[at * count..(at + 1) * count])
     }
 
-    /// The labels on the path that each graph in `range` took, if it matched, with the
-    /// tags of their layers, innermost first. Only the path counts: a node that took a
-    /// layer on a way that went nowhere does not. A path ends as late as it can, so that
-    /// it names as many layers as it can.
-    pub(crate) fn labels_in(
+    /// The path that each graph in `range` with labels took, if it matched, innermost
+    /// layer first. Only the path counts: a node that took a layer on a way that went
+    /// nowhere does not. A path ends as late as it can, so that it names as many layers as
+    /// it can.
+    pub(crate) fn path_in(
         &self,
         graphs: &[Graph],
         range: Range<usize>,
-        mut found: impl FnMut(&'static str, usize),
+        mut found: impl FnMut(OnPath),
     ) {
         let (count, layers) = (graphs.len(), self.tags.len());
         for (index, graph) in graphs.iter().enumerate().take(range.end).skip(range.start) {
@@ -600,8 +624,22 @@ impl Matching {
                 if layer < end {
                     on = after(layer, on);
                 }
+                let keyed = bits(on).any(|at| graph.nodes[at].keyed);
+                let (tag, label) = (self.tags[layer], None);
+                found(OnPath {
+                    index,
+                    tag,
+                    keyed,
+                    label,
+                });
                 for at in bits(on & graph.labelled) {
-                    found(graph.nodes[at].label.unwrap_or_default(), self.tags[layer]);
+                    let label = graph.nodes[at].label;
+                    found(OnPath {
+                        index,
+                        tag,
+                        keyed,
+                        label,
+                    });
                 }
             }
         }
@@ -1004,7 +1042,9 @@ mod tests {
             matching.advance(graphs, *protocol, &|_| None, Some(at));
         }
         let mut found = Vec::new();
-        matching.labels_in(graphs, 0..graphs.len(), |label, at| found.push((label, at)));
+        matching.path_in(graphs, 0..graphs.len(), |at| {
+            found.extend(at.label.map(|label| (label, at.tag)));
+        });
         found.reverse();
         found
     }
@@ -1052,6 +1092,32 @@ mod tests {
             [("ip", 0), ("udp", 1)]
         );
         assert_eq!(labels(&[ended], &[IPV4, UDP, DNS]), []);
+    }
+
+    #[test]
+    fn the_path_says_which_layers_are_keyed() {
+        let unkeyed = graph(|g| {
+            let eth = g.start(ETH).unkeyed().id();
+            g.at(eth).then(IPV4).label("ip").then(UDP);
+            g.at(eth).then(IPV4).unkeyed().then(TCP);
+        });
+        let mut matching = Matching::default();
+        let graphs = std::slice::from_ref(&unkeyed);
+        matching.start(graphs);
+        for (at, protocol) in [ETH, IPV4, UDP].into_iter().enumerate() {
+            matching.advance(graphs, protocol, &|_| None, Some(at + 10));
+        }
+        let mut path = Vec::new();
+        matching.path_in(graphs, 0..1, |at| path.push((at.tag, at.keyed, at.label)));
+        path.reverse();
+        // The unkeyed IPv4 node was not on the way.
+        let way = [
+            (10, false, None),
+            (11, true, Some("ip")),
+            (11, true, None),
+            (12, true, None),
+        ];
+        assert_eq!(path, way);
     }
 
     #[test]

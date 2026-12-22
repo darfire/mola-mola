@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
 use mola_core::*;
-use mola_protocols::{dns, flow_keys, ipv4, registry, tcp, tls, udp};
+use mola_protocols::{distribution_keys, dns, ipv4, registry, tcp, tls, udp};
 
 fn ip(protocol: u8, client: u16, port: u16, rest: &[u8], data: &[u8]) -> Vec<u8> {
     let len = (24 + rest.len() + data.len()) as u16;
@@ -113,12 +113,12 @@ fn sorted(mut stats: Stats) -> Stats {
 #[test]
 fn workers_add_up_to_one() {
     let datas = traffic();
-    let one = builder().parallel(1, flow_keys()).unwrap();
+    let one = builder().parallel(1, distribution_keys()).unwrap();
     one.run(packets(&datas), |_| 0).unwrap();
     let one = sorted(one.metrics().read().total());
     assert_eq!((one.packets, one.connections.open), (700, 0));
     for workers in [1, 3] {
-        let parallel = builder().parallel(workers, flow_keys()).unwrap();
+        let parallel = builder().parallel(workers, distribution_keys()).unwrap();
         let metrics = parallel.metrics();
         assert_eq!(metrics.read().total(), Stats::default());
         // Each run starts over.
@@ -144,7 +144,7 @@ fn the_distributor_counts_too() {
     let only_tcp = [Graph::build(|g| {
         g.start(ipv4::IPV4).then(tcp::TCP);
     })];
-    let parallel = builder().parallel(2, flow_keys()).unwrap();
+    let parallel = builder().parallel(2, distribution_keys()).unwrap();
     let parallel = parallel.seed(1).distribute_only(only_tcp).unwrap();
     let metrics = parallel.metrics();
     parallel.run(packets(&datas), |_| 0).unwrap();
@@ -156,7 +156,7 @@ fn the_distributor_counts_too() {
     assert_eq!(metrics.read(), now);
 
     // A key that panics at 100 packets, and a callback at 10 others.
-    let key = FlowKey::custom(|layer, key| {
+    let key = DistributionKey::custom(|layer, key| {
         key.add(layer.value(udp::SRC_PORT));
         assert!(layer.value(tcp::DST_PORT) != Some(443u16.into()), "key");
         Walk::Continue
@@ -222,7 +222,7 @@ impl Capture for Watched {
 #[test]
 fn metrics_are_live() {
     for workers in [1, 2] {
-        let parallel = builder().parallel(workers, flow_keys()).unwrap();
+        let parallel = builder().parallel(workers, distribution_keys()).unwrap();
         let datas = (1001..1006).map(|client| datagram(client, 55, b"x"));
         let mut capture = Watched {
             metrics: parallel.metrics(),

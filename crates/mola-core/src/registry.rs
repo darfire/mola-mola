@@ -199,7 +199,7 @@ impl Registry {
         Some(entry.dissector.fields())
     }
 
-    /// The fields of a protocol that filters and flow keys can use, or `None` if it
+    /// The fields of a protocol that filters and distribution keys can use, or `None` if it
     /// is not registered.
     pub fn keys(&self, protocol: ProtocolId) -> Option<&'static [FieldId]> {
         let entry = self.packet.iter().find(|e| e.protocol == protocol)?;

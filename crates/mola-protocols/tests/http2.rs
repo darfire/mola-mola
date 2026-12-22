@@ -887,7 +887,9 @@ fn workers_skip_streams_as_one_engine_does() {
     segments.iter().for_each(|data| one.process(&packet(data)));
     let mut expected = one.finish();
     expected.sort();
-    let parallel = skipping().parallel(3, mola_protocols::flow_keys()).unwrap();
+    let parallel = skipping()
+        .parallel(3, mola_protocols::distribution_keys())
+        .unwrap();
     let packets = segments.iter().map(|data| packet(data));
     let mut all = parallel.run(packets, |_| Log::new()).unwrap().concat();
     all.sort();

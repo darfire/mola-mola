@@ -27,6 +27,11 @@ impl ProtocolId {
     pub const fn name(self) -> &'static str {
         self.name
     }
+
+    /// The number made of its name, the same from run to run.
+    pub(crate) const fn number(self) -> u64 {
+        self.number
+    }
 }
 
 /// Declares the fields of a protocol, and a table with all of them.
@@ -233,6 +238,13 @@ impl FieldDef {
             names: Some(names),
             ..self
         }
+    }
+}
+
+impl FieldId {
+    /// The number made of its protocol and name, the same from run to run.
+    pub(crate) const fn number(self) -> u64 {
+        self.0.number
     }
 }
 
