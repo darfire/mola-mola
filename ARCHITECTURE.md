@@ -35,9 +35,9 @@ graph LR
 | `Registry` | The dissectors the engine can use, and how protocols find each other: ports, EtherTypes, probes. |
 | `Builder<S>` | Collects the filter, callbacks and taps, then builds a `Mola` or a `Parallel`. |
 | `Tap<C>`, `TapHandle<C>` | One analysis with its own state, filter and callbacks; the handle takes its state back. |
-| `Graph` (`NodeMut`, `NodeId`, `Test`) | A filter: layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional and repeated layers, and labels. |
+| `Graph` (`NodeMut`, `NodeId`, `Test`) | A filter: layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional and repeated layers, and labels. After a connection's layer it can go on into the protocols of its streams, such as TLS. |
 | `Plan` (internal) | What the filters and callbacks together need parsed, worked out once when building. |
-| `BuildError` | Why building failed: an unknown protocol, event or field, a filter field that cannot be tested, too many taps. |
+| `BuildError` | Why building failed: an unknown protocol, event or field, a filter field that cannot be tested (or is of a stream protocol), a filter that loops, too many taps. |
 
 ### Running
 
@@ -47,7 +47,7 @@ graph LR
 | `Setup<S>` (internal) | What does not change: the plan, the callbacks, the taps' filters and starting states. |
 | `Live<S>` (internal) | What does: the states, the connection table, fragment reassembly, statistics. |
 | `Walk` (internal) | One packet's pass through its layers: which taps took it, which are undecided, which skipped its connection. |
-| `Matching` (internal) | How far each filter graph got in the current packet: a bit per node. |
+| `Matching` (internal) | How far each filter graph got in the current packet: a bit per node. With labels or stream nodes, also which nodes took each layer and where each graph was after it. |
 | `Reassembler` (internal) | Puts fragmented payloads back together, when the filter or an event needs them. |
 
 ### Running on several threads
@@ -145,7 +145,8 @@ Walk ── for each layer ─────────────────�
   │
   ▼
 dispatch: each event goes to the callbacks of the taps that took the packet,
-          minus those done with its connection or stream
+          minus those done with its connection or stream, and those whose
+          filter's stream nodes its path cannot match
   │       Callback.call(States, Notice) → callback(&mut tap_state, notice)
   │       notice.connection()?.skip() / notice.stream()?.skip() → Asks
   ▼
@@ -157,6 +158,31 @@ connection or a stream, it stops reassembling and following it
 
 Each tap has its own state, filter and callbacks, while packets are read and dissected
 once for all of them. Each tap has a bit; the application's own callbacks have the first.
+
+### Labels and stream nodes
+
+A node of a filter can have a label, such as `outer` and `inner` for the two IP layers of
+a tunnel. Once the filter matched, `Matching` goes back from the node where the
+packet's way through the graph ended, keeping only nodes on that way, and notes which
+layer each label names. Callbacks of that tap ask with `labels()`, `layer_at` and
+`value_at`; nothing is noted when no graph has labels.
+
+```mermaid
+graph LR
+    E[ethernet] --> O4["ipv4: outer"]
+    E --> O6["ipv6: outer"]
+    O4 --> U["udp 4789"]
+    O6 --> U
+    U --> V[vxlan] --> E2[ethernet]
+    E2 --> I4["ipv4: inner"]
+    E2 --> I6["ipv6: inner"]
+```
+
+Nodes after that of a connection can be stream protocols, by protocol alone: TCP, then
+TLS, then HTTP/2. For the packet, reaching one is a match. Where each graph was at the
+connection's layer goes with the events of its streams, and an event is for the tap
+only while the protocols on its path, such as `tcp > tls > http2[3]`, can still go
+through the graph.
 
 ```mermaid
 graph TD
@@ -203,8 +229,8 @@ may refer to).
   point into the packet or the reassembled stream instead of copying.
 - **Protocol-agnostic core.** mola-core has no protocol names; connections, streams and
   inner streams are generic, and dissectors only report what they find.
-- **Explicit filters.** A filter is a list of graphs of layers, from the first one on; no
-  matching of a protocol anywhere in the packet.
+- **Explicit filters.** A filter is a list of graphs of layers, from the first one on,
+  and on into the protocols of streams; no matching of a protocol anywhere in the packet.
 - **Callbacks run in the processing thread**, with the state of their tap. No async; the
   application chooses the threads with `Parallel` and a distribution key.
 - **Bounded memory.** Connections, buffers and fragments have limits; what goes over them

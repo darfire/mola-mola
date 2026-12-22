@@ -1,0 +1,94 @@
+//! The hosts that talk through VXLAN tunnels, and the tunnel ends that carry them: a
+//! filter whose nodes have [labels](mola_core::NodeMut::label), which tell the outer IP
+//! layer from the inner one.
+//!
+//! ```text
+//! cargo run --release --example tunnels -- capture.pcap
+//! ```
+//!
+//! Packets outside VXLAN are not dissected past their UDP layer.
+
+use std::collections::HashMap;
+use std::error::Error;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::ExitCode;
+
+use mola_core::{BuildError, Graph, Mola, PACKET, PacketEvent, Value};
+use mola_io::CaptureReader;
+use mola_protocols::{ethernet, ipv4, ipv6, registry, udp, vxlan};
+
+/// Packets by the inner addresses and the outer ones, both as `source > destination`.
+type Pairs = HashMap<(String, String), u64>;
+
+fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    let (Some(file), None) = (args.next(), args.next()) else {
+        eprintln!("usage: tunnels <capture>");
+        return ExitCode::from(2);
+    };
+    match list(file.as_ref()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("tunnels: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// VXLAN over IPv4 or IPv6, with IPv4 or IPv6 inside. Both outer IP nodes are "outer",
+/// both inner ones "inner".
+fn in_vxlan() -> Graph {
+    Graph::build(|graph| {
+        let link = graph.start(ethernet::ETHERNET).id();
+        let udp = graph
+            .at(link)
+            .then(ipv4::IPV4)
+            .label("outer")
+            .then(udp::UDP);
+        let udp = udp.with(udp::DST_PORT, vxlan::PORT).id();
+        graph.at(link).then(ipv6::IPV6).label("outer").link(udp);
+        let inside = graph
+            .at(udp)
+            .then(vxlan::VXLAN)
+            .then(ethernet::ETHERNET)
+            .id();
+        graph.at(inside).then(ipv4::IPV4).label("inner");
+        graph.at(inside).then(ipv6::IPV6).label("inner");
+    })
+}
+
+/// The addresses of the IP layer that matched a node with this label.
+fn ends(packet: &PacketEvent<'_>, label: &str) -> Option<String> {
+    let address = |src, dst| Some((packet.value_at(label, src)?, packet.value_at(label, dst)?));
+    let (src, dst): (Value<'_>, Value<'_>) =
+        address(ipv4::SRC, ipv4::DST).or_else(|| address(ipv6::SRC, ipv6::DST))?;
+    Some(format!("{src} > {dst}"))
+}
+
+fn counter() -> Result<Mola<Pairs>, BuildError> {
+    Mola::new(registry())
+        .filter([in_vxlan()])
+        .on(PACKET, |pairs: &mut Pairs, packet| {
+            if let (Some(inner), Some(outer)) = (ends(packet, "inner"), ends(packet, "outer")) {
+                *pairs.entry((inner, outer)).or_default() += 1;
+            }
+        })
+        .build(Pairs::new())
+}
+
+fn list(file: &Path) -> Result<(), Box<dyn Error>> {
+    let mut reader = CaptureReader::open(file)?;
+    let mut mola = counter()?;
+    while let Some(packet) = reader.next_packet()? {
+        mola.process(&packet);
+    }
+    let mut pairs: Vec<_> = mola.finish().into_iter().collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut out = String::new();
+    for ((inner, outer), count) in pairs {
+        writeln!(out, "{count:>8}  {inner:<40} through {outer}")?;
+    }
+    print!("{out}");
+    Ok(())
+}

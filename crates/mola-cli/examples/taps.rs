@@ -54,11 +54,13 @@ fn dns_names() -> Tap<Names> {
 
 /// Counts the server names that TLS clients ask for, on any TCP port.
 fn tls_names() -> Tap<Names> {
-    let tcp = Graph::build(|graph| {
-        over_ip(graph, tcp::TCP);
+    // TLS is in the stream of a connection: the events of other protocols in TCP
+    // connections are not for this tap.
+    let tls = Graph::build(|graph| {
+        over_ip(graph, tcp::TCP).then(tls::TLS);
     });
     Tap::new(Names::new())
-        .filter([tcp])
+        .filter([tls])
         .on(tls::CLIENT_HELLO, |names: &mut Names, hello| {
             let name = hello.value(tls::SERVER_NAME).map(|name| name.to_string());
             let name = name.map_or_else(|| "(no name)".to_owned(), |name| clean(&name));
