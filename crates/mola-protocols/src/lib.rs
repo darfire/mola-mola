@@ -45,8 +45,8 @@ pub mod x509;
 use mola_core::{DistributionKey, Graph, LinkType, NodeMut, ProtocolId, Registry, Selector};
 
 /// Adds IP over any link that this crate reads, then `protocol`, to a filter's graph:
-/// Ethernet, a Linux cooked capture, loopback or nothing at all, any VLAN tags, then IPv4,
-/// or IPv6 with any options and routing headers. Returns the node of `protocol`, to test
+/// Ethernet, a Linux cooked capture, loopback or nothing at all, up to two VLAN tags, then
+/// IPv4, or IPv6 with its options and routing headers in the order that RFC 8200 asks for. Returns the node of `protocol`, to test
 /// it or go on from it.
 ///
 /// ```
@@ -59,25 +59,22 @@ use mola_core::{DistributionKey, Graph, LinkType, NodeMut, ProtocolId, Registry,
 ///
 /// # Panics
 ///
-/// If the graph would have more than [`Graph::MAX_NODES`] nodes; this takes 9.
+/// If the graph would have more than [`Graph::MAX_NODES`] nodes; this takes 12.
 pub fn over_ip(graph: &mut Graph, protocol: ProtocolId) -> NodeMut<'_> {
-    let tags = graph
-        .start_maybe(ethernet::ETHERNET)
-        .repeat(vlan::VLAN)
-        .id();
+    let tag = graph.start_maybe(ethernet::ETHERNET).maybe(vlan::VLAN).id();
     for link in [sll::SLL, sll::v2::SLL2, loopback::LOOPBACK] {
-        graph.start_maybe(link).link(tags);
+        graph.start_maybe(link).link(tag);
     }
+    let tags = graph.at(tag).maybe(vlan::VLAN).id();
     let next = graph.at(tags).then(ipv4::IPV4).then(protocol).id();
-    let v6 = graph.at(tags).then(ipv6::IPV6).id();
-    let options = graph.at(v6).repeat(ipv6_ext::IPV6_OPTIONS).link(next).id();
-    let routing = graph
-        .at(v6)
-        .repeat(ipv6_ext::IPV6_ROUTING)
-        .link(options)
-        .link(next);
-    let routing = routing.id();
-    graph.at(options).link(routing);
+    // Extension headers in the order that RFC 8200 asks for: hop-by-hop options,
+    // destination options, routing, and destination options for the last address.
+    let v6 = graph.at(tags).then(ipv6::IPV6);
+    let options = v6
+        .maybe(ipv6_ext::IPV6_OPTIONS)
+        .maybe(ipv6_ext::IPV6_OPTIONS);
+    let routing = options.maybe(ipv6_ext::IPV6_ROUTING);
+    routing.maybe(ipv6_ext::IPV6_OPTIONS).link(next);
     graph.at(next)
 }
 

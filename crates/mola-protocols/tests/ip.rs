@@ -234,21 +234,15 @@ fn filters_go_through_extension_headers() {
     let data = v6(0, &payload);
     let passes = |graph| passes(graph, LinkType::IPV6, &data);
     let (options, fragment) = (ipv6_ext::IPV6_OPTIONS, ipv6_ext::IPV6_FRAGMENT);
-    // Any of these headers, in any order, and nothing after them.
+    // Each of these headers or not, in the order of RFC 8200, and nothing after them.
     let headers = |routing: Option<u8>| {
         Graph::build(|g| {
-            let ip = g.start(ipv6::IPV6).id();
-            let mut all = vec![g.at(ip).repeat(options).end().id()];
-            all.push(g.at(ip).repeat(fragment).end().id());
+            let mut last = g.start(ipv6::IPV6).maybe(options).maybe(options);
             if let Some(left) = routing {
-                let routing = g.at(ip).repeat(ipv6_ext::IPV6_ROUTING);
-                all.push(routing.with(ipv6_ext::SEGMENTS_LEFT, left).end().id());
+                let routing = last.maybe(ipv6_ext::IPV6_ROUTING);
+                last = routing.with(ipv6_ext::SEGMENTS_LEFT, left);
             }
-            for from in &all {
-                all.iter().for_each(|to| {
-                    g.at(*from).link(*to);
-                });
-            }
+            last.maybe(fragment).maybe(options).end();
         })
     };
     assert!(passes(headers(Some(2))));

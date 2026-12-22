@@ -425,11 +425,15 @@ fn workers_need_keys_that_are_keys() {
     assert_eq!(refused, Some(BuildError::Untestable(tcp::MSS)));
 }
 
-/// Ethernet with any VLAN tags, or nothing, then IPv4 or IPv6, then these layers: the
+/// Ethernet with up to two VLAN tags, or nothing, then IPv4 or IPv6, then these layers: the
 /// shape of every filter below. The last one must pass these tests.
 fn ip(then: &[ProtocolId], tests: impl IntoIterator<Item = Test>) -> Graph {
     Graph::build(|g| {
-        let tags = g.start_maybe(ethernet::ETHERNET).repeat(vlan::VLAN).id();
+        let tags = g
+            .start_maybe(ethernet::ETHERNET)
+            .maybe(vlan::VLAN)
+            .maybe(vlan::VLAN)
+            .id();
         let mut node = g.at(tags).then(ipv4::IPV4).then(then[0]).id();
         g.at(tags).then(ipv6::IPV6).link(node);
         for protocol in &then[1..] {
@@ -444,7 +448,8 @@ fn address(address: [u8; 4]) -> Graph {
     Graph::build(|g| {
         let ip = g
             .start_maybe(ethernet::ETHERNET)
-            .repeat(vlan::VLAN)
+            .maybe(vlan::VLAN)
+            .maybe(vlan::VLAN)
             .then(ipv4::IPV4);
         ip.test(mola_protocols::ip::address(address.into()));
     })
@@ -715,7 +720,11 @@ fn only_matching_packets_are_distributed() {
     let not_2000 = [not(tcp::SRC_PORT, 2000), not(tcp::DST_PORT, 2000)];
     let tunnel = |inner: bool| {
         Graph::build(|g| {
-            let tags = g.start_maybe(ethernet::ETHERNET).repeat(vlan::VLAN).id();
+            let tags = g
+                .start_maybe(ethernet::ETHERNET)
+                .maybe(vlan::VLAN)
+                .maybe(vlan::VLAN)
+                .id();
             let udp = g
                 .at(tags)
                 .then(ipv4::IPV4)
@@ -740,7 +749,7 @@ fn only_matching_packets_are_distributed() {
                 .then(vlan::VLAN)
                 .test(vlan::id(id));
             if tcp {
-                let tags = tag.repeat(vlan::VLAN).id();
+                let tags = tag.maybe(vlan::VLAN).maybe(vlan::VLAN).id();
                 let next = g
                     .at(tags)
                     .then(ipv4::IPV4)

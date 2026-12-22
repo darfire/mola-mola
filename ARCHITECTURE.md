@@ -35,7 +35,7 @@ graph LR
 | `Registry` | The dissectors the engine can use, and how protocols find each other: ports, EtherTypes, probes. |
 | `Builder<S>` | Collects the filter, callbacks and taps, then builds a `Mola` or a `Parallel`. |
 | `Tap<C>`, `TapHandle<C>` | One analysis with its own state, filter and callbacks; the handle takes its state back. |
-| `Graph` (`NodeMut`, `NodeId`, `Test`) | A filter: layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional and repeated layers, and labels. After a connection's layer it can go on into the protocols of its streams, such as TLS. |
+| `Graph` (`NodeMut`, `NodeId`, `Test`) | A filter: layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional layers, and labels; no way back. A node takes one layer, and a label names one node. After a connection's layer it can go on into the protocols of its streams, such as TLS. |
 | `Plan` (internal) | What the filters and callbacks together need parsed, worked out once when building. |
 | `BuildError` | Why building failed: an unknown protocol, event or field, a filter field that cannot be tested (or is of a stream protocol), a filter that loops, too many taps. |
 

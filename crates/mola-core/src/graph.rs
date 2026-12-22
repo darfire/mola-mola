@@ -9,9 +9,10 @@ use crate::{FieldId, ProtocolId, Value};
 ///
 /// A graph is built one layer after the other, and can branch: alternatives, such as IPv4
 /// or IPv6, are separate nodes after the same one, and [`link`](NodeMut::link) joins them
-/// again. Keep a node's [`id`](NodeMut::id) to go on from it [later](Self::at). Only
-/// nodes that [repeat](NodeMut::repeat) may lead back to each other, such as headers that
-/// come in any order; any other way back is a [`BuildError::Cycle`](crate::BuildError::Cycle).
+/// again. Keep a node's [`id`](NodeMut::id) to go on from it [later](Self::at). A node
+/// takes one layer, or [maybe](NodeMut::maybe) none; for more, such as stacked VLAN tags,
+/// there are more nodes. No way may lead back to a node: that is a
+/// [`BuildError::Cycle`](crate::BuildError::Cycle).
 ///
 /// A packet matches when its layers go from a node that [starts](Self::start) the graph
 /// to one that nothing follows; more layers may come after that, unless that node
@@ -106,7 +107,6 @@ impl NodeId {
 pub(crate) enum Count {
     One,
     Maybe,
-    Repeat,
 }
 
 /// Reached the end of a path through the graph: more layers may follow.
@@ -215,21 +215,14 @@ impl Graph {
 
     /// Where the graph can be before the first layer and after each node.
     fn work_out(&mut self) {
-        let last = self.last();
         let nodes = self.nodes.iter().enumerate();
         self.labelled = nodes.fold(0, |set, (at, node)| match node.label {
             Some(_) => set | 1 << at,
             None => set,
         });
-        self.start = self.next(self.roots, false, last);
+        self.start = self.next(self.roots, false);
         self.after = (0..self.nodes.len())
-            .map(|at| {
-                let mut next = self.next(self.children[at], self.nodes[at].end, last);
-                if self.nodes[at].count == Count::Repeat {
-                    next |= 1 << at;
-                }
-                next
-            })
+            .map(|at| self.next(self.children[at], self.nodes[at].end))
             .collect();
     }
 
@@ -238,35 +231,15 @@ impl Graph {
         let nodes = self.nodes.iter().enumerate();
         nodes.fold(0, |set, (at, node)| match node.count {
             Count::One => set,
-            Count::Maybe | Count::Repeat => set | 1 << at,
+            Count::Maybe => set | 1 << at,
         })
-    }
-
-    /// The nodes that a path can end at: all that follows them may take no layer, and
-    /// the same is true of those, even if they lead back to each other, as headers that
-    /// repeat in any order do.
-    fn last(&self) -> u64 {
-        let optional = self.optional();
-        let mut last = (1u64 << self.nodes.len()) - 1;
-        loop {
-            let fewer = bits(last).fold(0, |fewer, at| {
-                match self.children[at] & !(optional & last) {
-                    0 => fewer | 1 << at,
-                    _ => fewer,
-                }
-            });
-            if fewer == last {
-                return last;
-            }
-            last = fewer;
-        }
     }
 
     /// The nodes that can take the next layer when it can be any of `nodes`, with those
     /// past nodes that may take none, and whether that can be the end: with none, it is,
-    /// and no more layers may follow if `ends`; past an optional node that a path can end
-    /// at, it is too, unless that one ends.
-    fn next(&self, nodes: u64, ends: bool, last: u64) -> u64 {
+    /// and no more layers may follow if `ends`; past an optional node that nothing
+    /// follows, it is too, and more may follow unless that one ends.
+    fn next(&self, nodes: u64, ends: bool) -> u64 {
         let optional = self.optional();
         let mut reach = nodes;
         loop {
@@ -277,7 +250,8 @@ impl Graph {
             reach = more;
         }
         let (mut done, mut ended) = (nodes == 0 && !ends, nodes == 0 && ends);
-        for at in bits(reach & optional & last) {
+        let leaves = bits(reach & optional).filter(|at| self.children[*at] == 0);
+        for at in leaves {
             match self.nodes[at].end {
                 true => ended = true,
                 false => done = true,
@@ -299,9 +273,7 @@ impl Graph {
         })
     }
 
-    /// The protocol of a node that can come again after itself without repeating, if
-    /// there is one. Only nodes that repeat may be on a cycle, such as headers that
-    /// come in any order.
+    /// The protocol of a node that can come again after itself, if there is one.
     pub(crate) fn cycle(&self) -> Option<ProtocolId> {
         let comes_back = |at: usize| {
             let mut reach = self.children[at];
@@ -314,19 +286,16 @@ impl Graph {
             }
         };
         let mut nodes = self.nodes.iter().enumerate();
-        let once = nodes.find(|(at, node)| node.count != Count::Repeat && comes_back(*at));
-        once.map(|(_, node)| node.protocol)
+        let back = nodes.find(|(at, _)| comes_back(*at));
+        back.map(|(_, node)| node.protocol)
     }
 
-    /// Whether each label names one node, which does not repeat.
+    /// Whether each label names one node.
     pub(crate) fn check_labels(&self) -> Result<(), crate::BuildError> {
         for (at, node) in self.nodes.iter().enumerate() {
             let Some(label) = node.label else {
                 continue;
             };
-            if node.count == Count::Repeat {
-                return Err(crate::BuildError::LabelRepeats(label));
-            }
             if self.nodes[..at]
                 .iter()
                 .any(|other| other.label == Some(label))
@@ -458,11 +427,6 @@ impl NodeMut<'_> {
         self.add(protocol, Count::Maybe)
     }
 
-    /// Any number of such layers, none included, such as stacked VLAN tags.
-    pub fn repeat(self, protocol: ProtocolId) -> Self {
-        self.add(protocol, Count::Repeat)
-    }
-
     fn add(self, protocol: ProtocolId, count: Count) -> Self {
         let id = self.graph.add(Some(self.id), protocol, count);
         Self { id, ..self }
@@ -506,12 +470,8 @@ impl NodeMut<'_> {
     }
 
     /// Names this node, so that callbacks can tell which layer matched it. Each label is
-    /// of one node of the graph, which does not repeat, such as `outer4` and `outer6`
-    /// for the IPv4 and IPv6 nodes of a tunnel; see [`BuildError::SameLabel`] and
-    /// [`BuildError::LabelRepeats`].
-    ///
-    /// [`BuildError::SameLabel`]: crate::BuildError::SameLabel
-    /// [`BuildError::LabelRepeats`]: crate::BuildError::LabelRepeats
+    /// of one node of the graph, such as `outer4` and `outer6` for the IPv4 and IPv6
+    /// nodes of a tunnel; see [`BuildError::SameLabel`](crate::BuildError::SameLabel).
     pub fn label(self, label: &'static str) -> Self {
         self.graph.change(self.id, |node| node.label = Some(label));
         self
@@ -901,15 +861,10 @@ mod tests {
         });
         let error = crate::BuildError::SameLabel("ip");
         assert_eq!(same.check_labels(), Err(error));
-        let repeats = graph(|g| {
-            g.start(ETH).repeat(VLAN).label("tags");
-        });
-        let error = crate::BuildError::LabelRepeats("tags");
-        assert_eq!(repeats.check_labels(), Err(error));
     }
 
     #[test]
-    fn optional_and_repeated() {
+    fn optional_layers() {
         let tagged = |tags: &'static [Layer]| -> Vec<Layer> {
             [&[(ETH, &[][..])][..], tags, &PLAIN[1..]].concat()
         };
@@ -921,28 +876,23 @@ mod tests {
         assert!(!passes(&one_tag, &tagged(&[(VLAN, &[(ID, 200)])])));
         const TWO: &[Layer] = &[(VLAN, &[(ID, 100)]), (VLAN, &[(ID, 100)])];
         assert!(!passes(&one_tag, &tagged(TWO)));
-        // Each repetition passes the tests.
+        // Each node its own tests.
         let low = graph(|g| {
-            g.start(ETH)
-                .repeat(VLAN)
-                .test(Test::Within(ID, 1..=10))
-                .then(IPV4);
+            let first = g.start(ETH).maybe(VLAN).test(Test::Within(ID, 1..=10));
+            first.maybe(VLAN).test(Test::Within(ID, 1..=5)).then(IPV4);
         });
         assert!(passes(&low, &tagged(&[])));
-        assert!(passes(
-            &low,
-            &tagged(&[(VLAN, &[(ID, 1)]), (VLAN, &[(ID, 10)])])
-        ));
-        assert!(!passes(
-            &low,
-            &tagged(&[(VLAN, &[(ID, 1)]), (VLAN, &[(ID, 11)])])
-        ));
+        const FITS: &[Layer] = &[(VLAN, &[(ID, 10)]), (VLAN, &[(ID, 5)])];
+        const TOO_HIGH: &[Layer] = &[(VLAN, &[(ID, 10)]), (VLAN, &[(ID, 6)])];
+        assert!(passes(&low, &tagged(FITS)));
+        assert!(!passes(&low, &tagged(TOO_HIGH)));
         // A first layer that may be missing.
         let maybe_tagged = graph(|g| {
-            g.start_maybe(VLAN).repeat(VLAN).then(IPV4);
+            g.start_maybe(VLAN).maybe(VLAN).then(IPV4);
         });
         assert!(matches(&maybe_tagged, &[IPV4]));
-        assert!(matches(&maybe_tagged, &[VLAN, VLAN, VLAN, IPV4]));
+        assert!(matches(&maybe_tagged, &[VLAN, VLAN, IPV4]));
+        assert!(!matches(&maybe_tagged, &[VLAN, VLAN, VLAN, IPV4]));
         assert!(!matches(&maybe_tagged, &[VLAN, VLAN, UDP]));
         // A last layer that may be missing: done before it.
         let last = graph(|g| {
@@ -954,37 +904,20 @@ mod tests {
     }
 
     #[test]
-    fn headers_in_any_order() {
-        // VLAN and VXLAN, standing in for extension headers, in any order.
-        let headers = |then: Option<ProtocolId>, end: bool| {
-            graph(|g| {
-                let ip = g.start(IPV6).id();
-                let a = g.at(ip).repeat(VLAN).id();
-                let b = g.at(ip).repeat(VXLAN).link(a).id();
-                g.at(a).link(b);
-                if let Some(then) = then {
-                    let next = g.at(a).then(then).id();
-                    g.at(b).link(next);
-                }
-                if end {
-                    g.at(a).end();
-                    g.at(b).end();
-                }
-            })
-        };
-        let last = headers(None, false);
-        for protocols in [&[IPV6][..], &[IPV6, VLAN], &[IPV6, VXLAN, VLAN, VXLAN]] {
-            assert!(matches(&last, protocols), "{protocols:?}");
+    fn optional_nodes_end_where_the_last_one_ends() {
+        let ended = graph(|g| {
+            g.start(ETH).maybe(VLAN).maybe(VLAN).end();
+        });
+        for protocols in [&[ETH][..], &[ETH, VLAN], &[ETH, VLAN, VLAN]] {
+            assert!(matches(&ended, protocols), "{protocols:?}");
         }
-        assert!(matches(&last, &[IPV6, VLAN, UDP]), "more may follow");
-        let ended = headers(None, true);
-        assert!(matches(&ended, &[IPV6, VXLAN, VLAN]));
-        assert!(!matches(&ended, &[IPV6, VLAN, UDP]));
-        let before = headers(Some(TCP), false);
-        assert!(matches(&before, &[IPV6, VLAN, VXLAN, TCP]));
-        assert!(matches(&before, &[IPV6, TCP]));
-        assert!(!matches(&before, &[IPV6, VLAN]));
-        assert!(!matches(&before, &[IPV6]));
+        // Skipping the first optional node does not end the path there.
+        assert!(!matches(&ended, &[ETH, IPV4]));
+        assert!(!matches(&ended, &[ETH, VLAN, IPV4]));
+        let open = graph(|g| {
+            g.start(ETH).maybe(VLAN).maybe(VLAN);
+        });
+        assert!(matches(&open, &[ETH, VLAN, IPV4]));
     }
 
     #[test]
@@ -1124,7 +1057,7 @@ mod tests {
     fn labels_on_the_path_taken() {
         let tagged = graph(|g| {
             let eth = g.start(ETH).label("eth").id();
-            let vlan = g.at(eth).repeat(VLAN).id();
+            let vlan = g.at(eth).maybe(VLAN).maybe(VLAN).id();
             g.at(vlan).then(IPV4).label("v4").then(UDP);
             g.at(eth)
                 .then(IPV4)
@@ -1230,22 +1163,8 @@ mod tests {
     }
 
     #[test]
-    fn only_repeated_nodes_come_back() {
+    fn no_way_back() {
         assert_eq!(branching().cycle(), None);
-        let headers = graph(|g| {
-            let ip = g.start(IPV6).id();
-            let a = g.at(ip).repeat(VLAN).id();
-            g.at(ip).repeat(VXLAN).link(a).link(ip).id();
-        });
-        // Back to IPv6, which does not repeat.
-        assert_eq!(headers.cycle(), Some(IPV6));
-        let any_order = graph(|g| {
-            let ip = g.start(IPV6).id();
-            let a = g.at(ip).repeat(VLAN).id();
-            let b = g.at(ip).repeat(VXLAN).link(a).id();
-            g.at(a).link(b).link(a);
-        });
-        assert_eq!(any_order.cycle(), None);
         let tunnels = graph(|g| {
             let eth = g.start(ETH).id();
             g.at(eth).then(IPV4).then(UDP).then(VXLAN).link(eth);
@@ -1255,7 +1174,7 @@ mod tests {
             let tag = g.start(ETH).maybe(VLAN).id();
             g.at(tag).link(tag);
         });
-        assert_eq!(maybe.cycle(), Some(VLAN), "only repeat");
+        assert_eq!(maybe.cycle(), Some(VLAN));
     }
 
     #[test]

@@ -35,14 +35,10 @@ pub enum BuildError {
     NoDistributionKey,
     /// There are more than [`MAX_TAPS`](crate::MAX_TAPS) taps.
     TooManyTaps,
-    /// A filter's graph can come back to a node of this protocol that does not
-    /// [repeat](crate::NodeMut::repeat).
+    /// A filter's graph can come back to a node of this protocol.
     Cycle(ProtocolId),
     /// Two nodes of a filter's graph have this label; a label names one node.
     SameLabel(&'static str),
-    /// A node that [repeats](crate::NodeMut::repeat) has this label, which would name
-    /// more than one layer.
-    LabelRepeats(&'static str),
 }
 
 impl fmt::Display for BuildError {
@@ -69,14 +65,8 @@ impl fmt::Display for BuildError {
             Self::NoStreams(id) => write!(f, "protocol `{id}` has no such stream events"),
             Self::NoDistributionKey => f.write_str("workers need a distribution key"),
             Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
-            Self::Cycle(id) => write!(f, "a filter comes back to `{id}`, which does not repeat"),
+            Self::Cycle(id) => write!(f, "a filter comes back to `{id}`"),
             Self::SameLabel(label) => write!(f, "two nodes of a filter are labelled `{label}`"),
-            Self::LabelRepeats(label) => {
-                write!(
-                    f,
-                    "node `{label}` repeats, so its label would name more than one layer"
-                )
-            }
         }
     }
 }
