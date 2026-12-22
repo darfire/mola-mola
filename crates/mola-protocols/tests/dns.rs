@@ -392,10 +392,9 @@ fn broken_messages() {
     torture(LinkType::IPV4, &full);
     let events = run_on(LinkType::IPV4, &datagram(false, &query("a")[..11]));
     assert_eq!(layers(&events)[2].error, Some(DissectError::Truncated));
-    let dns = Stack::new()
-        .layer(ipv4::IPV4)
-        .layer(udp::UDP)
-        .test(udp::port(53));
+    let dns = Graph::build(|g| {
+        g.start(ipv4::IPV4).then(udp::UDP).test(udp::port(53));
+    });
     let passed = passes(dns, LinkType::IPV4, &full);
     assert!(passed);
 }

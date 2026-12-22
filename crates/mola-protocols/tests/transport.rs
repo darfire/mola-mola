@@ -86,18 +86,16 @@ fn udp_lengths() {
 
 #[test]
 fn port_filters_match_either_side() {
-    let passes = |stack, protocol, payload: &[u8]| passes(stack, V4, &v4(protocol, payload));
+    let passes = |graph, protocol, payload: &[u8]| passes(graph, V4, &v4(protocol, payload));
     let udp = |port| {
-        Stack::new()
-            .layer(ipv4::IPV4)
-            .layer(udp::UDP)
-            .test(udp::port(port))
+        Graph::build(|g| {
+            g.start(ipv4::IPV4).then(udp::UDP).test(udp::port(port));
+        })
     };
     let tcp = |port| {
-        Stack::new()
-            .layer(ipv4::IPV4)
-            .layer(tcp::TCP)
-            .test(tcp::port(port))
+        Graph::build(|g| {
+            g.start(ipv4::IPV4).then(tcp::TCP).test(tcp::port(port));
+        })
     };
     let datagram = datagram(50000, 55, 11, b"abc");
     assert!(passes(udp(55), 17, &datagram));
@@ -277,9 +275,14 @@ fn icmp_errors_quote_the_packet_at_fault() {
     assert_eq!(detail(5, 1, icmp::GATEWAY), Some(gateway.into()));
 
     // A filter does not look inside the quote.
-    let icmp = Stack::new().layer(ipv4::IPV4).layer(icmp::ICMP);
-    assert!(passes(icmp.clone(), V4, &error(3, 3)));
-    assert!(!passes(icmp.layer(ipv4::IPV4), V4, &error(3, 3)));
+    let icmp = Graph::build(|g| {
+        g.start(ipv4::IPV4).then(icmp::ICMP);
+    });
+    assert!(passes(icmp, V4, &error(3, 3)));
+    let inside = Graph::build(|g| {
+        g.start(ipv4::IPV4).then(icmp::ICMP).then(ipv4::IPV4);
+    });
+    assert!(!passes(inside, V4, &error(3, 3)));
 }
 
 #[test]

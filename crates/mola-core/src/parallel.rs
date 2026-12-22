@@ -12,16 +12,16 @@ use std::time::Duration;
 use crate::capture::{Pulled, pull};
 use crate::event::FieldSource;
 use crate::events::{Slot, States};
+use crate::graph::Matching;
 use crate::keys::Key;
 use crate::mola::{Live, OTHER, Setup, TAKEN, layer_value, recycle};
 use crate::panics;
 use crate::plan::{Needs, Plan};
-use crate::stack::Matching;
 use crate::stats::{Board, Metrics};
 use crate::{
-    BuildError, Capture, CaptureRun, Field, FieldId, Fragment, FragmentKey, Keys, Layer,
+    BuildError, Capture, CaptureRun, Field, FieldId, Fragment, FragmentKey, Graph, Keys, Layer,
     LayerContext, Layout, LinkType, MAX_LAYERS, Next, NextProtocol, Packet, ProbeContext,
-    ProtocolId, Registry, Selector, Stack, TapHandle, Timestamp, Value,
+    ProtocolId, Registry, Selector, TapHandle, Timestamp, Value,
 };
 
 /// Which fields decide the worker that a packet goes to. Packets with the same
@@ -684,8 +684,8 @@ impl Only {
         if data.len() < self.fits[i]? {
             return None;
         }
-        let stacks = self.plan.stacks();
-        matching.start(stacks);
+        let graphs = self.plan.graphs();
+        matching.start(graphs);
         for (protocol, start) in program.protocols.iter().zip(&program.starts) {
             let layer = &data[*start..];
             let read = |id: FieldId| {
@@ -693,8 +693,8 @@ impl Only {
                 layer.get(position.clone())?;
                 Some((id.decoder())(layer, position))
             };
-            matching.advance(stacks, *protocol, &read);
-            if let Some(decided) = matching.decided(stacks) {
+            matching.advance(graphs, *protocol, &read);
+            if let Some(decided) = matching.decided(graphs) {
                 return Some(decided);
             }
         }
@@ -702,13 +702,13 @@ impl Only {
     }
 }
 
-/// The shortest packet that the fields `stacks` test in the layers of
+/// The shortest packet that the fields `graphs` test in the layers of
 /// `program` fit in, or `None` if one of them has no fixed position.
-fn fits(program: &Program, stacks: &[Stack]) -> Option<usize> {
+fn fits(program: &Program, graphs: &[Graph]) -> Option<usize> {
     let mut len = 0;
-    let fields: Vec<FieldId> = stacks
+    let fields: Vec<FieldId> = graphs
         .iter()
-        .flat_map(Stack::fields)
+        .flat_map(Graph::fields)
         .map(|(_, f)| f)
         .collect();
     for (protocol, start) in program.protocols.iter().zip(&program.starts) {
@@ -875,16 +875,16 @@ impl<S> Parallel<S> {
     /// Without it, if every [tap](crate::Tap) with callbacks has a filter,
     /// the application's own included, packets that none of them can take are not
     /// distributed. Workers still apply each filter.
-    pub fn distribute_only(
+    pub fn distribute_only<G: Into<Graph>>(
         mut self,
-        stacks: impl IntoIterator<Item = Stack>,
+        graphs: impl IntoIterator<Item = G>,
     ) -> Result<Self, BuildError> {
-        let stacks: Vec<_> = stacks.into_iter().collect();
-        self.only = Some(self.only(stacks, false)?);
+        let graphs: Vec<_> = graphs.into_iter().map(Into::into).collect();
+        self.only = Some(self.only(graphs, false)?);
         Ok(self)
     }
 
-    fn only(&self, stacks: Vec<Stack>, union: bool) -> Result<Only, BuildError> {
+    fn only(&self, graphs: Vec<Graph>, union: bool) -> Result<Only, BuildError> {
         let registry = &self.setup.registry;
         let stops = registry.entries().iter().zip(&self.setup.plan.stop);
         let needs = Needs {
@@ -894,11 +894,11 @@ impl<S> Parallel<S> {
                 .collect(),
             ..Needs::default()
         };
-        let plan = Plan::new(registry, Some(&stacks), &needs)?;
+        let plan = Plan::new(registry, Some(&graphs), &needs)?;
         let fits = self
             .programs
             .iter()
-            .map(|p| p.as_ref().and_then(|p| fits(p, &stacks)));
+            .map(|p| p.as_ref().and_then(|p| fits(p, &graphs)));
         let fits = fits.collect();
         Ok(Only { union, plan, fits })
     }
@@ -1424,7 +1424,7 @@ struct Distributor<'r, H> {
     /// Whether some key needs the walk to go on as far as the packet does.
     unbounded: bool,
     keys_found: Vec<Field<'static>>,
-    /// How far the filter's stacks got in the packet.
+    /// How far the filter's graphs got in the packet.
     matching: Matching,
     layers: Vec<(ProtocolId, usize)>,
     selectors: Vec<Selector>,
@@ -1658,8 +1658,8 @@ impl<'r, H> Distributor<'r, H> {
         // Whether the packet passes, once known, and whether it ends too early to
         // tell from what is there.
         let mut passes = self.only.is_none().then_some(true);
-        let stacks = self.only.map_or(&[][..], |only| only.plan.stacks());
-        self.matching.start(stacks);
+        let graphs = self.only.map_or(&[][..], |only| only.plan.graphs());
+        self.matching.start(graphs);
         let mut cut = false;
         for _ in 0..MAX_LAYERS {
             if range.is_empty() {
@@ -1679,7 +1679,7 @@ impl<'r, H> Distributor<'r, H> {
                 break;
             };
             let protocol = self.registry.entries()[index].protocol;
-            if passes.is_none() && !self.matching.could_take(stacks, protocol) {
+            if passes.is_none() && !self.matching.could_take(graphs, protocol) {
                 passes = Some(false);
                 break;
             }
@@ -1722,8 +1722,8 @@ impl<'r, H> Distributor<'r, H> {
             if passes.is_none() {
                 let own = &keys.0[own_keys..];
                 let read = |id: FieldId| layer_value(id, layer_data, own);
-                self.matching.advance(stacks, protocol, &read);
-                passes = self.matching.decided(stacks);
+                self.matching.advance(graphs, protocol, &read);
+                passes = self.matching.decided(graphs);
             }
             if !self.custom.is_empty() {
                 let layer = Layer {
@@ -1771,7 +1771,7 @@ impl<'r, H> Distributor<'r, H> {
             if let (None, Some(only)) = (passes, self.only) {
                 if only.plan.stop[index] {
                     // The filter sees no further.
-                    passes = Some(self.matching.finish(stacks));
+                    passes = Some(self.matching.finish(graphs));
                 }
             }
             if layer_data.get(payload.clone()).is_none() {
@@ -1790,12 +1790,12 @@ impl<'r, H> Distributor<'r, H> {
                     let next = self.registry.bound(&self.selectors);
                     let entries = self.registry.entries();
                     let fits =
-                        |next: usize| self.matching.could_take(stacks, entries[next].protocol);
+                        |next: usize| self.matching.could_take(graphs, entries[next].protocol);
                     next.filter(|next| !fits(*next)).map(|_| false)
                 }
                 // The rest may be in the other pieces.
                 (Seen::First(_), Some(_)) if cut => None,
-                _ => Some(self.matching.finish(stacks)),
+                _ => Some(self.matching.finish(graphs)),
             };
         }
         let builder = match passes {

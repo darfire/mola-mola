@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
 use crate::events::{Callback, Callbacks};
-use crate::{EventType, Stack};
+use crate::{EventType, Graph};
 
 /// The most taps in one engine, the application's own state included.
 pub const MAX_TAPS: usize = 64;
@@ -40,7 +40,7 @@ pub const MAX_TAPS: usize = 64;
 /// The `taps` example of `mola-cli` runs two on one capture.
 pub struct Tap<C> {
     state: C,
-    filter: Option<Vec<Stack>>,
+    filter: Option<Vec<Graph>>,
     callbacks: Callbacks<()>,
 }
 
@@ -55,11 +55,11 @@ impl<C: Clone + Send + 'static> Tap<C> {
         }
     }
 
-    /// Gives this tap only packets that match one of these stacks, as
+    /// Gives this tap only packets that match one of these graphs, as
     /// [`Builder::filter`](crate::Builder::filter) does for the application's own
     /// callbacks. Other taps are not affected. Replaces any earlier filter.
-    pub fn filter(mut self, stacks: impl IntoIterator<Item = Stack>) -> Self {
-        self.filter = Some(stacks.into_iter().collect());
+    pub fn filter<G: Into<Graph>>(mut self, graphs: impl IntoIterator<Item = G>) -> Self {
+        self.filter = Some(graphs.into_iter().map(Into::into).collect());
         self
     }
 
@@ -75,7 +75,7 @@ impl<C: Clone + Send + 'static> Tap<C> {
     }
 
     /// Its parts, as the builder keeps them.
-    pub(crate) fn into_parts(self) -> (Source, Option<Vec<Stack>>, Callbacks<()>) {
+    pub(crate) fn into_parts(self) -> (Source, Option<Vec<Graph>>, Callbacks<()>) {
         let source = Source {
             state: Mutex::new(Box::new(self.state)),
             copy: copy::<C>,

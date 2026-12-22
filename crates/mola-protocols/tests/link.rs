@@ -109,13 +109,18 @@ fn numbers_between_lengths_and_types_are_invalid() {
 #[test]
 fn filters_match_addresses_and_vlans() {
     let data = frame(&[&[0x81, 0, 0, 7, 0x08, 0x06], ARP_REQUEST]);
-    let passes = |stack| passes(stack, LinkType::ETHERNET, &data);
-    let ethernet = |test| Stack::new().layer(ethernet::ETHERNET).test(test);
+    let passes = |graph| passes(graph, LinkType::ETHERNET, &data);
+    let ethernet = |test| {
+        Graph::build(|g| {
+            g.start(ethernet::ETHERNET).test(test);
+        })
+    };
     let vlan = |id| {
-        Stack::new()
-            .layer(ethernet::ETHERNET)
-            .layer(vlan::VLAN)
-            .test(vlan::id(id))
+        Graph::build(|g| {
+            g.start(ethernet::ETHERNET)
+                .then(vlan::VLAN)
+                .test(vlan::id(id));
+        })
     };
     for matching in [
         ethernet(ethernet::address(SRC)),
@@ -127,13 +132,14 @@ fn filters_match_addresses_and_vlans() {
     for other in [ethernet(ethernet::address([9; 6])), vlan(8)] {
         assert!(!passes(other));
     }
-    // Without a tag, a stack that wants one does not match.
-    let untagged = Stack::new().layer(ethernet::ETHERNET).layer(arp::ARP);
-    assert!(!passes(untagged.clone()));
-    let tagged = Stack::new()
-        .layer(ethernet::ETHERNET)
-        .maybe(vlan::VLAN)
-        .layer(arp::ARP);
+    // With a tag, a graph that wants none does not match.
+    let untagged = Graph::build(|g| {
+        g.start(ethernet::ETHERNET).then(arp::ARP);
+    });
+    assert!(!passes(untagged));
+    let tagged = Graph::build(|g| {
+        g.start(ethernet::ETHERNET).maybe(vlan::VLAN).then(arp::ARP);
+    });
     assert!(passes(tagged));
 }
 
@@ -261,10 +267,16 @@ fn filters_look_into_the_new_link_types() {
     let source = |last| {
         let links = [sll::SLL, sll::v2::SLL2, loopback::LOOPBACK];
         let address = std::net::IpAddr::from([10, 0, 0, last]);
-        Stack::new()
-            .layer(links)
-            .layer(ipv4::IPV4)
-            .with(ipv4::SRC, address)
+        Graph::build(|g| {
+            let ip = g
+                .start(links[0])
+                .then(ipv4::IPV4)
+                .with(ipv4::SRC, address)
+                .id();
+            for link in &links[1..] {
+                g.start(*link).link(ip);
+            }
+        })
     };
     for (link, data) in captured {
         assert!(passes(source(1), link, &data));

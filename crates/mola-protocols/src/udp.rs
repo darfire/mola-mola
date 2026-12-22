@@ -39,7 +39,7 @@ fields! {
 
 const HEADER: usize = 8;
 
-/// For a UDP step of a [`Stack`](mola_core::Stack): from or to a port.
+/// For a UDP node of a [`Graph`](mola_core::Graph): from or to a port.
 pub fn port(port: u16) -> Test {
     Test::Any(vec![
         Test::Is(SRC_PORT, port.into()),

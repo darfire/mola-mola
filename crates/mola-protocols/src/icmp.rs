@@ -3,7 +3,7 @@
 //! An error message quotes the start of the packet that caused it, as the [`QUOTE`]
 //! field. The quote is only a copy, often cut short, so it is not analyzed further:
 //! it changes no connection, stream or reassembly, and a
-//! [`Stack`](mola_core::Stack) filter does not look inside.
+//! [`Graph`](mola_core::Graph) filter does not look inside.
 //!
 //! There is an event for each common kind of message:
 //!

@@ -42,7 +42,44 @@ pub mod vxlan;
 pub mod websocket;
 pub mod x509;
 
-use mola_core::{FlowKey, LinkType, ProtocolId, Registry, Selector};
+use mola_core::{FlowKey, Graph, LinkType, NodeMut, ProtocolId, Registry, Selector};
+
+/// Adds IP over any link that this crate reads, then `protocol`, to a filter's graph:
+/// Ethernet, a Linux cooked capture, loopback or nothing at all, any VLAN tags, then IPv4,
+/// or IPv6 with any options and routing headers. Returns the node of `protocol`, to test
+/// it or go on from it.
+///
+/// ```
+/// use mola_core::Graph;
+/// use mola_protocols::{over_ip, tcp};
+///
+/// let mut https = Graph::new();
+/// over_ip(&mut https, tcp::TCP).test(tcp::port(443));
+/// ```
+///
+/// # Panics
+///
+/// If the graph would have more than [`Graph::MAX_NODES`] nodes; this takes 9.
+pub fn over_ip(graph: &mut Graph, protocol: ProtocolId) -> NodeMut<'_> {
+    let tags = graph
+        .start_maybe(ethernet::ETHERNET)
+        .repeat(vlan::VLAN)
+        .id();
+    for link in [sll::SLL, sll::v2::SLL2, loopback::LOOPBACK] {
+        graph.start_maybe(link).link(tags);
+    }
+    let next = graph.at(tags).then(ipv4::IPV4).then(protocol).id();
+    let v6 = graph.at(tags).then(ipv6::IPV6).id();
+    let options = graph.at(v6).repeat(ipv6_ext::IPV6_OPTIONS).link(next).id();
+    let routing = graph
+        .at(v6)
+        .repeat(ipv6_ext::IPV6_ROUTING)
+        .link(options)
+        .link(next);
+    let routing = routing.id();
+    graph.at(options).link(routing);
+    graph.at(next)
+}
 
 /// The usual way to spread traffic over workers: by addresses, ports and
 /// protocol, the same in both directions, from the first layer with ports.

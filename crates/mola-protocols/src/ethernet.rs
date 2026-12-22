@@ -27,7 +27,7 @@ fields! {
     pub const LENGTH = FieldId::new(ETHERNET, "length", decode::unsigned);
 }
 
-/// For an Ethernet step of a [`Stack`](mola_core::Stack): from or to an address.
+/// For an Ethernet node of a [`Graph`](mola_core::Graph): from or to an address.
 pub fn address(address: [u8; 6]) -> Test {
     Test::Any(vec![
         Test::Is(SRC, address.into()),

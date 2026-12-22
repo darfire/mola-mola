@@ -35,7 +35,7 @@ graph LR
 | `Registry` | The dissectors the engine can use, and how protocols find each other: ports, EtherTypes, probes. |
 | `Builder<S>` | Collects the filter, callbacks and taps, then builds a `Mola` or a `Parallel`. |
 | `Tap<C>`, `TapHandle<C>` | One analysis with its own state, filter and callbacks; the handle takes its state back. |
-| `Stack` (`Step`, `Choice`, `Test`) | An explicit path of layers, such as Ethernet, VLAN\*, IP, UDP, port 53, used as a filter. |
+| `Graph` (`NodeMut`, `NodeId`, `Test`) | A filter: layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional and repeated layers, and labels. |
 | `Plan` (internal) | What the filters and callbacks together need parsed, worked out once when building. |
 | `BuildError` | Why building failed: an unknown protocol, event or field, a filter field that cannot be tested, too many taps. |
 
@@ -47,7 +47,7 @@ graph LR
 | `Setup<S>` (internal) | What does not change: the plan, the callbacks, the taps' filters and starting states. |
 | `Live<S>` (internal) | What does: the states, the connection table, fragment reassembly, statistics. |
 | `Walk` (internal) | One packet's pass through its layers: which taps took it, which are undecided, which skipped its connection. |
-| `Matching` (internal) | How far each filter stack got in the current packet. |
+| `Matching` (internal) | How far each filter graph got in the current packet: a bit per node. |
 | `Reassembler` (internal) | Puts fragmented payloads back together, when the filter or an event needs them. |
 
 ### Running on several threads
@@ -100,7 +100,7 @@ graph LR
 ```mermaid
 graph LR
     Registry --> Builder
-    Stack -->|filter| Builder
+    Graph -->|filter| Builder
     Tap -->|"tap()"| Builder
     Builder -->|"build()"| Mola
     Builder -->|"parallel()"| Parallel
@@ -203,7 +203,7 @@ may refer to).
   point into the packet or the reassembled stream instead of copying.
 - **Protocol-agnostic core.** mola-core has no protocol names; connections, streams and
   inner streams are generic, and dissectors only report what they find.
-- **Explicit filters.** A filter is a list of stacks, each an explicit path of layers; no
+- **Explicit filters.** A filter is a list of graphs of layers, from the first one on; no
   matching of a protocol anywhere in the packet.
 - **Callbacks run in the processing thread**, with the state of their tap. No async; the
   application chooses the threads with `Parallel` and a distribution key.

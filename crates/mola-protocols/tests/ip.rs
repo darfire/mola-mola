@@ -232,24 +232,35 @@ fn filters_go_through_extension_headers() {
     let mut payload = extensions(UNUSED);
     payload.extend(b"payload");
     let data = v6(0, &payload);
-    let passes = |stack| passes(stack, LinkType::IPV6, &data);
-    let ipv6 = || Stack::new().layer(ipv6::IPV6);
+    let passes = |graph| passes(graph, LinkType::IPV6, &data);
     let (options, fragment) = (ipv6_ext::IPV6_OPTIONS, ipv6_ext::IPV6_FRAGMENT);
-    let routing = |left: u8| Step::of(ipv6_ext::IPV6_ROUTING).with(ipv6_ext::SEGMENTS_LEFT, left);
-    assert!(passes(
-        ipv6()
-            .repeat([Step::of(options), routing(2), Step::of(fragment)])
-            .end()
-    ));
-    assert!(!passes(
-        ipv6()
-            .repeat([Step::of(options), routing(3), Step::of(fragment)])
-            .end()
-    ));
-    assert!(!passes(ipv6().repeat([options, fragment]).end()));
+    // Any of these headers, in any order, and nothing after them.
+    let headers = |routing: Option<u8>| {
+        Graph::build(|g| {
+            let ip = g.start(ipv6::IPV6).id();
+            let mut all = vec![g.at(ip).repeat(options).end().id()];
+            all.push(g.at(ip).repeat(fragment).end().id());
+            if let Some(left) = routing {
+                let routing = g.at(ip).repeat(ipv6_ext::IPV6_ROUTING);
+                all.push(routing.with(ipv6_ext::SEGMENTS_LEFT, left).end().id());
+            }
+            for from in &all {
+                all.iter().for_each(|to| {
+                    g.at(*from).link(*to);
+                });
+            }
+        })
+    };
+    assert!(passes(headers(Some(2))));
+    assert!(!passes(headers(Some(3))));
+    assert!(!passes(headers(None)));
     // Not the end: more headers follow.
-    assert!(passes(ipv6().layer(options)));
-    assert!(!passes(ipv6().layer(options).end()));
+    assert!(passes(Graph::build(|g| {
+        g.start(ipv6::IPV6).then(options);
+    })));
+    assert!(!passes(Graph::build(|g| {
+        g.start(ipv6::IPV6).then(options).end();
+    })));
 }
 
 #[test]
@@ -275,19 +286,25 @@ fn raw_captures_tell_the_version_from_the_data() {
 #[test]
 fn address_filters_match_either_end_at_their_own_depth() {
     let data = v4(41, 0, &[], &v6(4, &v4(UNUSED, 0, &[], b"inner")));
-    let outer = |address: IpAddr| Stack::new().layer(ipv4::IPV4).test(ip::address(address));
+    let outer = |address: IpAddr| {
+        Graph::build(|g| {
+            g.start(ipv4::IPV4).test(ip::address(address));
+        })
+    };
     let middle = |address: IpAddr| {
-        let stack = Stack::new().layer(ipv4::IPV4).layer(ipv6::IPV6);
-        stack.test(ip::address(address))
+        Graph::build(|g| {
+            g.start(ipv4::IPV4)
+                .then(ipv6::IPV6)
+                .test(ip::address(address));
+        })
     };
     let inner = |address: IpAddr| {
-        let stack = Stack::new()
-            .layer(ipv4::IPV4)
-            .layer(ipv6::IPV6)
-            .layer(ipv4::IPV4);
-        stack.test(ip::address(address))
+        Graph::build(|g| {
+            let ip = g.start(ipv4::IPV4).then(ipv6::IPV6).then(ipv4::IPV4);
+            ip.test(ip::address(address));
+        })
     };
-    let passes = |stack| passes(stack, LinkType::IPV4, &data);
+    let passes = |graph| passes(graph, LinkType::IPV4, &data);
     // The outer and the inner packet have the same addresses here.
     for address in [v4_address(1), v4_address(2)] {
         assert!(passes(outer(address)));

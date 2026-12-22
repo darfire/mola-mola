@@ -10,7 +10,7 @@ use crate::{ipv4, ipv6};
 /// Names the numbering of protocols carried over IP, whatever its version.
 pub(crate) const IP: ProtocolId = ProtocolId::new("ip");
 
-/// For an IPv4 or IPv6 step of a [`Stack`](mola_core::Stack), whichever the
+/// For an IPv4 or IPv6 node of a [`Graph`](mola_core::Graph), whichever the
 /// address is: from or to it.
 pub fn address(address: IpAddr) -> Test {
     let (src, dst) = match address {

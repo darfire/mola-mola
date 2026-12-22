@@ -420,20 +420,38 @@ fn workers_need_keys_that_are_keys() {
     assert_eq!(refused(vec![]), Some(BuildError::NoFlowKey));
     let ttl = FlowKey::new().field(ipv4::TTL);
     assert_eq!(refused(vec![ttl]), Some(BuildError::NotAKey(ipv4::TTL)));
-    let mss = ip().layer(tcp::TCP).with(tcp::MSS, 1460u16);
+    let mss = ip(&[tcp::TCP], [Test::Is(tcp::MSS, 1460u16.into())]);
     let refused = parallel(2).distribute_only([mss]).err();
     assert_eq!(refused, Some(BuildError::Untestable(tcp::MSS)));
 }
 
-/// IPv4 or IPv6.
-const IP: [ProtocolId; 2] = [ipv4::IPV4, ipv6::IPV6];
+/// Ethernet with any VLAN tags, or nothing, then IPv4 or IPv6, then these layers: the
+/// shape of every filter below. The last one must pass these tests.
+fn ip(then: &[ProtocolId], tests: impl IntoIterator<Item = Test>) -> Graph {
+    Graph::build(|g| {
+        let tags = g.start_maybe(ethernet::ETHERNET).repeat(vlan::VLAN).id();
+        let mut node = g.at(tags).then(ipv4::IPV4).then(then[0]).id();
+        g.at(tags).then(ipv6::IPV6).link(node);
+        for protocol in &then[1..] {
+            node = g.at(node).then(*protocol).id();
+        }
+        tests.into_iter().fold(g.at(node), NodeMut::test);
+    })
+}
 
-/// Ethernet with any VLAN tags, or nothing, then IP: the start of every stack below.
-fn ip() -> Stack {
-    Stack::new()
-        .maybe(ethernet::ETHERNET)
-        .repeat(vlan::VLAN)
-        .layer(IP)
+/// The same shape, from or to an IPv4 address.
+fn address(address: [u8; 4]) -> Graph {
+    Graph::build(|g| {
+        let ip = g
+            .start_maybe(ethernet::ETHERNET)
+            .repeat(vlan::VLAN)
+            .then(ipv4::IPV4);
+        ip.test(mola_protocols::ip::address(address.into()));
+    })
+}
+
+fn not(field: FieldId, port: u16) -> Test {
+    Test::Not(field, port.into())
 }
 
 /// An IPv4 packet in a frame, with options if asked, inside VLAN tags if
@@ -660,7 +678,7 @@ fn stack_keys_that_cannot_compile_are_refused() {
 
 /// The packets that reach workers with a filter, by whether it is also decided
 /// at fixed offsets.
-fn distributed(filter: &[Stack], packets: &[Packet<'_>], fast: bool) -> Vec<u64> {
+fn distributed(filter: &[Graph], packets: &[Packet<'_>], fast: bool) -> Vec<u64> {
     let states = Mola::new(mola_protocols::registry())
         .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number);
@@ -683,40 +701,56 @@ fn only_matching_packets_are_distributed() {
     let packets = shaped_packets(&frames);
     let whole = |p: &&Packet<'_>| !matches!((p.number - 1) % 9, 4 | 5);
     let packets: Vec<_> = packets.iter().filter(whole).copied().collect();
-    let tcp = |port| ip().layer(tcp::TCP).test(tcp::port(port));
-    let udp = || ip().layer(udp::UDP);
-    let tunnel = udp().with(udp::DST_PORT, 4789u16).layer(vxlan::VXLAN);
-    let not_2000 = ip().layer(tcp::TCP).without(tcp::SRC_PORT, 2000u16);
-    let tagged = |id| {
-        Stack::new()
-            .layer(ethernet::ETHERNET)
-            .layer(vlan::VLAN)
-            .test(vlan::id(id))
+    let tcp = |port| ip(&[tcp::TCP], [tcp::port(port)]);
+    let not_2000 = [not(tcp::SRC_PORT, 2000), not(tcp::DST_PORT, 2000)];
+    let tunnel = |inner: bool| {
+        Graph::build(|g| {
+            let tags = g.start_maybe(ethernet::ETHERNET).repeat(vlan::VLAN).id();
+            let udp = g
+                .at(tags)
+                .then(ipv4::IPV4)
+                .then(udp::UDP)
+                .with(udp::DST_PORT, 4789u16)
+                .id();
+            g.at(tags).then(ipv6::IPV6).link(udp);
+            let vxlan = g.at(udp).then(vxlan::VXLAN);
+            if inner {
+                let tcp = vxlan
+                    .then(ethernet::ETHERNET)
+                    .then(ipv4::IPV4)
+                    .then(tcp::TCP);
+                tcp.test(tcp::port(5000));
+            }
+        })
     };
-    let address = |a: [u8; 4]| ip().test(mola_protocols::ip::address(a.into()));
+    let tagged = |id, tcp: bool| {
+        Graph::build(|g| {
+            let tag = g
+                .start(ethernet::ETHERNET)
+                .then(vlan::VLAN)
+                .test(vlan::id(id));
+            if tcp {
+                let tags = tag.repeat(vlan::VLAN).id();
+                let next = g
+                    .at(tags)
+                    .then(ipv4::IPV4)
+                    .then(tcp::TCP)
+                    .test(tcp::port(443))
+                    .id();
+                g.at(tags).then(ipv6::IPV6).link(next);
+            }
+        })
+    };
     for filter in [
         vec![tcp(443)],
         vec![tcp(2000)],
-        vec![not_2000.without(tcp::DST_PORT, 2000u16)],
-        vec![
-            tunnel
-                .clone()
-                .layer(ethernet::ETHERNET)
-                .layer(ipv4::IPV4)
-                .layer(tcp::TCP)
-                .test(tcp::port(5000)),
-        ],
-        vec![tunnel],
-        vec![udp().without(udp::DST_PORT, 4789u16)],
-        vec![tagged(8)],
-        vec![
-            tagged(7)
-                .repeat(vlan::VLAN)
-                .layer(IP)
-                .layer(tcp::TCP)
-                .test(tcp::port(443)),
-        ],
-        vec![tcp(1000), udp().test(udp::port(3000))],
+        vec![ip(&[tcp::TCP], not_2000.clone())],
+        vec![tunnel(true)],
+        vec![tunnel(false)],
+        vec![ip(&[udp::UDP], [not(udp::DST_PORT, 4789)])],
+        vec![tagged(8, false)],
+        vec![tagged(7, true)],
+        vec![tcp(1000), ip(&[udp::UDP], [udp::port(3000)])],
         vec![address([10, 0, 0, 2])],
         vec![address([9, 9, 9, 9])],
     ] {
@@ -746,30 +780,28 @@ fn fragments_follow_the_first_piece_through_the_filter() {
     for order in [[&first, &later], [&later, &first]] {
         let frames = frames(order);
         let packets = shaped_packets(&frames);
-        let udp = || ip().layer(udp::UDP);
         let not = |port: u16| {
-            udp()
-                .without(udp::SRC_PORT, port)
-                .without(udp::DST_PORT, port)
+            ip(
+                &[udp::UDP],
+                [not(udp::SRC_PORT, port), not(udp::DST_PORT, port)],
+            )
         };
-        assert_eq!(
-            distributed(&[udp().test(udp::port(53))], &packets, true),
-            [1, 2]
-        );
+        let dns = ip(&[udp::UDP], [udp::port(53)]);
+        assert_eq!(distributed(&[dns], &packets, true), [1, 2]);
         assert!(distributed(&[not(54)], &packets, true).len() == 2);
         assert!(distributed(&[not(53)], &packets, true).is_empty());
-        let tcp = ip().layer(tcp::TCP).test(tcp::port(53));
+        let tcp = ip(&[tcp::TCP], [tcp::port(53)]);
         assert!(distributed(&[tcp], &packets, true).is_empty());
     }
     // Nobody knows what this belongs to, so it is let through.
-    let alone = |frame, filter: Stack| {
+    let alone = |frame, filter: Graph| {
         let frames = [(LinkType::ETHERNET, frame)];
         distributed(&[filter], &shaped_packets(&frames), true)
     };
-    assert_eq!(alone(later, ip().layer(udp::UDP).test(udp::port(54))), [1]);
+    assert_eq!(alone(later, ip(&[udp::UDP], [udp::port(54)])), [1]);
     // Unless its addresses already tell. TCP carries no further ones.
     let later = shaped(&[], &[], 6, 3, &[0; 16]);
-    let elsewhere = ip().test(mola_protocols::ip::address([9, 9, 9, 9].into()));
+    let elsewhere = address([9, 9, 9, 9]);
     assert!(alone(later, elsewhere).is_empty());
 }
 
@@ -778,7 +810,7 @@ fn one_worker_filters_too() {
     let frames = shapes();
     let packets = shaped_packets(&frames);
     let counts = parallel(1)
-        .distribute_only([ip().layer(tcp::TCP).test(tcp::port(2000))])
+        .distribute_only([ip(&[tcp::TCP], [tcp::port(2000)])])
         .unwrap()
         .run(packets.iter().copied(), |_| Vec::new())
         .unwrap();
@@ -795,7 +827,7 @@ fn a_cut_first_fragment_is_judged_as_it_is() {
     let frames = [(LinkType::ETHERNET, frame)];
     let mut packets = shaped_packets(&frames);
     packets[0].original_len = len;
-    let tcp = |port| ip().layer(tcp::TCP).test(tcp::port(port));
+    let tcp = |port| ip(&[tcp::TCP], [tcp::port(port)]);
     for fast in [true, false] {
         assert_eq!(distributed(&[tcp(443)], &packets, fast), [1]);
         assert!(distributed(&[tcp(80)], &packets, fast).is_empty());
@@ -803,7 +835,7 @@ fn a_cut_first_fragment_is_judged_as_it_is() {
 }
 
 /// A tap that notes the numbers of the packets that pass its filter.
-fn noting(filter: Stack) -> Tap<Vec<u64>> {
+fn noting(filter: Graph) -> Tap<Vec<u64>> {
     Tap::new(Vec::new())
         .filter([filter])
         .on(PACKET, |seen: &mut Vec<u64>, event| {
@@ -816,8 +848,8 @@ fn workers_give_each_tap_what_one_engine_does() {
     let frames = shapes();
     let packets = shaped_packets(&frames);
     let builder = || {
-        let web = noting(ip().layer(tcp::TCP).test(tcp::port(443)));
-        let dns = noting(ip().layer(udp::UDP).test(udp::port(53)));
+        let web = noting(ip(&[tcp::TCP], [tcp::port(443)]));
+        let dns = noting(ip(&[udp::UDP], [udp::port(53)]));
         let (builder, web) = Mola::new(mola_protocols::registry()).tap(web);
         let (builder, dns) = builder.tap(dns);
         (builder, web, dns)
@@ -849,7 +881,7 @@ fn packets_that_no_tap_takes_are_not_distributed() {
     let frames = shapes();
     let packets = shaped_packets(&frames);
     let filtered_out = |everything: bool| {
-        let web = noting(ip().layer(tcp::TCP).test(tcp::port(443)));
+        let web = noting(ip(&[tcp::TCP], [tcp::port(443)]));
         let (mut builder, _) = Mola::new(mola_protocols::registry()).tap(web);
         if everything {
             let count = Tap::new(0u64).on(PACKET, |count, _| *count += 1);

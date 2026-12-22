@@ -141,7 +141,9 @@ fn workers_add_up_to_one() {
 #[test]
 fn the_distributor_counts_too() {
     let datas = traffic();
-    let only_tcp = [Stack::new().layer(ipv4::IPV4).layer(tcp::TCP)];
+    let only_tcp = [Graph::build(|g| {
+        g.start(ipv4::IPV4).then(tcp::TCP);
+    })];
     let parallel = builder().parallel(2, flow_keys()).unwrap();
     let parallel = parallel.seed(1).distribute_only(only_tcp).unwrap();
     let metrics = parallel.metrics();

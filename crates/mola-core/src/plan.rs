@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::dissect::reports;
 use crate::registry::Registry;
-use crate::{EventId, FieldId, Form, ProtocolId, Stack};
+use crate::{EventId, FieldId, Form, Graph, ProtocolId};
 
 /// Why a [`Builder`](crate::Builder) could not make a [`Mola`](crate::Mola).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,8 +20,8 @@ pub enum BuildError {
     /// A flow key uses a field that its protocol does not list as a
     /// [key](crate::PacketDissector::keys).
     NotAKey(FieldId),
-    /// A step of a filter tests a field of none of its protocols.
-    NotOfStep(FieldId),
+    /// A node of a filter tests a field that is not of its protocol.
+    NotOfNode(FieldId),
     /// A filter tests a field that is neither a key nor at a fixed position, so
     /// it is not known while the packet is analyzed.
     Untestable(FieldId),
@@ -32,6 +32,9 @@ pub enum BuildError {
     NoFlowKey,
     /// There are more than [`MAX_TAPS`](crate::MAX_TAPS) taps.
     TooManyTaps,
+    /// A filter's graph can come back to a node of this protocol that does not
+    /// [repeat](crate::NodeMut::repeat).
+    Cycle(ProtocolId),
 }
 
 impl fmt::Display for BuildError {
@@ -45,13 +48,14 @@ impl fmt::Display for BuildError {
             Self::NotAKey(id) => {
                 write!(f, "field `{id}` is not a key, so nothing can go by it")
             }
-            Self::NotOfStep(id) => write!(f, "field `{id}` is not of the protocol of its step"),
+            Self::NotOfNode(id) => write!(f, "field `{id}` is not of the protocol of its node"),
             Self::Untestable(id) => {
                 write!(f, "field `{id}` is neither a key nor at a fixed position")
             }
             Self::NoStreams(id) => write!(f, "protocol `{id}` has no such stream events"),
             Self::NoFlowKey => f.write_str("workers need a flow key"),
             Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
+            Self::Cycle(id) => write!(f, "a filter comes back to `{id}`, which does not repeat"),
         }
     }
 }
@@ -63,8 +67,8 @@ type Set = Box<[bool]>;
 
 /// What to look for. Protocols are named by their index in the registry.
 pub(crate) struct Plan {
-    /// The filter's stacks, if there is a filter.
-    stacks: Option<Box<[Stack]>>,
+    /// The filter's graphs, if there is a filter.
+    graphs: Option<Box<[Graph]>>,
     /// Whether an event can happen after each protocol, however far in.
     wanted_after: Set,
     /// The same, or at that protocol itself.
@@ -106,7 +110,7 @@ pub(crate) struct Needs {
 impl Plan {
     pub fn new(
         registry: &Registry,
-        filter: Option<&[Stack]>,
+        filter: Option<&[Graph]>,
         needs: &Needs,
     ) -> Result<Self, BuildError> {
         let count = registry.entries().len();
@@ -196,11 +200,11 @@ impl Plan {
             .zip(&wanted_after)
             .map(|(here, after)| *here || *after)
             .collect();
-        if let Some(stacks) = filter {
-            stacks.iter().try_for_each(|stack| check(stack, registry))?;
+        if let Some(graphs) = filter {
+            graphs.iter().try_for_each(|graph| check(graph, registry))?;
         }
         Ok(Self {
-            stacks: filter.map(Into::into),
+            graphs: filter.map(Into::into),
             wanted_after,
             wanted_from,
             track,
@@ -212,9 +216,9 @@ impl Plan {
         })
     }
 
-    /// The filter's stacks, none if there is no filter.
-    pub fn stacks(&self) -> &[Stack] {
-        self.stacks.as_deref().unwrap_or_default()
+    /// The filter's graphs, none if there is no filter.
+    pub fn graphs(&self) -> &[Graph] {
+        self.graphs.as_deref().unwrap_or_default()
     }
 
     /// Whether any event needs layers at all.
@@ -233,18 +237,20 @@ impl Plan {
     }
 }
 
-/// Whether a filter's stack can be matched while packets are analyzed.
-pub(crate) fn check(stack: &Stack, registry: &Registry) -> Result<(), BuildError> {
-    for protocol in stack.protocols() {
+/// Whether a filter's graph can be matched while packets are analyzed.
+pub(crate) fn check(graph: &Graph, registry: &Registry) -> Result<(), BuildError> {
+    if let Some(protocol) = graph.cycle() {
+        return Err(BuildError::Cycle(protocol));
+    }
+    for protocol in graph.protocols() {
         registry
             .index(protocol)
             .ok_or(BuildError::UnknownProtocol(protocol))?;
     }
-    for (protocols, field) in stack.fields() {
-        let owner = protocols
-            .into_iter()
-            .find(|protocol| field.is_of(*protocol));
-        let protocol = owner.ok_or(BuildError::NotOfStep(field))?;
+    for (protocol, field) in graph.fields() {
+        if !field.is_of(protocol) {
+            return Err(BuildError::NotOfNode(field));
+        }
         let index = registry
             .index(protocol)
             .ok_or(BuildError::UnknownProtocol(protocol))?;

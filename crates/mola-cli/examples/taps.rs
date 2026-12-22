@@ -15,11 +15,9 @@ use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 
-use mola_core::{Mola, Stack, Tap};
+use mola_core::{Graph, Mola, Tap};
 use mola_io::ChunkReader;
-use mola_protocols::{
-    dns, ethernet, flow_keys, ipv4, ipv6, ipv6_ext, loopback, registry, sll, tcp, tls, udp, vlan,
-};
+use mola_protocols::{dns, flow_keys, over_ip, registry, tcp, tls, udp};
 
 /// How many times each name was seen.
 type Names = HashMap<String, u64>;
@@ -44,7 +42,9 @@ fn main() -> ExitCode {
 /// Counts the names that DNS queries ask for.
 fn dns_names() -> Tap<Names> {
     Tap::new(Names::new())
-        .filter([ip().layer(udp::UDP).test(udp::port(53))])
+        .filter([Graph::build(|graph| {
+            over_ip(graph, udp::UDP).test(udp::port(53));
+        })])
         .on(dns::QUERY, |names: &mut Names, query| {
             if let Some(name) = query.value(dns::QUESTION_NAME) {
                 *names.entry(clean(&name.to_string())).or_default() += 1;
@@ -54,9 +54,12 @@ fn dns_names() -> Tap<Names> {
 
 /// Counts the server names that TLS clients ask for, on any TCP port.
 fn tls_names() -> Tap<Names> {
-    Tap::new(Names::new()).filter([ip().layer(tcp::TCP)]).on(
-        tls::CLIENT_HELLO,
-        |names: &mut Names, hello| {
+    let tcp = Graph::build(|graph| {
+        over_ip(graph, tcp::TCP);
+    });
+    Tap::new(Names::new())
+        .filter([tcp])
+        .on(tls::CLIENT_HELLO, |names: &mut Names, hello| {
             let name = hello.value(tls::SERVER_NAME).map(|name| name.to_string());
             let name = name.map_or_else(|| "(no name)".to_owned(), |name| clean(&name));
             *names.entry(name).or_default() += 1;
@@ -64,8 +67,7 @@ fn tls_names() -> Tap<Names> {
             if let Some(connection) = hello.connection() {
                 connection.skip();
             }
-        },
-    )
+        })
 }
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
@@ -99,22 +101,6 @@ fn show(title: &str, workers: Vec<Names>) {
         println!("{count:>9}  {name}");
     }
     println!();
-}
-
-/// IP, over whatever link the capture has.
-fn ip() -> Stack {
-    let links = [
-        ethernet::ETHERNET,
-        sll::SLL,
-        sll::v2::SLL2,
-        loopback::LOOPBACK,
-    ];
-    let extensions = [ipv6_ext::IPV6_OPTIONS, ipv6_ext::IPV6_ROUTING];
-    Stack::new()
-        .maybe(links)
-        .repeat(vlan::VLAN)
-        .layer([ipv4::IPV4, ipv6::IPV6])
-        .repeat(extensions)
 }
 
 /// Names can hold anything, such as terminal commands.

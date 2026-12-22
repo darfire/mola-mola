@@ -11,6 +11,7 @@ use crate::event::FieldSource;
 use crate::events::{
     Asking, Asks, Callback, Callbacks, ConnectionStart, ProtocolEvent, Slot, States, bit,
 };
+use crate::graph::Matching;
 use crate::keys::Key;
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
@@ -18,16 +19,15 @@ use crate::panics;
 use crate::plan::{Needs, Plan};
 use crate::reassembly::{Arrival, Reassembler};
 use crate::registry::Entry;
-use crate::stack::Matching;
 use crate::streams::StreamOut;
 use crate::tap::Source as Initial;
 use crate::{
     BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction, Discard,
-    DissectError, EventId, EventType, FieldId, FlowKey, Fragment, Keys, Layer, LayerContext, Next,
-    Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId, ReassemblyLimits,
-    ReassemblyStats, Registry, Segment, Selector, Signal, Stack, Stats, StreamConflict, StreamData,
-    StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Tap, TapHandle, Timestamp,
-    Undissected, UndissectedReason, Value,
+    DissectError, EventId, EventType, FieldId, FlowKey, Fragment, Graph, Keys, Layer, LayerContext,
+    Next, Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId,
+    ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal, Stats, StreamConflict,
+    StreamData, StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Tap, TapHandle,
+    Timestamp, Undissected, UndissectedReason, Value,
 };
 
 /// What the state accessors say when a tap's state is gone.
@@ -86,14 +86,14 @@ pub(crate) struct Setup<S> {
     filters: Filters,
 }
 
-/// Which taps have a filter, and where its stacks are among the plan's.
+/// Which taps have a filter, and where its graphs are among the plan's.
 #[derive(Default)]
 struct Filters {
     /// The bits of taps with callbacks and no filter.
     open: u64,
     /// The bits of those with a filter.
     filtered: u64,
-    /// The stacks of each, and its bit.
+    /// The graphs of each, and its bit.
     groups: Box<[(Range<usize>, u64)]>,
 }
 
@@ -108,7 +108,7 @@ pub(crate) struct Live<S> {
     events: Vec<(EventId, Range<usize>)>,
     selectors: Vec<Selector>,
     keys: Vec<Vec<Key<'static>>>,
-    /// How far the filter's stacks got in the packet.
+    /// How far the filter's graphs got in the packet.
     matching: Matching,
     /// For events that no packet caused, such as timeouts.
     last_packet: u64,
@@ -123,10 +123,10 @@ pub(crate) struct Live<S> {
 /// Sets up a [`Mola`].
 pub struct Builder<S> {
     registry: Registry,
-    filter: Option<Vec<Stack>>,
+    filter: Option<Vec<Graph>>,
     callbacks: Callbacks<S>,
     taps: Vec<Initial>,
-    tap_filters: Vec<Option<Vec<Stack>>>,
+    tap_filters: Vec<Option<Vec<Graph>>>,
     stop_after: Vec<ProtocolId>,
     defragment: bool,
     verify: bool,
@@ -156,16 +156,16 @@ impl<S> Mola<S> {
 }
 
 impl<S> Builder<S> {
-    /// Looks only at packets that match one of these stacks. The others cause no
-    /// events, and never become part of a connection or stream. Replaces any earlier
+    /// Looks only at packets that match one of these [graphs](Graph). The others cause
+    /// no events, and never become part of a connection or stream. Replaces any earlier
     /// filter.
     ///
-    /// A packet is out as soon as no stack can match its layers so far, and in as soon
-    /// as one has matched, unless it [ends](Stack::end) there. Fragments that cannot be
+    /// A packet is out as soon as no graph can match its layers so far, and in as soon
+    /// as one has matched, unless it [ends](crate::NodeMut::end) there. Fragments that cannot be
     /// judged alone are judged once their payload is whole, as part of the packet that
     /// completed it.
-    pub fn filter(mut self, stacks: impl IntoIterator<Item = Stack>) -> Self {
-        self.filter = Some(stacks.into_iter().collect());
+    pub fn filter<G: Into<Graph>>(mut self, graphs: impl IntoIterator<Item = G>) -> Self {
+        self.filter = Some(graphs.into_iter().map(Into::into).collect());
         self
     }
 
@@ -329,24 +329,24 @@ impl<S> Builder<S> {
                 .enumerate()
                 .map(|(i, f)| (Some(i), f)),
         );
-        let (mut stacks, mut groups, mut open, mut filtered) = (Vec::new(), Vec::new(), 0, 0);
+        let (mut graphs, mut groups, mut open, mut filtered) = (Vec::new(), Vec::new(), 0, 0);
         for (tap, filter) in filters {
             let bit = bit(tap);
             match filter {
                 _ if present & bit == 0 => {
-                    let mut stacks = filter.iter().flatten();
-                    stacks.try_for_each(|stack| crate::plan::check(stack, &self.registry))?;
+                    let mut graphs = filter.iter().flatten();
+                    graphs.try_for_each(|graph| crate::plan::check(graph, &self.registry))?;
                 }
                 None => open |= bit,
                 Some(filter) => {
-                    let start = stacks.len();
-                    stacks.extend(filter);
-                    groups.push((start..stacks.len(), bit));
+                    let start = graphs.len();
+                    graphs.extend(filter);
+                    groups.push((start..graphs.len(), bit));
                     filtered |= bit;
                 }
             }
         }
-        let filter = (filtered != 0).then_some(&stacks[..]);
+        let filter = (filtered != 0).then_some(&graphs[..]);
         let plan = Plan::new(&self.registry, filter, &needs)?;
         let filters = Filters {
             open,
@@ -563,10 +563,10 @@ impl<S> Setup<S> {
         &self.initial
     }
 
-    /// The stacks of all filters, if every tap with callbacks has one.
-    pub fn union(&self) -> Option<&[Stack]> {
+    /// The graphs of all filters, if every tap with callbacks has one.
+    pub fn union(&self) -> Option<&[Graph]> {
         let filters = &self.filters;
-        (filters.open == 0 && filters.filtered != 0).then(|| self.plan.stacks())
+        (filters.open == 0 && filters.filtered != 0).then(|| self.plan.graphs())
     }
 }
 
@@ -725,7 +725,7 @@ impl<S> Live<S> {
             return;
         }
         let mut keys = Keys(recycle(walk.live.keys.pop().unwrap_or_default()));
-        walk.live.matching.start(setup.plan.stacks());
+        walk.live.matching.start(setup.plan.graphs());
         walk.live.selectors.clear();
         let start = Selector::LinkType(packet.link_type);
         walk.live.selectors.push(start);
@@ -946,7 +946,7 @@ impl<S> Walk<'_, S> {
                 break;
             };
 
-            // 3. Is there any point in going on? Not if no stack of the filter can have
+            // 3. Is there any point in going on? Not if no graph of the filter can have
             // this protocol here, nor if the packet passed and no event can come from here
             // on.
             let protocol = registry.entries()[index].protocol;
@@ -987,7 +987,7 @@ impl<S> Walk<'_, S> {
             if !self.matched {
                 let own = &keys.0[own_keys..];
                 let read = |id: FieldId| layer_value(id, layer_data, own);
-                live.matching.advance(plan.stacks(), protocol, &read);
+                live.matching.advance(plan.graphs(), protocol, &read);
                 if !self.settle(false, buffer, keys) {
                     return;
                 }
@@ -1180,29 +1180,28 @@ impl<S> Walk<'_, S> {
 
     /// Whether an undecided filter can take a layer of this protocol next.
     fn could_take(&self, protocol: ProtocolId) -> bool {
-        let stacks = self.setup.plan.stacks();
+        let graphs = self.setup.plan.graphs();
         let mut groups = self.setup.filters.groups.iter();
         groups.any(|(range, bit)| {
             self.pending & bit != 0
                 && self
                     .live
                     .matching
-                    .could_take_in(stacks, range.clone(), protocol)
+                    .could_take_in(graphs, range.clone(), protocol)
         })
     }
 
     /// Decides the filters that have an answer now, or with `end` all of them.
     /// Returns whether the packet is still in for some tap.
     fn settle(&mut self, end: bool, buffer: &Buffer<'_>, keys: &Keys<'_>) -> bool {
-        let stacks = self.setup.plan.stacks();
         for (range, bit) in &self.setup.filters.groups {
             if self.pending & bit == 0 {
                 continue;
             }
             let matching = &self.live.matching;
             let decided = match end {
-                true => Some(matching.finish_in(stacks, range.clone())),
-                false => matching.decided_in(stacks, range.clone()),
+                true => Some(matching.finish_in(range.clone())),
+                false => matching.decided_in(range.clone()),
             };
             if let Some(passed) = decided {
                 self.pending &= !bit;

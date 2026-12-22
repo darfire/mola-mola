@@ -75,8 +75,25 @@ fn run<S>(mola: &mut Mola<S>, datas: &[Vec<u8>]) {
     }
 }
 
+/// Layers of these protocols, one after the other; the last one must pass these tests.
+fn path(protocols: &[ProtocolId], tests: impl IntoIterator<Item = Test>) -> Graph {
+    Graph::build(|g| {
+        let mut node = g.start(protocols[0]).id();
+        for protocol in &protocols[1..] {
+            node = g.at(node).then(*protocol).id();
+        }
+        tests.into_iter().for_each(|test| {
+            g.at(node).test(test);
+        });
+    })
+}
+
+const IP: &[ProtocolId] = &[ethernet::ETHERNET, ipv4::IPV4];
+const TCP: &[ProtocolId] = &[ethernet::ETHERNET, ipv4::IPV4, tcp::TCP];
+const UDP: &[ProtocolId] = &[ethernet::ETHERNET, ipv4::IPV4, udp::UDP];
+
 /// The numbers of the packets that pass a filter.
-fn passing(stacks: impl IntoIterator<Item = Stack>, datas: &[Vec<u8>]) -> Vec<u64> {
+fn passing<G: Into<Graph>>(stacks: impl IntoIterator<Item = G>, datas: &[Vec<u8>]) -> Vec<u64> {
     let mut mola = Mola::new(registry())
         .filter(stacks)
         .on(PACKET, |seen: &mut Vec<u64>, event| {
@@ -143,29 +160,57 @@ fn filters_keep_matching_packets_only() {
             &[&[0, 12, 8, 0][..], &ipv4(17, 1, 0, &udp(1, 55, b""))].concat(),
         ),
     ];
-    let pass = |stacks: &[Stack]| passing(stacks.to_vec(), &datas);
-    let eth = || Stack::new().layer(ethernet::ETHERNET);
-    let tcp = || eth().layer(ipv4::IPV4).layer(tcp::TCP);
-    let udp = || eth().maybe(vlan::VLAN).layer(ipv4::IPV4).layer(udp::UDP);
-    assert_eq!(pass(&[tcp().test(tcp::port(443))]), [2, 3]);
-    assert_eq!(pass(&[tcp().with(tcp::DST_PORT, 443u16)]), [3]);
-    let either = [tcp().test(tcp::port(443)), udp().test(udp::port(55))];
-    assert_eq!(pass(&either), [2, 3, 6]);
-    let tagged = |id| eth().layer(vlan::VLAN).test(vlan::id(id)).layer(ipv4::IPV4);
-    assert_eq!(pass(&[tagged(12).layer(udp::UDP).test(udp::port(55))]), [6]);
-    assert_eq!(pass(&[tagged(13)]), [0u64; 0]);
-    // Everything but port 443: what each stack allows.
-    let not_443 = tcp()
-        .without(tcp::SRC_PORT, 443u16)
-        .without(tcp::DST_PORT, 443u16);
+    let pass = |graphs: &[Graph]| passing(graphs.to_vec(), &datas);
+    let tcp = |tests: Vec<Test>| path(TCP, tests);
+    let udp = |tests: Vec<Test>| {
+        Graph::build(|g| {
+            let udp = g
+                .start(ethernet::ETHERNET)
+                .maybe(vlan::VLAN)
+                .then(ipv4::IPV4)
+                .then(udp::UDP);
+            tests.into_iter().fold(udp, NodeMut::test);
+        })
+    };
+    assert_eq!(pass(&[tcp(vec![tcp::port(443)])]), [2, 3]);
     assert_eq!(
-        pass(&[eth().layer(arp::ARP), not_443.clone(), udp()]),
-        [1, 4, 5, 6]
+        pass(&[tcp(vec![Test::Is(tcp::DST_PORT, 443u16.into())])]),
+        [3]
     );
+    let either = [tcp(vec![tcp::port(443)]), udp(vec![udp::port(55)])];
+    assert_eq!(pass(&either), [2, 3, 6]);
+    let tagged = |id, then: &[ProtocolId], tests: Vec<Test>| {
+        Graph::build(|g| {
+            let mut node = g
+                .start(ethernet::ETHERNET)
+                .then(vlan::VLAN)
+                .test(vlan::id(id))
+                .then(ipv4::IPV4)
+                .id();
+            for protocol in then {
+                node = g.at(node).then(*protocol).id();
+            }
+            tests.into_iter().fold(g.at(node), NodeMut::test);
+        })
+    };
+    assert_eq!(pass(&[tagged(12, &[udp::UDP], vec![udp::port(55)])]), [6]);
+    assert_eq!(pass(&[tagged(13, &[], vec![])]), [0u64; 0]);
+    // Everything but port 443: what each graph allows.
+    let not_443 = tcp(vec![
+        Test::Not(tcp::SRC_PORT, 443u16.into()),
+        Test::Not(tcp::DST_PORT, 443u16.into()),
+    ]);
+    let arp = path(&[ethernet::ETHERNET, arp::ARP], []);
+    assert_eq!(pass(&[arp, not_443, udp(vec![])]), [1, 4, 5, 6]);
     let address = ip::address(IpAddr::from(A));
-    let from_a = eth().maybe(vlan::VLAN).layer(ipv4::IPV4).test(address);
+    let from_a = Graph::build(|g| {
+        g.start(ethernet::ETHERNET)
+            .maybe(vlan::VLAN)
+            .then(ipv4::IPV4)
+            .test(address);
+    });
     assert_eq!(pass(&[from_a]), [2, 3, 4, 5, 6]);
-    assert_eq!(pass(&[]), [0u64; 0], "no stack, no packet");
+    assert_eq!(pass(&[]), [0u64; 0], "no graph, no packet");
 }
 
 #[test]
@@ -174,17 +219,16 @@ fn filters_tell_tunnels_apart() {
     let mut tunneled = vec![8, 0, 0, 0, 0, 0, 7, 0];
     tunneled.extend(&inner);
     let datas = [over_ip(17, &udp(9999, 4789, &tunneled)), inner];
-    let ip = || Stack::new().layer(ethernet::ETHERNET).layer(ipv4::IPV4);
-    let outer = ip().layer(tcp::TCP).test(tcp::port(443));
-    let vxlan = ip()
-        .layer(udp::UDP)
-        .with(udp::DST_PORT, 4789u16)
-        .layer(vxlan::VXLAN);
-    let tunneled = vxlan
-        .layer(ethernet::ETHERNET)
-        .layer(ipv4::IPV4)
-        .layer(tcp::TCP);
-    let tunneled = tunneled.test(tcp::port(443));
+    let outer = path(TCP, [tcp::port(443)]);
+    let tunneled = Graph::build(|g| {
+        let vxlan = g.start(ethernet::ETHERNET).then(ipv4::IPV4).then(udp::UDP);
+        let vxlan = vxlan.with(udp::DST_PORT, 4789u16).then(vxlan::VXLAN);
+        let inner = vxlan
+            .then(ethernet::ETHERNET)
+            .then(ipv4::IPV4)
+            .then(tcp::TCP);
+        inner.test(tcp::port(443));
+    });
     assert_eq!(passing([outer.clone()], &datas), [2]);
     assert_eq!(passing([tunneled.clone()], &datas), [1]);
     assert_eq!(passing([outer, tunneled.clone()], &datas), [1, 2]);
@@ -202,6 +246,48 @@ fn filters_tell_tunnels_apart() {
         mola.finish(),
         ["ethernet", "udp", "vxlan", "ethernet", "tcp"]
     );
+}
+
+#[test]
+fn graphs_branch_and_join() {
+    let datas = [
+        arp_request(),
+        over_ip(6, &tcp(443, 50000, 0, 0x10, b"")),
+        over_ip(6, &tcp(50000, 80, 0, 0x10, b"")),
+        over_ip(17, &udp(50000, 443, b"")),
+        ethernet(
+            0x8100,
+            &[&[0, 12, 8, 0][..], &ipv4(17, 1, 0, &udp(1, 55, b""))].concat(),
+        ),
+    ];
+    // TCP to or from port 443 or UDP to or from port 55, tagged or not.
+    let mut graph = Graph::new();
+    let v4 = graph
+        .start(ethernet::ETHERNET)
+        .maybe(vlan::VLAN)
+        .then(ipv4::IPV4)
+        .id();
+    graph.at(v4).then(tcp::TCP).test(tcp::port(443));
+    graph.at(v4).then(udp::UDP).test(udp::port(55));
+    assert_eq!(passing([graph], &datas), [2, 5]);
+    // Joined again after the branch: any TCP or UDP, but not ARP.
+    let mut graph = Graph::new();
+    let ethernet = graph.start(ethernet::ETHERNET).id();
+    let v4 = graph.at(ethernet).then(ipv4::IPV4).id();
+    let tagged = graph
+        .at(ethernet)
+        .then(vlan::VLAN)
+        .test(vlan::id(12))
+        .then(ipv4::IPV4)
+        .id();
+    let tcp = graph.at(v4).then(tcp::TCP).id();
+    let udp = graph.at(v4).then(udp::UDP).id();
+    graph.at(tagged).link(tcp).link(udp);
+    assert_eq!(passing([graph.clone()], &datas), [2, 3, 4, 5]);
+    // Errors are found as for stacks.
+    graph.at(udp).with(tcp::DST_PORT, 1u8);
+    let error = Mola::new(registry()).filter([graph]).build(()).err();
+    assert_eq!(error, Some(BuildError::NotOfNode(tcp::DST_PORT)));
 }
 
 /// A UDP datagram to port 55 in three fragments, then one to port 54.
@@ -223,15 +309,14 @@ fn fragmented() -> Vec<Vec<u8>> {
 #[test]
 fn fragments_are_judged_once_whole() {
     let datas = fragmented();
-    let ip = || Stack::new().layer(ethernet::ETHERNET).layer(ipv4::IPV4);
-    let udp = || ip().layer(udp::UDP);
-    assert_eq!(passing([udp().test(udp::port(55))], &datas), [3]);
-    assert_eq!(passing([udp().without(udp::DST_PORT, 55u16)], &datas), [6]);
+    assert_eq!(passing([path(UDP, [udp::port(55)])], &datas), [3]);
+    let not_55 = Test::Not(udp::DST_PORT, 55u16.into());
+    assert_eq!(passing([path(UDP, [not_55])], &datas), [6]);
     // Addresses are in every fragment.
     let address = ip::address(IpAddr::from(A));
-    assert_eq!(passing([ip().test(address)], &datas), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(passing([path(IP, [address])], &datas), [1, 2, 3, 4, 5, 6]);
     let mut mola = Mola::new(registry())
-        .filter([udp().test(udp::port(55))])
+        .filter([path(UDP, [udp::port(55)])])
         .on(ipv4::LAYER, |log: &mut Vec<String>, layer| {
             log.push(format!("{} ip", layer.packet));
         })
@@ -281,11 +366,7 @@ fn a_match_outside_a_tunnel_does_not_wait_for_what_is_inside() {
     let mut tunneled = vec![8, 0, 0, 0, 0, 0, 7, 0];
     tunneled.extend(ethernet(0x0800, &ipv4(17, 1, 0x2000, &udp(1, 55, b""))));
     let datas = [over_ip(17, &udp(9999, 4789, &tunneled))];
-    let outer = Stack::new()
-        .layer(ethernet::ETHERNET)
-        .layer(ipv4::IPV4)
-        .layer(udp::UDP);
-    assert_eq!(passing([outer.test(udp::port(4789))], &datas), [1]);
+    assert_eq!(passing([path(UDP, [udp::port(4789)])], &datas), [1]);
 }
 
 /// How often the dissector below ran.
@@ -337,11 +418,9 @@ fn only_needed_layers_are_parsed() {
     assert_eq!(parsed(mola().on(arp::LAYER, count)), (0, 1));
     assert_eq!(parsed(mola().on(ipv4::LAYER, count)), (0, 1));
     assert_eq!(parsed(mola().on(CONNECTION_START, |_, _| {})), (0, 0));
-    let tcp = Stack::new()
-        .layer(ethernet::ETHERNET)
-        .layer(ipv4::IPV4)
-        .layer(tcp::TCP);
-    let filtered = mola().filter([tcp.test(tcp::port(1))]).on(PACKET, packets);
+    let filtered = mola()
+        .filter([path(TCP, [tcp::port(1)])])
+        .on(PACKET, packets);
     assert_eq!(parsed(filtered), (0, 0));
     let counted = mola().on(OnLayer::new(COUNTED), count);
     assert_eq!(parsed(counted), (1, 1));
@@ -410,12 +489,8 @@ fn filtered_packets_never_join_a_connection() {
         over_ip(6, &tcp(50000, 80, 0, 0x10, b"no")),
         over_ip(6, &tcp(50000, 443, 0, 0x10, b"yes")),
     ];
-    let tcp = Stack::new()
-        .layer(ethernet::ETHERNET)
-        .layer(ipv4::IPV4)
-        .layer(tcp::TCP);
     let mut mola = Mola::new(registry())
-        .filter([tcp.test(tcp::port(443))])
+        .filter([path(TCP, [tcp::port(443)])])
         .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
             bytes.extend(&*data.bytes);
         })
@@ -454,23 +529,18 @@ fn mistakes_are_found_when_building() {
         error(mola().on(OnLayer::new(OTHER), |_, _| {})),
         Some(BuildError::UnknownProtocol(OTHER))
     );
-    let filter = |stack: Stack| mola().filter([stack]);
-    let other = Stack::new().layer(OTHER).with(FIELD, 1u8);
+    let filter = |graph: Graph| mola().filter([graph]);
+    let other = path(&[OTHER], [Test::Is(FIELD, 1u8.into())]);
     assert_eq!(
         error(filter(other)),
         Some(BuildError::UnknownProtocol(OTHER))
     );
-    let tcp = || {
-        Stack::new()
-            .layer(ethernet::ETHERNET)
-            .layer(ipv4::IPV4)
-            .layer(tcp::TCP)
-    };
-    assert_eq!(error(filter(tcp().with(tcp::WINDOW, 1u8))), None);
-    let mss = filter(tcp().with(tcp::MSS, 1u8));
+    let tcp = |field| path(TCP, [Test::Is(field, 1u8.into())]);
+    assert_eq!(error(filter(tcp(tcp::WINDOW))), None);
+    let mss = filter(tcp(tcp::MSS));
     assert_eq!(error(mss), Some(BuildError::Untestable(tcp::MSS)));
-    let wrong = filter(tcp().with(udp::DST_PORT, 1u8));
-    assert_eq!(error(wrong), Some(BuildError::NotOfStep(udp::DST_PORT)));
+    let wrong = filter(tcp(udp::DST_PORT));
+    assert_eq!(error(wrong), Some(BuildError::NotOfNode(udp::DST_PORT)));
 }
 
 #[test]
@@ -576,12 +646,12 @@ fn each_worker_has_a_copy_of_each_tap() {
 }
 
 /// A tap that notes the numbers of the packets it sees.
-fn numbers(filter: Option<Vec<Stack>>) -> Tap<Vec<u64>> {
+fn numbers(filter: Option<Vec<Graph>>) -> Tap<Vec<u64>> {
     let tap = Tap::new(Vec::new()).on(PACKET, |seen: &mut Vec<u64>, event| {
         seen.push(event.packet.number);
     });
     match filter {
-        Some(stacks) => tap.filter(stacks),
+        Some(graphs) => tap.filter(graphs),
         None => tap,
     }
 }
@@ -594,9 +664,8 @@ fn each_tap_has_its_own_filter() {
         over_ip(17, &udp(50000, 53, b"")),
         arp_request(),
     ];
-    let ip = || Stack::new().layer(ethernet::ETHERNET).layer(ipv4::IPV4);
-    let https = ip().layer(tcp::TCP).test(tcp::port(443));
-    let dns = ip().layer(udp::UDP).test(udp::port(53));
+    let https = path(TCP, [tcp::port(443)]);
+    let dns = path(UDP, [udp::port(53)]);
     let streams = Tap::new(Vec::new())
         .filter([https.clone()])
         .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
@@ -622,11 +691,8 @@ fn each_tap_has_its_own_filter() {
 #[test]
 fn a_tap_waits_for_the_whole_payload_alone() {
     let datas = fragmented();
-    let udp = Stack::new()
-        .layer(ethernet::ETHERNET)
-        .layer(ipv4::IPV4)
-        .layer(udp::UDP);
-    let (builder, port) = Mola::new(registry()).tap(numbers(Some(vec![udp.test(udp::port(55))])));
+    let (builder, port) =
+        Mola::new(registry()).tap(numbers(Some(vec![path(UDP, [udp::port(55)])])));
     let (builder, all) = builder.tap(numbers(None));
     let mut mola = builder.build(()).unwrap();
     run(&mut mola, &datas);
@@ -640,15 +706,9 @@ fn filtered_taps_follow_only_their_connections() {
         over_ip(6, &tcp(50000, 80, 0, 0x10, b"no")),
         over_ip(6, &tcp(50000, 443, 0, 0x10, b"yes")),
     ];
-    let tcp = || {
-        Stack::new()
-            .layer(ethernet::ETHERNET)
-            .layer(ipv4::IPV4)
-            .layer(tcp::TCP)
-    };
     let starts = |port: u16| {
         Tap::new(0usize)
-            .filter([tcp().test(tcp::port(port))])
+            .filter([path(TCP, [tcp::port(port)])])
             .on(CONNECTION_START, |count: &mut usize, _| *count += 1)
     };
     let (builder, web) = Mola::new(registry()).tap(starts(443));
@@ -665,13 +725,9 @@ fn filtered_taps_follow_only_their_connections() {
 
 #[test]
 fn filters_of_taps_are_checked() {
-    let tcp = Stack::new()
-        .layer(ethernet::ETHERNET)
-        .layer(ipv4::IPV4)
-        .layer(tcp::TCP);
-    let wrong = Tap::new(()).filter([tcp.with(udp::DST_PORT, 1u16)]);
+    let wrong = Tap::new(()).filter([path(TCP, [Test::Is(udp::DST_PORT, 1u16.into())])]);
     let refused = Mola::new(registry()).tap(wrong).0.build(()).err();
-    assert_eq!(refused, Some(BuildError::NotOfStep(udp::DST_PORT)));
+    assert_eq!(refused, Some(BuildError::NotOfNode(udp::DST_PORT)));
 }
 
 /// A connection that sends "ab", "cd" and "ef", in order.
@@ -743,12 +799,8 @@ fn a_connection_is_skipped_once_all_are_done() {
 
 #[test]
 fn ends_reach_the_taps_that_saw_the_connection() {
-    let udp = Stack::new()
-        .layer(ethernet::ETHERNET)
-        .layer(ipv4::IPV4)
-        .layer(udp::UDP);
     let (builder, skipping) = Mola::new(registry()).tap(watcher(Some(2)));
-    let (builder, elsewhere) = builder.tap(watcher(None).filter([udp]));
+    let (builder, elsewhere) = builder.tap(watcher(None).filter([path(UDP, [])]));
     let (builder, all) = builder.tap(watcher(None));
     let mut mola = builder.build(()).unwrap();
     run(&mut mola, &three_pieces());

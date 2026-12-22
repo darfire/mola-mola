@@ -20,6 +20,7 @@ pub mod decode;
 mod dissect;
 mod event;
 mod events;
+mod graph;
 mod hash;
 mod id;
 mod keys;
@@ -33,7 +34,6 @@ mod path;
 mod plan;
 mod reassembly;
 mod registry;
-mod stack;
 mod stats;
 mod streams;
 mod tap;
@@ -58,6 +58,7 @@ pub use events::{
     OnStreamRetransmission, PACKET, PANICKED, ProtocolEvent, STREAM_UNRECOGNIZED, UNDISSECTED,
     Undissected, global,
 };
+pub use graph::{Graph, NodeId, NodeMut, Test};
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
 pub use keys::Keys;
 pub use mola::{Builder, Layers, MAX_LAYERS, Mola, PacketEvent};
@@ -68,7 +69,6 @@ pub use path::{Path, PathEntry};
 pub use plan::BuildError;
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;
-pub use stack::{Choice, Stack, Step, Test};
 pub use stats::{Metrics, RunStats, Stats};
 pub use streams::Segment;
 pub use tap::{MAX_TAPS, Tap, TapHandle};

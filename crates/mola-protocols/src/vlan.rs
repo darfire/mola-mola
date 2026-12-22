@@ -29,7 +29,7 @@ fields! {
     pub const LENGTH = FieldId::new(VLAN, "length", decode::unsigned);
 }
 
-/// For a VLAN step of a [`Stack`](mola_core::Stack): in this VLAN.
+/// For a VLAN node of a [`Graph`](mola_core::Graph): in this VLAN.
 pub fn id(id: u16) -> Test {
     Test::Is(ID, id.into())
 }

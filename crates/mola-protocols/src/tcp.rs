@@ -121,7 +121,7 @@ const SYN_BIT: u8 = 0x02;
 const RST_BIT: u8 = 0x04;
 const ACK_BIT: u8 = 0x10;
 
-/// For a TCP step of a [`Stack`](mola_core::Stack): from or to a port.
+/// For a TCP node of a [`Graph`](mola_core::Graph): from or to a port.
 pub fn port(port: u16) -> Test {
     Test::Any(vec![
         Test::Is(SRC_PORT, port.into()),
