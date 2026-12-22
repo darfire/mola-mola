@@ -90,6 +90,15 @@ impl<'a, T> Notice<'a, T> {
     /// Whose traffic this is, up to the layer with this label: the keys of the layers on
     /// the calling tap's filter's way there, but for [unkeyed](crate::NodeMut::unkeyed)
     /// ones. Both directions of a flow have equal keys.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(notice: &Notice<'_, ()>) -> Option<()> {
+    /// // The inner flow of a tunnel, whatever the tunnel, in this direction alone.
+    /// let key = notice.key_at("inner")?.without("outer")?.one_way();
+    /// # Some(())
+    /// # }
+    /// ```
     pub fn key_at(&self, label: &str) -> Option<FlowKey> {
         self.marks.key(self.bit(), label)
     }

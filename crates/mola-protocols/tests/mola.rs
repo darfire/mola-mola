@@ -997,6 +997,41 @@ fn keys_of_layers() {
     assert_ne!(keys[0].1, keys[2].1);
 }
 
+#[test]
+fn keys_leave_out_labelled_layers() {
+    let packets = [
+        in_tunnel(false, 7, 1),
+        in_tunnel(true, 7, 1),
+        in_tunnel(false, 7, 9),
+    ];
+    // The outer Ethernet is labelled too, so that leaving out "outer" leaves out both.
+    let keys = keys_of(
+        tunnel_graph(|g| g.start(ethernet::ETHERNET).label("outer").id()),
+        &packets,
+    );
+    let inner = |at: usize| keys[at].1.without("outer").unwrap();
+    assert_eq!(inner(0), inner(2), "whichever router");
+    assert_ne!(inner(0), keys[0].1);
+    assert_eq!(
+        format!("{:?}", inner(0)).matches('=').count(),
+        format!("{:?}", keys[0].1).matches('=').count() - 4
+    );
+    assert!(keys[0].1.without("nowhere").is_none());
+    // Both directions are still one flow, unless the key is for one way.
+    assert_eq!(inner(0), inner(1));
+    assert!(!inner(0).same_way(&inner(1)));
+    let one_way = inner(0).one_way();
+    assert!(one_way.is_one_way() && format!("{one_way:?}").ends_with("one way]"));
+    assert_eq!(one_way, inner(0).one_way());
+    assert_ne!(one_way, inner(1).one_way());
+    assert_ne!(one_way, inner(0));
+    assert!(one_way.without("outer").is_none(), "already left out");
+    // A label of an unkeyed layer can be left out too.
+    let unkeyed = tunnel_graph(|g| g.start(ethernet::ETHERNET).label("outer").unkeyed().id());
+    let keys = keys_of(unkeyed, &packets);
+    assert_eq!(keys[0].1.without("outer").unwrap().without("outer"), None);
+}
+
 /// A tap that notes the inner key of each packet, and drops at `label` the first flow
 /// that it sees.
 fn dropping(label: &'static str) -> Tap<Vec<FlowKey>> {

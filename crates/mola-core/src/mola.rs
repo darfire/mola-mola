@@ -1777,17 +1777,25 @@ impl<'a> Marks<'a> {
 
     /// The key of the flow up to the layer of this label, for the tap with this bit:
     /// those of the layers on the way of the same graph, outermost first, but for the
-    /// unkeyed ones.
+    /// unkeyed ones, each with its label.
     pub(crate) fn key(self, bit: u64, label: &str) -> Option<FlowKey> {
         let of = self.0?;
         let mark = self.labelled(bit, label)?;
         let (graph, last) = (mark.at.index, mark.at.tag);
         let on_way = |other: &&Mark| {
             let at = other.at;
-            at.index == graph && at.label.is_none() && at.tag <= last && at.keyed
+            at.index == graph && at.label.is_none() && at.tag <= last
         };
         let mut key = FlowKey::default();
-        for (layer, mark) in self.own(bit).filter(on_way).enumerate() {
+        for mark in self.own(bit).filter(on_way) {
+            let label = self.own(bit).find_map(|other| {
+                let at = other.at;
+                (at.index == graph && at.tag == mark.at.tag).then_some(at.label)?
+            });
+            if !mark.at.keyed {
+                key.push_unkeyed(label);
+                continue;
+            }
             let (entry, keys) = match (of.steps.get(mark.at.tag), &of.deciding) {
                 (Some(Step::Layer { place, keys, .. }), _) => (place.entry, keys.clone()),
                 (None, Some(deciding)) if deciding.tag == mark.at.tag => {
@@ -1797,7 +1805,7 @@ impl<'a> Marks<'a> {
             };
             let entry = &of.entries[entry];
             key.push(
-                layer,
+                label,
                 entry.protocol,
                 &of.keys[keys.clone()],
                 entry.endpoints,

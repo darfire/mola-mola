@@ -104,27 +104,104 @@ impl<'a> Key<'a> {
 ///
 /// Both directions of a flow have equal keys: keys that swap places in replies, such as
 /// source and destination addresses, are kept in one order.
-/// [`same_way`](Self::same_way) also tells the directions apart.
+/// [`same_way`](Self::same_way) also tells the directions apart, and a key made
+/// [`one_way`](Self::one_way) equals only those of its own direction.
+///
+/// A key can leave out the layers of a label, as in `key.without("outer")` for the
+/// inner flow of a tunnel whatever the tunnel.
 #[derive(Clone, Default)]
 pub struct FlowKey {
     bytes: Vec<u8>,
-    /// A bit for each layer: whether this packet had its pairs the other way around.
-    swapped: u64,
+    /// Each layer, outermost first.
+    layers: Vec<KeyLayer>,
     /// For showing it: each value.
     shown: Vec<(FieldId, Value<'static>)>,
+    one_way: bool,
+}
+
+/// A layer of a flow key.
+#[derive(Debug, Clone, Copy)]
+struct KeyLayer {
+    label: Option<&'static str>,
+    /// Where its bytes and its shown values end.
+    ends: (usize, usize),
+    /// Whether this packet had its pairs the other way around.
+    swapped: bool,
 }
 
 impl FlowKey {
     /// Whether this is the same flow in the same direction.
     pub fn same_way(&self, other: &Self) -> bool {
-        self == other && self.swapped == other.swapped
+        self.bytes == other.bytes && self.swaps() == other.swaps()
     }
 
-    /// Adds the layer at `index` among those of the key: its protocol, then its keys
-    /// that swap places, in one order, then its others.
+    /// The same key, for this direction of the flow alone: it no longer equals the
+    /// key of a packet going the other way.
+    #[must_use]
+    pub fn one_way(mut self) -> Self {
+        self.one_way = true;
+        self
+    }
+
+    /// Whether the key is for one direction alone.
+    pub fn is_one_way(&self) -> bool {
+        self.one_way
+    }
+
+    /// The same key without the layers that this label names, or None if it names
+    /// none of the layers on the way.
+    pub fn without(&self, label: &str) -> Option<Self> {
+        if !self.layers.iter().any(|layer| layer.label == Some(label)) {
+            return None;
+        }
+        let mut key = FlowKey {
+            one_way: self.one_way,
+            ..FlowKey::default()
+        };
+        let mut starts = (0, 0);
+        for layer in &self.layers {
+            if layer.label != Some(label) {
+                key.bytes.extend(&self.bytes[starts.0..layer.ends.0]);
+                key.shown
+                    .extend_from_slice(&self.shown[starts.1..layer.ends.1]);
+                key.layers.push(KeyLayer {
+                    ends: (key.bytes.len(), key.shown.len()),
+                    ..*layer
+                });
+            }
+            starts = layer.ends;
+        }
+        Some(key)
+    }
+
+    /// For each layer that has keys, whether its pairs were the other way around.
+    fn swaps(&self) -> u64 {
+        let mut start = 0;
+        let keyed = self.layers.iter().filter(|layer| {
+            let has = layer.ends.0 > start;
+            start = layer.ends.0;
+            has
+        });
+        keyed.take(64).enumerate().fold(0, |swaps, (at, layer)| {
+            swaps | u64::from(layer.swapped) << at
+        })
+    }
+
+    /// Adds a layer that has a label but no part in the key, so that the label can still
+    /// be left out.
+    pub(crate) fn push_unkeyed(&mut self, label: Option<&'static str>) {
+        self.layers.push(KeyLayer {
+            label,
+            ends: (self.bytes.len(), self.shown.len()),
+            swapped: false,
+        });
+    }
+
+    /// Adds a layer: its protocol, then its keys that swap places, in one order, then
+    /// its others.
     pub(crate) fn push(
         &mut self,
-        index: usize,
+        label: Option<&'static str>,
         protocol: ProtocolId,
         keys: &[Key<'_>],
         pairs: &[(FieldId, FieldId)],
@@ -142,9 +219,6 @@ impl FlowKey {
         };
         let (a, b) = (side(|pair| pair.0), side(|pair| pair.1));
         let swapped = a > b;
-        if swapped && index < 64 {
-            self.swapped |= 1 << index;
-        }
         let (first, second) = if swapped { (b, a) } else { (a, b) };
         self.bytes.extend(first);
         self.bytes.extend(second);
@@ -156,12 +230,19 @@ impl FlowKey {
         }
         self.shown
             .extend(keys.iter().map(|key| (key.id, key.value().into_owned())));
+        self.layers.push(KeyLayer {
+            label,
+            ends: (self.bytes.len(), self.shown.len()),
+            swapped,
+        });
     }
 }
 
 impl PartialEq for FlowKey {
     fn eq(&self, other: &Self) -> bool {
         self.bytes == other.bytes
+            && self.one_way == other.one_way
+            && (!self.one_way || self.swaps() == other.swaps())
     }
 }
 
@@ -170,6 +251,9 @@ impl Eq for FlowKey {}
 impl Hash for FlowKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.bytes.hash(state);
+        if self.one_way {
+            self.swaps().hash(state);
+        }
     }
 }
 
@@ -178,6 +262,9 @@ impl std::fmt::Debug for FlowKey {
         let mut list = f.debug_list();
         for (id, value) in &self.shown {
             list.entry(&format_args!("{id}={value}"));
+        }
+        if self.one_way {
+            list.entry(&format_args!("one way"));
         }
         list.finish()
     }
