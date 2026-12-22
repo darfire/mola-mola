@@ -6,6 +6,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::PathEntry;
 use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::drops::{Drops, Rule};
@@ -724,6 +725,7 @@ impl<S> Live<S> {
             lower: None,
             within: None,
             skipped: 0,
+            deciding: None,
         };
         let whole = Buffer {
             data: packet.data,
@@ -772,6 +774,7 @@ impl<S> Live<S> {
                 keys: &[],
                 taps: None,
                 streams: InStreams::of(setup, None),
+                marks: Marks::NONE,
             };
             live.tracker
                 .expire(now, &mut |out| end_connection(callbacks, state, &at, out));
@@ -818,6 +821,7 @@ impl<S> Live<S> {
         let live = self;
         let at = Source {
             streams: InStreams::of(setup, None),
+            marks: Marks::NONE,
             packet: live.last_packet,
             timestamp: None,
             pieces: None,
@@ -922,6 +926,18 @@ struct Walk<'w, S> {
     /// The taps for which the rest of the packet belongs to a connection that
     /// they are done with.
     skipped: u64,
+    /// While the filters are decided at a layer that is not noted yet: its tag, its
+    /// protocol's index in the registry, and its own keys.
+    deciding: Option<Deciding>,
+}
+
+/// A layer that the filters are decided at, before it is noted as a step.
+#[derive(Debug, Clone, Copy)]
+struct Deciding {
+    tag: usize,
+    entry: usize,
+    /// Where its keys start and end.
+    keys: (usize, usize),
 }
 
 impl<S> Walk<'_, S> {
@@ -1018,7 +1034,14 @@ impl<S> Walk<'_, S> {
                 let read = |id: FieldId| layer_value(id, layer_data, own);
                 let tag = (plan.labels || plan.in_streams).then_some(live.steps.len());
                 live.matching.advance(plan.graphs(), protocol, &read, tag);
-                if !self.settle(false, buffer, keys) {
+                self.deciding = tag.map(|tag| Deciding {
+                    tag,
+                    entry: index,
+                    keys: (own_keys, keys.0.len()),
+                });
+                let decided = self.settle(false, buffer, keys);
+                self.deciding = None;
+                if !decided {
                     return;
                 }
             }
@@ -1249,7 +1272,7 @@ impl<S> Walk<'_, S> {
                         let entries = self.setup.registry.entries();
                         if !live.drops.is_empty()
                             && dropped(
-                                (live, entries),
+                                (live, entries, self.deciding),
                                 (*bit, from),
                                 (buffer, keys),
                                 self.packet.timestamp,
@@ -1377,8 +1400,18 @@ impl<S> Walk<'_, S> {
         }
         if let Some(track) = track {
             let (tracker, state) = (&mut live.tracker, &mut live.state);
-            let keys = &keys.0[..count.end];
             let streams = InStreams::of(setup, live.matching.after_tag(index));
+            let marks = (!live.marks.is_empty()).then(|| MarksOf {
+                marks: &live.marks,
+                steps: &live.steps,
+                keys: &keys.0,
+                buffer,
+                entries: setup.registry.entries(),
+                asks: None,
+                connection: Some((index, streams)),
+                deciding: None,
+            });
+            let keys = &keys.0[..count.end];
             let (within, done) = follow(
                 setup,
                 (tracker, state),
@@ -1387,7 +1420,7 @@ impl<S> Walk<'_, S> {
                 place,
                 track,
                 keys,
-                streams,
+                (streams, Marks(marks.as_ref())),
             );
             if within.is_some() {
                 self.within = within;
@@ -1612,7 +1645,7 @@ fn layer_of<'a>(
 /// Whether the tap with this bit dropped the packet's flow at one of the labels of its
 /// marks, from `from` on.
 fn dropped<S>(
-    (live, entries): (&mut Live<S>, &[Entry]),
+    (live, entries, deciding): (&mut Live<S>, &[Entry], Option<Deciding>),
     (bit, from): (u64, usize),
     (buffer, keys): (&Buffer<'_>, &Keys<'_>),
     now: Option<Timestamp>,
@@ -1629,9 +1662,11 @@ fn dropped<S>(
         keys: &keys.0,
         buffer,
         entries,
-        asks: live.tracker.asks(),
+        asks: None,
+        connection: None,
+        deciding,
     };
-    let Some(key) = Marks(Some(&of)).key_of(bit, label) else {
+    let Some(key) = Marks(Some(&of)).key(bit, label) else {
         return false;
     };
     let rule = Rule { graph, label, key };
@@ -1651,7 +1686,8 @@ pub(crate) struct Marks<'a>(Option<&'a MarksOf<'a>>);
 
 impl fmt::Debug for Marks<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.labels()).finish()
+        let marks = self.0.map_or(0, |of| of.marks.len());
+        f.debug_struct("Marks").field("marks", &marks).finish()
     }
 }
 
@@ -1662,7 +1698,14 @@ struct MarksOf<'a> {
     keys: &'a [Key<'a>],
     buffer: &'a Buffer<'a>,
     entries: &'a [Entry],
-    asks: &'a Asks,
+    /// Where callbacks are told who they are, unless their event has a connection, which
+    /// knows.
+    asks: Option<&'a Asks>,
+    /// For the events of a connection: the step of its layer, and where the graphs were
+    /// there.
+    connection: Option<(usize, Option<InStreams<'a>>)>,
+    /// The layer that the filters are decided at, if it is not a step yet.
+    deciding: Option<Deciding>,
 }
 
 impl<'a> MarksOf<'a> {
@@ -1678,7 +1721,9 @@ impl<'a> MarksOf<'a> {
             keys: &keys.0,
             buffer,
             entries: registry.entries(),
-            asks: tracker.asks(),
+            asks: Some(tracker.asks()),
+            connection: None,
+            deciding: None,
         })
     }
 }
@@ -1688,24 +1733,23 @@ impl<'a> Marks<'a> {
 
     /// Where the calling tap's callbacks are told who they are.
     pub(crate) fn asks(&self) -> Option<&'a Asks> {
-        self.0.map(|of| of.asks)
+        self.0.and_then(|of| of.asks)
     }
 
-    /// The marks of the tap whose callback runs.
-    fn own(self) -> impl Iterator<Item = &'a Mark> {
-        let current = self.0.map_or(0, |of| of.asks.current.get());
+    /// The marks of the tap with this bit.
+    fn own(self, bit: u64) -> impl DoubleEndedIterator<Item = &'a Mark> {
         let marks = self.0.map_or(&[][..], |of| of.marks);
-        marks.iter().filter(move |mark| mark.bit == current)
+        marks.iter().filter(move |mark| mark.bit == bit)
     }
 
-    pub(crate) fn labels(self) -> impl Iterator<Item = &'static str> {
+    pub(crate) fn labels(self, bit: u64) -> impl Iterator<Item = &'static str> {
         let labels = self
-            .own()
+            .own(bit)
             .enumerate()
             .filter_map(|(at, mark)| Some((at, mark.at.label?)));
         labels.filter_map(move |(at, label)| {
             let earlier = self
-                .own()
+                .own(bit)
                 .take(at)
                 .any(|other| other.at.label == Some(label));
             (!earlier).then_some(label)
@@ -1713,15 +1757,13 @@ impl<'a> Marks<'a> {
     }
 
     /// The innermost mark of this label.
-    fn labelled(self, label: &str) -> Option<&'a Mark> {
-        self.own()
-            .filter(|mark| mark.at.label == Some(label))
-            .last()
+    fn labelled(self, bit: u64, label: &str) -> Option<&'a Mark> {
+        self.own(bit).rfind(|mark| mark.at.label == Some(label))
     }
 
-    pub(crate) fn layer(self, label: &str) -> Option<Layer<'a>> {
+    pub(crate) fn layer(self, bit: u64, label: &str) -> Option<Layer<'a>> {
         let of = self.0?;
-        let mark = self.labelled(label)?;
+        let mark = self.labelled(bit, label)?;
         let Step::Layer { place, error, .. } = &of.steps[mark.at.tag] else {
             return None;
         };
@@ -1733,48 +1775,27 @@ impl<'a> Marks<'a> {
         ))
     }
 
-    /// The key of the flow up to the layer of this label, for the calling tap.
-    pub(crate) fn key(self, label: &str) -> Option<FlowKey> {
-        let current = self.0?.asks.current.get();
-        self.key_of(current, label)
-    }
-
-    /// The calling tap drops the flow at this label.
-    pub(crate) fn drop_at(self, label: &str) -> bool {
-        let Some(of) = self.0 else {
-            return false;
-        };
-        let bit = of.asks.current.get();
-        let Some(mark) = self.labelled(label) else {
-            return false;
-        };
-        let (graph, label) = (mark.at.index, mark.at.label.unwrap_or_default());
-        let Some(key) = self.key_of(bit, label) else {
-            return false;
-        };
-        of.asks.drop_flow((bit, Rule { graph, label, key }));
-        true
-    }
-
     /// The key of the flow up to the layer of this label, for the tap with this bit:
     /// those of the layers on the way of the same graph, outermost first, but for the
     /// unkeyed ones.
-    fn key_of(self, bit: u64, label: &str) -> Option<FlowKey> {
+    pub(crate) fn key(self, bit: u64, label: &str) -> Option<FlowKey> {
         let of = self.0?;
-        let mut marks = of.marks.iter().filter(|mark| mark.bit == bit);
-        let mark = marks.rfind(|mark| mark.at.label == Some(label))?;
+        let mark = self.labelled(bit, label)?;
         let (graph, last) = (mark.at.index, mark.at.tag);
         let on_way = |other: &&Mark| {
             let at = other.at;
             at.index == graph && at.label.is_none() && at.tag <= last && at.keyed
         };
         let mut key = FlowKey::default();
-        let marks = of.marks.iter().filter(|mark| mark.bit == bit);
-        for (layer, mark) in marks.filter(on_way).enumerate() {
-            let Step::Layer { place, keys, .. } = &of.steps[mark.at.tag] else {
-                continue;
+        for (layer, mark) in self.own(bit).filter(on_way).enumerate() {
+            let (entry, keys) = match (of.steps.get(mark.at.tag), &of.deciding) {
+                (Some(Step::Layer { place, keys, .. }), _) => (place.entry, keys.clone()),
+                (None, Some(deciding)) if deciding.tag == mark.at.tag => {
+                    (deciding.entry, deciding.keys.0..deciding.keys.1)
+                }
+                _ => continue,
             };
-            let entry = &of.entries[place.entry];
+            let entry = &of.entries[entry];
             key.push(
                 layer,
                 entry.protocol,
@@ -1783,6 +1804,43 @@ impl<'a> Marks<'a> {
             );
         }
         Some(key)
+    }
+
+    /// The calling tap drops the flow at this label: one of the packet's layers, then
+    /// also the event's connection if that layer is the connection's or one below it; or
+    /// a stream node of the event's path, which is then skipped.
+    pub(crate) fn drop_at(
+        self,
+        asks: &Asks,
+        label: &str,
+        (connection, path): (Option<Connection<'_>>, Path<'_>),
+    ) -> bool {
+        let Some(of) = self.0 else {
+            return false;
+        };
+        let bit = asks.current.get();
+        if let Some(mark) = self.labelled(bit, label) {
+            let (graph, step) = (mark.at.index, mark.at.tag);
+            let label = mark.at.label.unwrap_or_default();
+            let Some(key) = self.key(bit, label) else {
+                return false;
+            };
+            asks.drop_flow((bit, Rule { graph, label, key }));
+            if let (Some(connection), Some((at, _))) = (connection, of.connection) {
+                if step <= at {
+                    connection.skip();
+                }
+            }
+            return true;
+        }
+        let (Some(connection), Some((_, Some(streams)))) = (connection, of.connection) else {
+            return false;
+        };
+        let Some(entries) = streams.entries_at(bit, label, path) else {
+            return false;
+        };
+        connection.skip_within(entries);
+        true
     }
 }
 
@@ -1798,7 +1856,7 @@ fn follow<S>(
     place: &Place,
     track: &Track,
     keys: &[Key<'_>],
-    streams: Option<InStreams<'_>>,
+    (streams, marks): (Option<InStreams<'_>>, Marks<'_>),
 ) -> (Option<(Id, ConnectionId)>, u64) {
     let entries = setup.registry.entries();
     let entry = &entries[place.entry];
@@ -1838,6 +1896,7 @@ fn follow<S>(
         keys,
         taps: Some(state.active),
         streams,
+        marks,
     };
     let id = (entry.protocol, key);
     let mut within = None;
@@ -1855,6 +1914,7 @@ fn follow<S>(
             let alone = Source {
                 taps: None,
                 streams,
+                marks: Marks::NONE,
                 ..at
             };
             connection(&setup.callbacks, state, &alone, out);
@@ -1875,6 +1935,8 @@ struct Source<'a> {
     taps: Option<u64>,
     /// With filters that go on into streams, what they let through.
     streams: Option<InStreams<'a>>,
+    /// What the labels of filters name, if a packet of this connection caused it.
+    marks: Marks<'a>,
 }
 
 /// Where the graphs of filters were at the layer of a connection, to tell which taps
@@ -1894,6 +1956,18 @@ impl<'a> InStreams<'a> {
             groups: &setup.filters.groups,
             after,
         })
+    }
+
+    /// The entries of `path` after the connection's, up to the one that a stream node
+    /// with this label took, in a graph of the tap with this bit.
+    fn entries_at(&self, bit: u64, label: &str, path: Path<'_>) -> Option<Box<[PathEntry]>> {
+        let after = self.after?;
+        let (range, _) = self.groups.iter().find(|(_, of)| *of == bit)?;
+        let protocols = || path.iter().skip(1).map(|entry| entry.protocol);
+        let at = range
+            .clone()
+            .find_map(|index| self.graphs[index].label_entry(after[index], protocols(), label))?;
+        Some(path.iter().skip(1).take(at + 1).collect())
     }
 
     /// Those of the taps `to` whose filters this path can still match. A tap whose
@@ -1937,7 +2011,7 @@ impl<'a> Source<'a> {
             connection: Link::Known(connection),
             path: Path::connection(connection.protocol()),
             choice: None,
-            marks: Marks::NONE,
+            marks: self.marks,
         }
     }
 }
@@ -2213,7 +2287,7 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                         connection: Link::Known(of),
                         path,
                         choice: Some(choice),
-                        marks: Marks::NONE,
+                        marks: at.marks,
                     },
                 );
             }
@@ -2287,27 +2361,35 @@ impl<'a> PacketEvent<'a> {
     /// The labels that the calling tap's filter gave the packet's layers; see
     /// [`Notice::labels`].
     pub fn labels(&self) -> impl Iterator<Item = &'static str> + 'a {
-        self.marks.labels()
+        self.marks.labels(self.bit())
+    }
+
+    /// The bit of the tap whose callback runs.
+    fn bit(&self) -> u64 {
+        self.asks().map_or(0, |asks| asks.current.get())
     }
 
     /// The layer that matched the node with this label; see [`Notice::layer_at`].
     pub fn layer_at(&self, label: &str) -> Option<Layer<'a>> {
-        self.marks.layer(label)
+        self.marks.layer(self.bit(), label)
     }
 
     /// A value of that layer; see [`Notice::value_at`].
     pub fn value_at(&self, label: &str, field: FieldId) -> Option<Value<'a>> {
-        self.marks.layer(label)?.lasting_value(field)
+        self.marks.layer(self.bit(), label)?.lasting_value(field)
     }
 
     /// Whose traffic this is, up to that layer; see [`Notice::key_at`].
     pub fn key_at(&self, label: &str) -> Option<FlowKey> {
-        self.marks.key(label)
+        self.marks.key(self.bit(), label)
     }
 
     /// Drops the flow as far as that layer; see [`Notice::drop_at`].
     pub fn drop_at(&self, label: &str) -> bool {
-        self.marks.drop_at(label)
+        let Some(asks) = self.asks() else {
+            return false;
+        };
+        self.marks.drop_at(asks, label, (None, Path::NOWHERE))
     }
 }
 

@@ -372,6 +372,30 @@ impl Graph {
         of.fold(0, |positions, (at, _)| positions | self.after[at])
     }
 
+    /// Which of these protocols inside a stream, from `positions` at the layer of its
+    /// connection, a node with this label takes, counted from 0.
+    pub(crate) fn label_entry(
+        &self,
+        mut positions: u64,
+        protocols: impl Iterator<Item = ProtocolId>,
+        label: &str,
+    ) -> Option<usize> {
+        for (at, protocol) in protocols.enumerate() {
+            let nodes = bits(positions & !(DONE | DONE_ENDED)).map(|at| &self.nodes[at]);
+            if nodes
+                .into_iter()
+                .any(|node| node.protocol == protocol && node.label == Some(label))
+            {
+                return Some(at);
+            }
+            positions = self.advance(positions, protocol, &|_| None).0;
+            if positions == 0 {
+                return None;
+            }
+        }
+        None
+    }
+
     /// Whether a stream with these protocols inside, from `positions` at the layer of its
     /// connection, can still lead to a match.
     pub(crate) fn follows(

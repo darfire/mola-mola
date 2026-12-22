@@ -82,6 +82,12 @@ impl<'a> Connection<'a> {
         self.asks.skip(*self.key, None);
     }
 
+    /// The same for the stream in it that these entries of a path name, as
+    /// [`Stream::skip`] does for the innermost one.
+    pub(crate) fn skip_within(&self, entries: Box<[PathEntry]>) {
+        self.asks.skip(*self.key, Some(entries));
+    }
+
     /// The protocol that carries it, such as TCP.
     pub fn protocol(&self) -> ProtocolId {
         self.key.0

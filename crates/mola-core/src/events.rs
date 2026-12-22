@@ -48,8 +48,8 @@ impl<'a, T> Notice<'a, T> {
     /// the packet took through the filter's graph. With several ways, the one that ends
     /// last counts.
     ///
-    /// None without a filter or labels, nor yet for the events of connections and of
-    /// what they carry.
+    /// None without a filter or labels, nor for the events of a connection that no
+    /// packet of its own caused, such as those of one that timed out.
     ///
     /// ```
     /// # use mola_core::*;
@@ -61,13 +61,18 @@ impl<'a, T> Notice<'a, T> {
     /// # }
     /// ```
     pub fn labels(&self) -> impl Iterator<Item = &'static str> + 'a {
-        self.marks.labels()
+        self.marks.labels(self.bit())
+    }
+
+    /// The bit of the tap whose callback runs.
+    fn bit(&self) -> u64 {
+        self.asks().map_or(0, |asks| asks.current.get())
     }
 
     /// The layer that matched the node with this label in the calling tap's filter; the
     /// innermost, if several did, as repeated ones can.
     pub fn layer_at(&self, label: &str) -> Option<Layer<'a>> {
-        self.marks.layer(label)
+        self.marks.layer(self.bit(), label)
     }
 
     /// A value of that layer, such as the address of the inner IP in a tunnel:
@@ -79,21 +84,29 @@ impl<'a, T> Notice<'a, T> {
     /// # }
     /// ```
     pub fn value_at(&self, label: &str, field: FieldId) -> Option<Value<'a>> {
-        self.marks.layer(label)?.lasting_value(field)
+        self.marks.layer(self.bit(), label)?.lasting_value(field)
     }
 
     /// Whose traffic this is, up to the layer with this label: the keys of the layers on
     /// the calling tap's filter's way there, but for [unkeyed](crate::NodeMut::unkeyed)
     /// ones. Both directions of a flow have equal keys.
     pub fn key_at(&self, label: &str) -> Option<FlowKey> {
-        self.marks.key(label)
+        self.marks.key(self.bit(), label)
     }
 
     /// The calling tap is done with this flow, as far as the layer with this label: it
     /// gets no more packets with the same [key](Self::key_at) there, nor their events,
     /// from the next packet on, until the flow is idle for a while; see
     /// [`ConnectionLimits::drop_idle`](crate::ConnectionLimits::drop_idle). Other taps
-    /// still get them. Returns false if the label names no layer of this packet.
+    /// still get them. If that layer is the event's connection's or one below it, the
+    /// connection is [skipped](crate::Connection::skip) too.
+    ///
+    /// The label can also be of a stream node, such as HTTP/2 after TLS: then the stream
+    /// of the event's [path](Self::path) that the node took is
+    /// [skipped](crate::Stream::skip), with what is inside it.
+    ///
+    /// Returns false if the label names no layer of this packet, nor a stream of the
+    /// event.
     ///
     /// ```
     /// # use mola_core::*;
@@ -108,7 +121,11 @@ impl<'a, T> Notice<'a, T> {
     /// # }
     /// ```
     pub fn drop_at(&self, label: &str) -> bool {
-        self.marks.drop_at(label)
+        let Some(asks) = self.asks() else {
+            return false;
+        };
+        let connection = self.connection();
+        self.marks.drop_at(asks, label, (connection, self.path))
     }
 
     /// The connection that this is about, or that carries it: both sides' addresses

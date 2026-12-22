@@ -548,3 +548,60 @@ fn stream_nodes_go_by_protocol_alone() {
     let built = Mola::new(registry()).filter([graph]).build(Log::new());
     assert_eq!(built.err(), Some(BuildError::StreamField(tls::VERSION)));
 }
+
+/// IPv4, TCP and TLS, each labelled, and a tap that notes each TLS record with the
+/// labels it sees, and drops at `label` after the first one.
+fn records_until(label: Option<&'static str>) -> Tap<Log> {
+    use mola_protocols::{ipv4, tcp::TCP};
+    let graph = Graph::build(|g| {
+        g.start(ipv4::IPV4)
+            .label("ip")
+            .then(TCP)
+            .label("tcp")
+            .then(tls::TLS)
+            .label("tls");
+    });
+    Tap::new(Log::new())
+        .filter([graph])
+        .on(tls::RECORD, move |log: &mut Log, record| {
+            let labels: Vec<_> = record.labels().collect();
+            let src = record.value_at("ip", ipv4::SRC).map(|v| v.to_string());
+            let src = src.unwrap_or_default();
+            log.push(format!("{} {src}", labels.join(",")));
+            if let Some(label) = label {
+                if log.len() == 1 {
+                    assert!(record.drop_at(label), "{label} {log:?}");
+                }
+            }
+        })
+}
+
+#[test]
+fn stream_events_drop_at_labels() {
+    // A packet layer makes a rule; TLS, which has no keys, a stream skip.
+    for label in ["ip", "tcp", "tls"] {
+        let (builder, dropping) = Mola::new(registry()).tap(records_until(Some(label)));
+        let (builder, all) = builder.tap(records_until(None));
+        let mut mola = builder.build(Log::new()).unwrap();
+        talk(&mut mola, PORT, &full(), 1000);
+        let stats = mola.connection_stats();
+        // The labels of packet layers, and their values, from the packet that carried
+        // the record.
+        assert_eq!(mola.state_of(dropping), &["ip,tcp 10.0.0.1"], "{label}");
+        assert_eq!(mola.state_of(all).len(), 10, "{label}");
+        // Another tap still follows the connection, so it is not skipped for good.
+        assert_eq!(stats.skipped, 0, "{label}");
+        let rules = usize::from(label != "tls");
+        assert_eq!(stats.drop_rules, rules, "{label}");
+    }
+}
+
+#[test]
+fn dropping_alone_stops_following() {
+    let (builder, dropping) = Mola::new(registry()).tap(records_until(Some("tcp")));
+    let mut mola = builder.build(Log::new()).unwrap();
+    talk(&mut mola, PORT, &full(), 1000);
+    assert_eq!(mola.state_of(dropping).len(), 1);
+    let stats = mola.connection_stats();
+    assert_eq!((stats.skipped, stats.drop_rules), (1, 1));
+}
