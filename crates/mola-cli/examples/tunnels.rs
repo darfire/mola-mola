@@ -6,7 +6,10 @@
 //! cargo run --release --example tunnels -- capture.pcap
 //! ```
 //!
-//! Packets outside VXLAN are not dissected past their UDP layer.
+//! Packets outside VXLAN are not dissected past their UDP layer. Once a pair of inner
+//! hosts has sent [`ENOUGH`] packets, its flow is
+//! [dropped](mola_core::Notice::drop_at) at the inner IP layer: the rest of its packets
+//! are not dissected past the outer layers, and it shows as `ENOUGH+`.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -20,6 +23,9 @@ use mola_protocols::{ethernet, ipv4, ipv6, registry, udp, vxlan};
 
 /// Packets by the inner addresses and the outer ones, both as `source > destination`.
 type Pairs = HashMap<(String, String), u64>;
+
+/// Packets of a pair after which its count no longer matters.
+const ENOUGH: u64 = 1000;
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -46,7 +52,9 @@ fn in_vxlan() -> Graph {
             .then(ipv4::IPV4)
             .label("outer")
             .then(udp::UDP);
-        let udp = udp.with(udp::DST_PORT, vxlan::PORT).id();
+        // Each end of a tunnel picks its own source port, so the ports are no part of
+        // the key: both directions of an inner pair are one flow.
+        let udp = udp.with(udp::DST_PORT, vxlan::PORT).unkeyed().id();
         graph.at(link).then(ipv6::IPV6).label("outer").link(udp);
         let inside = graph
             .at(udp)
@@ -71,7 +79,12 @@ fn counter() -> Result<Mola<Pairs>, BuildError> {
         .filter([in_vxlan()])
         .on(PACKET, |pairs: &mut Pairs, packet| {
             if let (Some(inner), Some(outer)) = (ends(packet, "inner"), ends(packet, "outer")) {
-                *pairs.entry((inner, outer)).or_default() += 1;
+                let count = pairs.entry((inner, outer)).or_default();
+                *count += 1;
+                // The flow is dropped both ways: the count of its replies stops too.
+                if *count == ENOUGH {
+                    packet.drop_at("inner");
+                }
             }
         })
         .build(Pairs::new())
@@ -87,6 +100,10 @@ fn list(file: &Path) -> Result<(), Box<dyn Error>> {
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut out = String::new();
     for ((inner, outer), count) in pairs {
+        let count = match count {
+            ENOUGH.. => format!("{ENOUGH}+"),
+            count => count.to_string(),
+        };
         writeln!(out, "{count:>8}  {inner:<40} through {outer}")?;
     }
     print!("{out}");

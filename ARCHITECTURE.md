@@ -45,10 +45,11 @@ graph LR
 |---|---|
 | `Mola<S>` | One engine on one thread: a `Setup` and a `Live`. `process(packet)` is the entry point. |
 | `Setup<S>` (internal) | What does not change: the plan, the callbacks, the taps' filters and starting states. |
-| `Live<S>` (internal) | What does: the states, the connection table, fragment reassembly, statistics. |
+| `Live<S>` (internal) | What does: the states, the connection table, the drop rules, fragment reassembly, statistics. |
 | `Walk` (internal) | One packet's pass through its layers: which taps took it, which are undecided, which skipped its connection. |
 | `Matching` (internal) | How far each filter graph got in the current packet: a bit per node. With labels or stream nodes, also which nodes took each layer and where each graph was after it. |
 | `Reassembler` (internal) | Puts fragmented payloads back together, when the filter or an event needs them. |
+| `Drops` (internal) | Flows that taps dropped: rules by graph, label and flow key, forgotten once idle or to make room. |
 
 ### Running on several threads
 
@@ -92,6 +93,7 @@ graph LR
 | `PacketEvent` | What `PACKET` callbacks get: the packet, whose layers are found as they are asked for. |
 | `Layer`, `Field`, `Value` | A layer found in a packet, one of its fields, and that field's value. |
 | `Path` | Which protocols an event sits on, such as `tcp > tls > http2[5] > http`. |
+| `FlowKey` | Whose traffic a packet is, up to a labelled layer: the keys of the layers on the way, the same both ways; `key_at` gives it, `drop_at` drops it. |
 
 ## How they relate
 
@@ -145,19 +147,34 @@ Walk ── for each layer ─────────────────�
   │
   ▼
 dispatch: each event goes to the callbacks of the taps that took the packet,
-          minus those done with its connection or stream, and those whose
-          filter's stream nodes its path cannot match
+          minus those that dropped its flow, those done with its connection or
+          stream, and those whose filter's stream nodes its path cannot match
   │       Callback.call(States, Notice) → callback(&mut tap_state, notice)
-  │       notice.connection()?.skip() / notice.stream()?.skip() → Asks
+  │       notice.connection()?.skip() / notice.stream()?.skip() /
+  │       notice.drop_at(label) → Asks
   ▼
-after the callbacks: Tracker applies the skips; once no tap wants a
-connection or a stream, it stops reassembling and following it
+after the callbacks: Tracker applies the skips and Drops takes the new rules;
+once no tap wants a connection or a stream, it stops reassembling and following it
 ```
 
 ### Taps
 
 Each tap has its own state, filter and callbacks, while packets are read and dissected
 once for all of them. Each tap has a bit; the application's own callbacks have the first.
+
+```mermaid
+graph TD
+    P[packet] --> W[Walk: one dissection]
+    W -->|"filter of tap A matches"| A[callbacks of tap A<br/>state A]
+    W -->|"filter of tap B matches"| B[callbacks of tap B<br/>state B]
+    W -->|"no filter"| M[application's callbacks<br/>its state]
+    A -->|"connection.skip()"| K[Asks]
+    K --> T["Tracker: Facts.done |= bit A"]
+    T -->|"every tap that saw it is done"| X[stop following the connection]
+```
+
+In a parallel run the distributor uses the union of the taps' filters, and each worker
+has its own copy of each tap's state; `Parallel::take` gives them all back.
 
 ### Labels and stream nodes
 
@@ -184,19 +201,24 @@ connection's layer goes with the events of its streams, and an event is for the 
 only while the protocols on its path, such as `tcp > tls > http2[3]`, can still go
 through the graph.
 
-```mermaid
-graph TD
-    P[packet] --> W[Walk: one dissection]
-    W -->|"filter of tap A matches"| A[callbacks of tap A<br/>state A]
-    W -->|"filter of tap B matches"| B[callbacks of tap B<br/>state B]
-    W -->|"no filter"| M[application's callbacks<br/>its state]
-    A -->|"connection.skip()"| K[Asks]
-    K --> T["Tracker: Facts.done |= bit A"]
-    T -->|"every tap that saw it is done"| X[stop following the connection]
-```
+### Dropping flows
 
-In a parallel run the distributor uses the union of the taps' filters, and each worker
-has its own copy of each tap's state; `Parallel::take` gives them all back.
+A callback can drop a flow at a label of its tap's filter: `notice.drop_at("inner")`.
+The flow's key is that of the layers on the packet's way through the graph, from the
+first one to the labelled one: the key fields of each layer's dissector, such as MACs,
+VLAN ids, IP addresses, the VNI and ports, but for nodes that are `unkeyed()`. Pairs
+that swap places in replies are kept in one order, so that both directions are one
+flow; a bit per layer says which way the packet went.
+
+| The label is on | `drop_at` |
+|---|---|
+| a packet layer, such as an IP | a rule in `Drops`, for that tap; the tap no longer gets packets with that key there |
+| the connection's layer, or one below it | the same, and the connection is skipped at once |
+| a stream node, such as HTTP/2 | the stream of the event's path that the node took is skipped; stream protocols have no keys |
+
+Rules are checked when a tap's filter passes a packet, for the labels that have rules;
+if no tap is left, dissection stops. They are forgotten after `drop_idle` without a
+packet, or for room past `drop_rules`, and are per worker in a parallel run.
 
 ### Connections and inner streams
 
