@@ -502,3 +502,49 @@ fn a_certificate_knows_whose_it_is() {
     talk(&mut mola, PORT, &full(), 1460);
     assert_eq!(mola.finish(), ["10.0.0.2:443", "10.0.0.1:40000"]);
 }
+
+/// A tap that notes the events of TLS and HTTP that its filter lets through.
+fn going(stream: Option<ProtocolId>) -> Tap<Log> {
+    let graph = Graph::build(|g| {
+        let tcp = mola_protocols::over_ip(g, mola_protocols::tcp::TCP);
+        if let Some(stream) = stream {
+            tcp.then(stream);
+        }
+    });
+    let note = |log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>| {
+        log.push(event.id.to_string());
+    };
+    let tap = Tap::new(Log::new()).filter([graph]);
+    tap.on(tls::CLIENT_HELLO, note)
+        .on(mola_protocols::http::REQUEST, note)
+}
+
+#[test]
+fn filters_go_on_into_streams() {
+    use mola_protocols::http::HTTP;
+    let (builder, tls_only) = Mola::new(registry()).tap(going(Some(tls::TLS)));
+    let (builder, http_only) = builder.tap(going(Some(HTTP)));
+    let (builder, both) = builder.tap(going(None));
+    let mut mola = builder.build(Log::new()).unwrap();
+    talk(
+        &mut mola,
+        PORT,
+        &[(false, record(22, &client_hello()))],
+        1000,
+    );
+    let request = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n".to_vec();
+    talk(&mut mola, 80, &[(false, request)], 1000);
+    assert_eq!(mola.state_of(tls_only), &["tls.client_hello"]);
+    assert_eq!(mola.state_of(http_only), &["http.request"]);
+    assert_eq!(mola.state_of(both), &["tls.client_hello", "http.request"]);
+}
+
+#[test]
+fn stream_nodes_go_by_protocol_alone() {
+    let graph = Graph::build(|g| {
+        let tcp = mola_protocols::over_ip(g, mola_protocols::tcp::TCP);
+        tcp.then(tls::TLS).with(tls::VERSION, 0x0303u16);
+    });
+    let built = Mola::new(registry()).filter([graph]).build(Log::new());
+    assert_eq!(built.err(), Some(BuildError::StreamField(tls::VERSION)));
+}

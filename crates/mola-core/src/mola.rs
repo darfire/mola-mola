@@ -762,6 +762,7 @@ impl<S> Live<S> {
                 pieces: None,
                 keys: &[],
                 taps: None,
+                streams: InStreams::of(setup, None),
             };
             live.tracker
                 .expire(now, &mut |out| end_connection(callbacks, state, &at, out));
@@ -795,6 +796,7 @@ impl<S> Live<S> {
     pub fn end(&mut self, setup: &Setup<S>) {
         let live = self;
         let at = Source {
+            streams: InStreams::of(setup, None),
             packet: live.last_packet,
             timestamp: None,
             pieces: None,
@@ -993,7 +995,7 @@ impl<S> Walk<'_, S> {
             if !self.matched {
                 let own = &keys.0[own_keys..];
                 let read = |id: FieldId| layer_value(id, layer_data, own);
-                let tag = plan.labels.then_some(live.steps.len());
+                let tag = (plan.labels || plan.in_streams).then_some(live.steps.len());
                 live.matching.advance(plan.graphs(), protocol, &read, tag);
                 if !self.settle(false, buffer, keys) {
                     return;
@@ -1205,10 +1207,10 @@ impl<S> Walk<'_, S> {
             if self.pending & bit == 0 {
                 continue;
             }
-            let matching = &self.live.matching;
+            let (matching, graphs) = (&self.live.matching, self.setup.plan.graphs());
             let decided = match end {
-                true => Some(matching.finish_in(range.clone())),
-                false => matching.decided_in(range.clone()),
+                true => Some(matching.finish_in(graphs, range.clone())),
+                false => matching.decided_in(graphs, range.clone()),
             };
             if let Some(passed) = decided {
                 self.pending &= !bit;
@@ -1343,15 +1345,16 @@ impl<S> Walk<'_, S> {
         if let Some(track) = track {
             let (tracker, state) = (&mut live.tracker, &mut live.state);
             let keys = &keys.0[..*count];
+            let streams = InStreams::of(setup, live.matching.after_tag(index));
             let (within, done) = follow(
                 setup,
-                tracker,
-                state,
+                (tracker, state),
                 buffer,
                 self.packet,
                 place,
                 track,
                 keys,
+                streams,
             );
             if within.is_some() {
                 self.within = within;
@@ -1661,13 +1664,13 @@ impl<'a> Marks<'a> {
 #[inline(never)]
 fn follow<S>(
     setup: &Setup<S>,
-    tracker: &mut Tracker,
-    state: &mut States<S>,
+    (tracker, state): (&mut Tracker, &mut States<S>),
     buffer: &Buffer<'_>,
     packet: &Packet<'_>,
     place: &Place,
     track: &Track,
     keys: &[Key<'_>],
+    streams: Option<InStreams<'_>>,
 ) -> (Option<(Id, ConnectionId)>, u64) {
     let entries = setup.registry.entries();
     let entry = &entries[place.entry];
@@ -1706,6 +1709,7 @@ fn follow<S>(
         pieces: buffer.at(place.depth).pieces,
         keys,
         taps: Some(state.active),
+        streams,
     };
     let id = (entry.protocol, key);
     let mut within = None;
@@ -1718,7 +1722,13 @@ fn follow<S>(
         if ours || !matches!(out, Out::Ended(..) | Out::Stream(..) | Out::Message(..)) {
             connection(&setup.callbacks, state, &at, out);
         } else {
-            let alone = Source { taps: None, ..at };
+            // Where the graphs were for another connection is not known.
+            let streams = at.streams.map(|s| InStreams { after: None, ..s });
+            let alone = Source {
+                taps: None,
+                streams,
+                ..at
+            };
             connection(&setup.callbacks, state, &alone, out);
         }
     });
@@ -1735,6 +1745,55 @@ struct Source<'a> {
     /// The taps that the packet is for, if a packet of this connection
     /// caused it.
     taps: Option<u64>,
+    /// With filters that go on into streams, what they let through.
+    streams: Option<InStreams<'a>>,
+}
+
+/// Where the graphs of filters were at the layer of a connection, to tell which taps
+/// the events in its streams are for.
+#[derive(Clone, Copy)]
+struct InStreams<'a> {
+    graphs: &'a [Graph],
+    groups: &'a [(Range<usize>, u64)],
+    /// Where each graph was, if a packet of the connection is at hand.
+    after: Option<&'a [u64]>,
+}
+
+impl<'a> InStreams<'a> {
+    fn of<S>(setup: &'a Setup<S>, after: Option<&'a [u64]>) -> Option<Self> {
+        setup.plan.in_streams.then(|| Self {
+            graphs: setup.plan.graphs(),
+            groups: &setup.filters.groups,
+            after,
+        })
+    }
+
+    /// Those of the taps `to` whose filters this path can still match. A tap whose
+    /// filter has no stream nodes is not asked.
+    fn keep(&self, mut to: u64, path: Path<'_>) -> u64 {
+        let connection = path.iter().next().map(|entry| entry.protocol);
+        let Some(connection) = connection else {
+            return to;
+        };
+        for (range, bit) in self.groups {
+            let graphs = &self.graphs[range.clone()];
+            if to & bit == 0 || !graphs.iter().any(Graph::has_streams) {
+                continue;
+            }
+            let mut each = graphs.iter().enumerate();
+            let follows = each.any(|(index, graph)| {
+                let start = match self.after {
+                    Some(after) => after[range.start + index],
+                    None => graph.after_any(connection),
+                };
+                graph.follows(start, path.iter().skip(1).map(|entry| entry.protocol))
+            });
+            if !follows {
+                to &= !bit;
+            }
+        }
+        to
+    }
 }
 
 impl<'a> Source<'a> {
@@ -1811,6 +1870,11 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_
             let path = message.path;
             to & !facts.stream_skips(path) & !of.asks.of_stream(of.key, path)
         }
+        _ => to,
+    };
+    // Those whose filters do not go that way.
+    let to = match (&out, &at.streams) {
+        (Out::Message(_, message), Some(streams)) if to != 0 => streams.keep(to, message.path),
         _ => to,
     };
     if to == 0 {

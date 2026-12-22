@@ -25,6 +25,9 @@ pub enum BuildError {
     /// A filter tests a field that is neither a key nor at a fixed position, so
     /// it is not known while the packet is analyzed.
     Untestable(FieldId),
+    /// A filter tests a field of a stream protocol. Stream nodes go by their protocol
+    /// alone, for now.
+    StreamField(FieldId),
     /// A stream event is of a protocol that provides no streams, or none that have such
     /// events.
     NoStreams(ProtocolId),
@@ -52,6 +55,12 @@ impl fmt::Display for BuildError {
             Self::Untestable(id) => {
                 write!(f, "field `{id}` is neither a key nor at a fixed position")
             }
+            Self::StreamField(id) => {
+                write!(
+                    f,
+                    "field `{id}` is of a stream protocol, which filters cannot test"
+                )
+            }
             Self::NoStreams(id) => write!(f, "protocol `{id}` has no such stream events"),
             Self::NoFlowKey => f.write_str("workers need a flow key"),
             Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
@@ -71,6 +80,9 @@ pub(crate) struct Plan {
     graphs: Option<Box<[Graph]>>,
     /// Whether a graph has labels, so that the layers they name are noted.
     pub labels: bool,
+    /// Whether a graph goes on into streams, so that where each graph is at the layers
+    /// of connections is noted.
+    pub in_streams: bool,
     /// Whether an event can happen after each protocol, however far in.
     wanted_after: Set,
     /// The same, or at that protocol itself.
@@ -205,9 +217,19 @@ impl Plan {
         if let Some(graphs) = filter {
             graphs.iter().try_for_each(|graph| check(graph, registry))?;
         }
+        let is_stream = |protocol| registry.streams().iter().any(|s| s.protocol() == protocol);
+        let graphs = filter.map(|graphs| {
+            let mut graphs: Box<[Graph]> = graphs.into();
+            graphs
+                .iter_mut()
+                .for_each(|graph| graph.mark_streams(is_stream));
+            graphs
+        });
+        let any = |has: fn(&Graph) -> bool| graphs.as_ref().is_some_and(|g| g.iter().any(has));
         Ok(Self {
-            graphs: filter.map(Into::into),
-            labels: filter.is_some_and(|graphs| graphs.iter().any(Graph::has_labels)),
+            labels: any(Graph::has_labels),
+            in_streams: any(Graph::has_streams),
+            graphs,
             wanted_after,
             wanted_from,
             track,
@@ -245,18 +267,19 @@ pub(crate) fn check(graph: &Graph, registry: &Registry) -> Result<(), BuildError
     if let Some(protocol) = graph.cycle() {
         return Err(BuildError::Cycle(protocol));
     }
+    let is_stream = |protocol| registry.streams().iter().any(|s| s.protocol() == protocol);
     for protocol in graph.protocols() {
-        registry
-            .index(protocol)
-            .ok_or(BuildError::UnknownProtocol(protocol))?;
+        if registry.index(protocol).is_none() && !is_stream(protocol) {
+            return Err(BuildError::UnknownProtocol(protocol));
+        }
     }
     for (protocol, field) in graph.fields() {
         if !field.is_of(protocol) {
             return Err(BuildError::NotOfNode(field));
         }
-        let index = registry
-            .index(protocol)
-            .ok_or(BuildError::UnknownProtocol(protocol))?;
+        let Some(index) = registry.index(protocol) else {
+            return Err(BuildError::StreamField(field));
+        };
         if field.position().is_none() && !registry.entries()[index].keys.contains(&field) {
             return Err(BuildError::Untestable(field));
         }

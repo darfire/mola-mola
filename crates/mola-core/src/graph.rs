@@ -17,6 +17,11 @@ use crate::{FieldId, ProtocolId, Value};
 /// to one that nothing follows; more layers may come after that, unless that node
 /// [ends](NodeMut::end) there.
 ///
+/// Nodes after that of a connection, such as TCP, can be of the protocols in its streams,
+/// such as TLS and HTTP/2, by protocol alone. A packet passes once it reaches one; then
+/// each event in a stream is for the tap only while the protocols of its
+/// [path](crate::Notice::path) can still go that way.
+///
 /// ```
 /// use mola_core::{FieldId, Graph, ProtocolId, decode, fields};
 /// # const ETHERNET: ProtocolId = ProtocolId::new("ethernet");
@@ -45,6 +50,9 @@ pub struct Graph {
     after: Vec<u64>,
     /// The nodes that have a label.
     labelled: u64,
+    /// The nodes of stream protocols, once the engine said which those are. Reaching one
+    /// is as good as done for a packet; the rest is up to the events in its streams.
+    streamed: u64,
 }
 
 /// One node of a graph: a protocol, what its layer must hold, and how often it may come.
@@ -123,6 +131,7 @@ impl Graph {
             start: DONE,
             after: Vec::new(),
             labelled: 0,
+            streamed: 0,
         }
     }
 
@@ -338,6 +347,44 @@ impl Graph {
         self.labelled != 0
     }
 
+    /// Notes which nodes are of stream protocols.
+    pub(crate) fn mark_streams(&mut self, is_stream: impl Fn(ProtocolId) -> bool) {
+        let nodes = self.nodes.iter().enumerate();
+        self.streamed = nodes.fold(0, |set, (at, node)| match is_stream(node.protocol) {
+            true => set | 1 << at,
+            false => set,
+        });
+    }
+
+    /// Whether any node is of a stream protocol.
+    pub(crate) fn has_streams(&self) -> bool {
+        self.streamed != 0
+    }
+
+    /// Where the graph can be after a layer of this protocol, whatever its fields: a
+    /// guess at where a connection's streams start when the packet is not known.
+    pub(crate) fn after_any(&self, protocol: ProtocolId) -> u64 {
+        let nodes = self.nodes.iter().enumerate();
+        let of = nodes.filter(|(_, node)| node.protocol == protocol);
+        of.fold(0, |positions, (at, _)| positions | self.after[at])
+    }
+
+    /// Whether a stream with these protocols inside, from `positions` at the layer of its
+    /// connection, can still lead to a match.
+    pub(crate) fn follows(
+        &self,
+        mut positions: u64,
+        protocols: impl Iterator<Item = ProtocolId>,
+    ) -> bool {
+        for protocol in protocols {
+            if positions == 0 {
+                return false;
+            }
+            positions = self.advance(positions, protocol, &|_| None).0;
+        }
+        positions != 0
+    }
+
     /// Whether a layer of this protocol can come next.
     fn takes(&self, positions: u64, protocol: ProtocolId) -> bool {
         positions & DONE != 0
@@ -465,9 +512,10 @@ fn bits(mut set: u64) -> impl Iterator<Item = usize> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Matching {
     positions: Vec<u64>,
-    /// With labels: for each layer so far, the nodes of each graph that took it, and
-    /// what the caller calls that layer.
+    /// With labels or stream nodes: for each layer so far, the nodes of each graph that
+    /// took it, where each graph was after it, and what the caller calls that layer.
     trail: Vec<u64>,
+    held: Vec<u64>,
     tags: Vec<usize>,
 }
 
@@ -478,6 +526,7 @@ impl Matching {
         self.positions
             .extend(graphs.iter().map(|graph| graph.start));
         self.trail.clear();
+        self.held.clear();
         self.tags.clear();
     }
 
@@ -497,9 +546,17 @@ impl Matching {
             }
             if tag.is_some() {
                 self.trail.push(took);
+                self.held.push(*positions);
             }
         }
         self.tags.extend(tag);
+    }
+
+    /// Where each graph was after the layer with this tag, if that was noted.
+    pub(crate) fn after_tag(&self, tag: usize) -> Option<&[u64]> {
+        let count = self.positions.len();
+        let at = self.tags.binary_search(&tag).ok()?;
+        Some(&self.held[at * count..(at + 1) * count])
     }
 
     /// The labels on the path that each graph in `range` took, if it matched, with the
@@ -527,11 +584,12 @@ impl Matching {
             // The last layer that a path can end at; an end that lets nothing follow,
             // only at the last one.
             let end = (0..layers).rev().find_map(|layer| {
-                let ends = if layer + 1 == layers {
-                    DONE | DONE_ENDED
-                } else {
-                    DONE
-                };
+                let ends = graph.streamed
+                    | if layer + 1 == layers {
+                        DONE | DONE_ENDED
+                    } else {
+                        DONE
+                    };
                 let on = after(layer, ends);
                 (on != 0).then_some((layer, on))
             });
@@ -567,14 +625,14 @@ impl Matching {
 
     /// The answer, if more layers cannot change it.
     pub(crate) fn decided(&self, graphs: &[Graph]) -> Option<bool> {
-        self.decided_in(0..graphs.len())
+        self.decided_in(graphs, 0..graphs.len())
     }
 
     /// The same, for the graphs in `range` alone.
-    pub(crate) fn decided_in(&self, range: Range<usize>) -> Option<bool> {
+    pub(crate) fn decided_in(&self, graphs: &[Graph], range: Range<usize>) -> Option<bool> {
         let mut open = false;
-        for positions in &self.positions[range] {
-            if positions & DONE != 0 {
+        for (positions, graph) in self.positions[range.clone()].iter().zip(&graphs[range]) {
+            if positions & (DONE | graph.streamed) != 0 {
                 return Some(true);
             }
             open |= *positions != 0;
@@ -584,15 +642,13 @@ impl Matching {
 
     /// The answer when no more layers come.
     pub(crate) fn finish(&self, graphs: &[Graph]) -> bool {
-        self.finish_in(0..graphs.len())
+        self.finish_in(graphs, 0..graphs.len())
     }
 
     /// The same, for the graphs in `range` alone.
-    pub(crate) fn finish_in(&self, range: Range<usize>) -> bool {
-        let done = DONE | DONE_ENDED;
-        self.positions[range]
-            .iter()
-            .any(|positions| positions & done != 0)
+    pub(crate) fn finish_in(&self, graphs: &[Graph], range: Range<usize>) -> bool {
+        let mut each = self.positions[range.clone()].iter().zip(&graphs[range]);
+        each.any(|(positions, graph)| positions & (DONE | DONE_ENDED | graph.streamed) != 0)
     }
 }
 
@@ -996,6 +1052,30 @@ mod tests {
             [("ip", 0), ("udp", 1)]
         );
         assert_eq!(labels(&[ended], &[IPV4, UDP, DNS]), []);
+    }
+
+    #[test]
+    fn stream_nodes() {
+        // DNS stands in for a stream protocol, VXLAN for one inside it.
+        let mut dns = graph(|g| {
+            let udp = g.start(ETH).then(IPV4).then(UDP).with(DST, 53u16).id();
+            g.at(udp).then(DNS).then(VXLAN);
+        });
+        dns.mark_streams(|protocol| [DNS, VXLAN].contains(&protocol));
+        assert!(dns.has_streams());
+        // Reaching a stream node decides the packet.
+        let packet = walk(std::slice::from_ref(&dns), PLAIN);
+        assert_eq!(packet, (vec![None, None, Some(true)], true));
+        let other = [(ETH, &[][..]), (IPV4, &[]), (UDP, &[(DST, 54)])];
+        assert!(!passes(&dns, &other));
+        // The rest is up to the protocols in the stream.
+        let at_udp = dns.after_any(UDP);
+        assert!(dns.follows(at_udp, [].into_iter()));
+        assert!(dns.follows(at_udp, [DNS].into_iter()));
+        assert!(dns.follows(at_udp, [DNS, VXLAN, ETH].into_iter()));
+        assert!(!dns.follows(at_udp, [VXLAN].into_iter()));
+        assert!(!dns.follows(at_udp, [DNS, DNS].into_iter()));
+        assert!(!dns.follows(0, [].into_iter()));
     }
 
     #[test]
