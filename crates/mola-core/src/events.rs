@@ -11,6 +11,7 @@ use std::ops::{Deref, Range};
 use crate::connection::{Connection, Link, Stream};
 use crate::connections::Id;
 
+use crate::drops::Rule;
 use crate::keys::Key;
 use crate::mola::Marks;
 use crate::panics;
@@ -86,6 +87,28 @@ impl<'a, T> Notice<'a, T> {
     /// ones. Both directions of a flow have equal keys.
     pub fn key_at(&self, label: &str) -> Option<FlowKey> {
         self.marks.key(label)
+    }
+
+    /// The calling tap is done with this flow, as far as the layer with this label: it
+    /// gets no more packets with the same [key](Self::key_at) there, nor their events,
+    /// from the next packet on, until the flow is idle for a while; see
+    /// [`ConnectionLimits::drop_idle`](crate::ConnectionLimits::drop_idle). Other taps
+    /// still get them. Returns false if the label names no layer of this packet.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(registry: Registry, filter: Graph, request: EventId) -> Builder<u64> {
+    /// // Ten events in all; after that, each inner flow is dropped as it comes.
+    /// Mola::new(registry).filter([filter]).on(request, |count: &mut u64, event| {
+    ///     *count += 1;
+    ///     if *count >= 10 {
+    ///         event.drop_at("inner");
+    ///     }
+    /// })
+    /// # }
+    /// ```
+    pub fn drop_at(&self, label: &str) -> bool {
+        self.marks.drop_at(label)
     }
 
     /// The connection that this is about, or that carries it: both sides' addresses
@@ -254,6 +277,10 @@ pub struct Asks {
     /// Connections, or streams in them, that taps are done with, since the engine
     /// last looked.
     skips: RefCell<Vec<Asked>>,
+    /// Flows that taps dropped, since the engine last looked.
+    drops: RefCell<Vec<(u64, Rule)>>,
+    /// Whether either has any, which is checked after every callback.
+    any: Cell<bool>,
 }
 
 /// A connection, or a stream in it, that a tap is done with.
@@ -271,6 +298,8 @@ impl Default for Asks {
         Self {
             current: Cell::new(bit(None)),
             skips: RefCell::new(Vec::new()),
+            drops: RefCell::new(Vec::new()),
+            any: Cell::new(false),
         }
     }
 }
@@ -281,11 +310,24 @@ impl Asks {
     pub(crate) fn skip(&self, key: Id, stream: Option<Box<[PathEntry]>>) {
         let bit = self.current.get();
         self.skips.borrow_mut().push(Asked { key, stream, bit });
+        self.any.set(true);
+    }
+
+    /// The tap of the callback that runs now drops this flow.
+    pub(crate) fn drop_flow(&self, rule: (u64, Rule)) {
+        self.drops.borrow_mut().push(rule);
+        self.any.set(true);
     }
 
     /// Whether any tap said so, since the last time they were taken.
     pub(crate) fn any(&self) -> bool {
-        !self.skips.borrow().is_empty()
+        self.any.get()
+    }
+
+    /// The flows that taps dropped, and forgets them.
+    pub(crate) fn take_drops(&self) -> Vec<(u64, Rule)> {
+        self.any.set(!self.skips.borrow().is_empty());
+        self.drops.take()
     }
 
     /// The taps that are done with this connection, since the last time they
@@ -308,6 +350,7 @@ impl Asks {
 
     /// The connections and streams that taps are done with, and forgets them.
     pub(crate) fn take(&self) -> Vec<Asked> {
+        self.any.set(!self.drops.borrow().is_empty());
         self.skips.take()
     }
 }

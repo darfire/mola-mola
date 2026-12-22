@@ -42,6 +42,12 @@ pub struct ConnectionLimits {
     /// those of a protocol that carries many. 1000 by default; more are
     /// [not followed](ConnectionStats::inner_refused).
     pub inner_streams: usize,
+    /// Flows that taps [dropped](crate::Notice::drop_at), remembered at once; the one
+    /// idle longest makes room for a new one. 65536 by default.
+    pub drop_rules: usize,
+    /// How long a dropped flow is remembered after its last packet. 1 minute by
+    /// default, as long as UDP traffic counts as one connection.
+    pub drop_idle: Duration,
 }
 
 impl Default for ConnectionLimits {
@@ -53,6 +59,8 @@ impl Default for ConnectionLimits {
             stream_buffer: 64 << 10,
             stream_memory: 64 << 20,
             inner_streams: 1000,
+            drop_rules: 1 << 16,
+            drop_idle: Duration::from_secs(60),
         }
     }
 }
@@ -94,6 +102,14 @@ pub struct ConnectionStats {
     pub inner_refused: u64,
     /// Early stream data and unfinished messages held now, in bytes.
     pub buffered_bytes: usize,
+    /// Flows that taps [dropped](crate::Notice::drop_at), remembered now.
+    pub drop_rules: usize,
+    /// Those forgotten after being idle.
+    pub drops_expired: u64,
+    /// Those forgotten to make room for others.
+    pub drops_evicted: u64,
+    /// Packets that a tap did not get, as it had dropped their flow.
+    pub dropped: u64,
 }
 
 impl ConnectionStats {
@@ -114,6 +130,10 @@ impl ConnectionStats {
         self.conflicts += other.conflicts;
         self.inner_refused += other.inner_refused;
         self.buffered_bytes += other.buffered_bytes;
+        self.drop_rules += other.drop_rules;
+        self.drops_expired += other.drops_expired;
+        self.drops_evicted += other.drops_evicted;
+        self.dropped += other.dropped;
     }
 }
 

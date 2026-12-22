@@ -996,3 +996,43 @@ fn keys_of_layers() {
     assert_eq!(keys[0].1, keys[3].1);
     assert_ne!(keys[0].1, keys[2].1);
 }
+
+/// A tap that notes the inner key of each packet, and drops at `label` the first flow
+/// that it sees.
+fn dropping(label: &'static str) -> Tap<Vec<FlowKey>> {
+    let graph = tunnel_graph(|g| g.start(ethernet::ETHERNET).id());
+    Tap::new(Vec::new())
+        .filter([graph])
+        .on(PACKET, move |seen: &mut Vec<FlowKey>, packet| {
+            seen.push(packet.key_at("inner").unwrap());
+            assert!(!packet.drop_at("nowhere"));
+            if seen.len() == 1 {
+                assert!(packet.drop_at(label));
+            }
+        })
+}
+
+#[test]
+fn taps_drop_flows_at_a_label() {
+    let packets = [
+        in_tunnel(false, 7, 1),
+        in_tunnel(true, 7, 1),
+        in_tunnel(false, 8, 1),
+        in_tunnel(false, 7, 1),
+    ];
+    let (builder, inner) = Mola::new(registry()).tap(dropping("inner"));
+    let (builder, outer) = builder.tap(dropping("outer"));
+    let counting = Tap::new(0).filter([path(IP, [])]);
+    let (builder, all) = builder.tap(counting.on(PACKET, |count: &mut usize, _| *count += 1));
+    let mut mola = builder.build(()).unwrap();
+    run(&mut mola, &packets);
+    // The first flow both ways, but not the one in another VNI.
+    let inner = mola.state_of(inner);
+    assert_eq!(inner.len(), 2);
+    assert_ne!(inner[0], inner[1]);
+    // The outer flow is the same for both VNIs.
+    assert_eq!(mola.state_of(outer).len(), 1);
+    assert_eq!(*mola.state_of(all), 4, "other taps still get everything");
+    let stats = mola.connection_stats();
+    assert_eq!((stats.drop_rules, stats.dropped), (2, 2 + 3));
+}

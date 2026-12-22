@@ -18,6 +18,7 @@ mod connection;
 mod connections;
 pub mod decode;
 mod dissect;
+mod drops;
 mod event;
 mod events;
 mod graph;
