@@ -117,7 +117,6 @@ graph LR
     Graph -->|filter| Builder
     Tap -->|"tap()"| Builder
     Builder -->|"build()"| Mola
-    Builder -->|"parallel()"| Parallel
     subgraph Mola
         Setup
         Live
@@ -135,8 +134,6 @@ graph LR
         Drops
         stats[statistics]
     end
-    Parallel -->|shares| Setup
-    Parallel -->|one per worker| Live
 ```
 
 The `Plan` is where laziness comes from: from the filters and the registered events it
