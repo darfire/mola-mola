@@ -178,7 +178,7 @@ fn packet(tree: &mut Tree, event: &mut PacketEvent<'_>) {
         let _ = write!(out, ", connection {id}: {from} to {to}");
     }
     out.push('\n');
-    for layer in event.layers() {
+    for layer in event.packet_layers() {
         let range = layer.offset..layer.offset + layer.len;
         let _ = write!(out, "  {}{}", layer.protocol, At(&range));
         if let Origin::Reassembled(pieces) = &layer.origin {

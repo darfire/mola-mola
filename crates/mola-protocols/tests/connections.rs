@@ -375,7 +375,7 @@ fn events_know_their_connection() {
             assert!(layer.connection().is_none(), "not known yet");
         })
         .on(PACKET, |log, packet| {
-            let inner = packet.layers().last().unwrap();
+            let inner = packet.packet_layers().last().unwrap();
             let inner = describe(inner.connection());
             let own = describe(packet.connection());
             assert_eq!(own, inner);

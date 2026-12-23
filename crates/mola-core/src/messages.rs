@@ -8,11 +8,12 @@ use std::sync::Arc;
 
 use crate::event::FieldSource;
 use crate::memory::{ALLOCATION, Pool};
-use crate::path::{Before, Node};
+use crate::stream_stack::StreamStack;
+use crate::stream_stack::{Before, Node};
 use crate::streams::StreamOut;
 use crate::{
-    Direction, EventId, FieldId, Form, Layer, MAX_LAYERS, Path, PathEntry, Probe, ProtocolId,
-    ReadAs, Rest, Resync, StreamContext, StreamDissector, StreamProtocol,
+    Direction, EventId, FieldId, Form, Layer, MAX_LAYERS, Probe, ProtocolId, ReadAs, Rest, Resync,
+    StackEntry, StreamContext, StreamDissector, StreamProtocol,
 };
 
 /// A stream protocol, and the events that are wanted from it.
@@ -80,7 +81,7 @@ impl fmt::Debug for Protocols {
 pub(crate) struct Message<'a> {
     pub direction: Direction,
     /// The protocols it sits on.
-    pub path: Path<'a>,
+    pub path: StreamStack<'a>,
     /// Whether its place is in a stream that a protocol made, not the connection's own.
     pub inner: bool,
     pub what: Told<'a>,
@@ -351,7 +352,7 @@ impl InnerStreams {
         &mut self,
         number: Option<u64>,
         protocols: &Protocols,
-        within: Path<'_>,
+        within: StreamStack<'_>,
         direction: Direction,
         bytes: &[u8],
         end: bool,
@@ -378,7 +379,7 @@ impl InnerStreams {
     fn end(
         &mut self,
         protocols: &Protocols,
-        within: Path<'_>,
+        within: StreamStack<'_>,
         direction: Direction,
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
@@ -450,7 +451,7 @@ impl Inner {
         &mut self,
         stream: Option<u64>,
         protocols: &Protocols,
-        within: Path<'_>,
+        within: StreamStack<'_>,
         direction: Direction,
         bytes: &[u8],
         end: bool,
@@ -466,7 +467,7 @@ impl Inner {
             stream,
             within,
         };
-        let path = Path::node(&node);
+        let path = StreamStack::node(&node);
         let offset = self.at[side];
         self.at[side] += bytes.len() as u64;
         if !bytes.is_empty() {
@@ -659,7 +660,7 @@ impl StreamContext<'_> {
         let follower = &mut inner.follower;
         follower.piece(
             self.protocols,
-            Path::node(&node),
+            StreamStack::node(&node),
             piece,
             self.room,
             self.out,
@@ -792,7 +793,7 @@ impl Follower {
     pub fn datagram(
         &mut self,
         protocols: &Protocols,
-        within: Path<'_>,
+        within: StreamStack<'_>,
         direction: Direction,
         bytes: &[u8],
         room: &mut Room,
@@ -816,7 +817,7 @@ impl Follower {
     pub fn take(
         &mut self,
         protocols: &Protocols,
-        within: Path<'_>,
+        within: StreamStack<'_>,
         found: StreamOut<'_>,
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
@@ -976,7 +977,7 @@ impl Follower {
     fn read(
         &mut self,
         protocols: &Protocols,
-        within: &Path<'_>,
+        within: &StreamStack<'_>,
         found: &StreamOut<'_>,
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
@@ -1006,7 +1007,7 @@ impl Follower {
     fn piece(
         &mut self,
         protocols: &Protocols,
-        within: Path<'_>,
+        within: StreamStack<'_>,
         piece: Piece<'_>,
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
@@ -1026,7 +1027,7 @@ impl Follower {
     fn begin(
         &mut self,
         protocols: &Protocols,
-        within: &Path<'_>,
+        within: &StreamStack<'_>,
         direction: Direction,
         offset: u64,
         bytes: &[u8],
@@ -1044,7 +1045,7 @@ impl Follower {
             if chosen.is_none() && !silent {
                 out(Message {
                     direction,
-                    path: Path::after(start.before.as_deref(), within),
+                    path: StreamStack::after(start.before.as_deref(), within),
                     inner: within.is_inner(),
                     what: Told::Unrecognized { offset, bytes },
                 });
@@ -1078,12 +1079,12 @@ impl Follower {
 
     /// Wants nothing more, and gives back its memory.
     /// Stops following the inner stream that these entries of a
-    /// [path](Path::stream_entries) lead to: nobody wants it. Returns whether it was
+    /// [stream stack](StreamStack::stream_entries) lead to: nobody wants it. Returns whether it was
     /// still followed.
     pub fn release(
         &mut self,
         protocols: &Protocols,
-        entries: &[PathEntry],
+        entries: &[StackEntry],
         room: &mut Room,
     ) -> bool {
         let (Self::Following(conversation), Some((first, rest))) = (self, entries.split_first())
@@ -1166,7 +1167,7 @@ impl Conversation {
     fn take(
         &mut self,
         protocols: &Protocols,
-        within: &Path<'_>,
+        within: &StreamStack<'_>,
         found: StreamOut<'_>,
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
@@ -1223,7 +1224,7 @@ impl Conversation {
             inner: &mut self.inner,
             reserved: &mut self.reserved,
             selected: None,
-            within: Path::after(self.before.as_deref(), within),
+            within: StreamStack::after(self.before.as_deref(), within),
             depth: self.depth,
             index: self.index,
             stopped: &mut stopped,
@@ -1290,7 +1291,7 @@ impl Conversation {
     fn piece(
         &mut self,
         protocols: &Protocols,
-        within: &Path<'_>,
+        within: &StreamStack<'_>,
         piece: Piece<'_>,
         room: &mut Room,
         out: &mut dyn FnMut(Message<'_>),
@@ -1314,7 +1315,7 @@ impl Conversation {
             inner: &mut self.inner,
             reserved: &mut self.reserved,
             selected: None,
-            within: Path::after(self.before.as_deref(), within),
+            within: StreamStack::after(self.before.as_deref(), within),
             depth: self.depth,
             index: self.index,
             stopped: &mut stopped,

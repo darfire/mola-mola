@@ -21,7 +21,7 @@ use crate::{FieldId, ProtocolId, Value};
 /// Nodes after that of a connection, such as TCP, can be of the protocols in its streams,
 /// such as TLS and HTTP/2, by protocol alone. A packet passes once it reaches one; then
 /// each event in a stream is for the tap only while the protocols of its
-/// [path](crate::Notice::path) can still go that way.
+/// [stack](crate::Notice::stack) can still go that way.
 ///
 /// ```
 /// use mola_core::{FieldId, Graph, ProtocolId, decode, fields};

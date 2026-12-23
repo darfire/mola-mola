@@ -6,7 +6,7 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::PathEntry;
+use crate::StackEntry;
 use crate::capture::{Pulled, pull};
 use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
@@ -24,15 +24,16 @@ use crate::panics;
 use crate::plan::{Needs, Plan};
 use crate::reassembly::{Arrival, Reassembler};
 use crate::registry::Entry;
+use crate::stream_stack::StreamStack;
 use crate::streams::StreamOut;
 use crate::tap::Source as Initial;
 use crate::{
     BuildError, Capture, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction,
     Discard, DissectError, DistributionKey, EventId, EventType, FieldId, Fragment, Graph, Keys,
-    Layer, LayerContext, Next, Notice, Origin, Packet, PacketBlock, Parallel, Path, Piece,
-    ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector,
-    Signal, Stats, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
-    StreamRetransmission, Tap, TapHandle, Timestamp, Undissected, UndissectedReason, Value,
+    Layer, LayerContext, Next, Notice, Origin, Packet, PacketBlock, Parallel, Piece, ProbeContext,
+    ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal, Stats,
+    StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Tap,
+    TapHandle, Timestamp, Undissected, UndissectedReason, Value,
 };
 
 /// What the state accessors say when a tap's state is gone.
@@ -723,9 +724,10 @@ impl<S> Live<S> {
                     origin: Origin::Packet,
                     what: what.clone(),
                     connection: Link::None,
-                    path: Path::NOWHERE,
+                    path: StreamStack::NOWHERE,
                     choice: None,
                     marks: Marks::NONE,
+                    steps: Steps::NONE,
                 };
                 callback.call(&mut self.state, &mut notice);
             }
@@ -816,6 +818,7 @@ impl<S> Live<S> {
                 taps: None,
                 streams: InStreams::of(setup, None),
                 marks: Marks::NONE,
+                steps: Steps::NONE,
             };
             live.tracker
                 .expire(now, &mut |out| end_connection(callbacks, state, &at, out));
@@ -863,6 +866,7 @@ impl<S> Live<S> {
         let at = Source {
             streams: InStreams::of(setup, None),
             marks: Marks::NONE,
+            steps: Steps::NONE,
             packet: live.last_packet,
             timestamp: None,
             pieces: None,
@@ -913,7 +917,7 @@ struct Place {
 }
 
 /// Something found in a packet, noted until the filter is decided, or for
-/// [`PacketEvent::layers`]. Refers to bytes by place, so that it can be kept.
+/// [`PacketEvent::packet_layers`]. Refers to bytes by place, so that it can be kept.
 enum Step {
     Layer {
         place: Place,
@@ -1394,15 +1398,17 @@ impl<S> Walk<'_, S> {
         if !callbacks.is_empty() {
             let marks = (&live.marks[..], &live.steps[..], &live.tracker);
             let marks = MarksOf::new(marks, (buffer, keys), self.setup);
+            let steps = StepsOf::new(&live.steps[..index], buffer, self.setup, self.packet);
             let mut notice = Notice {
                 packet: self.packet.number,
                 timestamp: self.packet.timestamp,
                 origin: origin(buffer.at(*depth).pieces),
                 what: *what,
                 connection: Link::within(&live.tracker, &self.within),
-                path: Path::NOWHERE,
+                path: StreamStack::NOWHERE,
                 choice: None,
                 marks: Marks(marks.as_ref()),
+                steps: Steps(Some(&steps)),
             };
             for callback in callbacks {
                 callback.call(&mut live.state, &mut notice);
@@ -1426,11 +1432,13 @@ impl<S> Walk<'_, S> {
         };
         let entry = &setup.registry.entries()[place.entry];
         let wanted = &setup.layer_callbacks[place.entry];
+        let steps = StepsOf::new(&live.steps[..=index], buffer, setup, self.packet);
         if !wanted.is_empty() {
             let mut notice = layer(entry, buffer, *place, *error, self.packet);
             let marks = (&live.marks[..], &live.steps[..], &live.tracker);
             let marks = MarksOf::new(marks, (buffer, keys), setup);
             notice.marks = Marks(marks.as_ref());
+            notice.steps = Steps(Some(&steps));
             // Its own connection, if it is to have one, is not known yet.
             if track.is_none() {
                 notice.connection = Link::within(&live.tracker, &self.within);
@@ -1462,7 +1470,7 @@ impl<S> Walk<'_, S> {
                 place,
                 track,
                 keys,
-                (streams, Marks(marks.as_ref())),
+                (streams, Marks(marks.as_ref()), Steps(Some(&steps))),
             );
             if within.is_some() {
                 self.within = within;
@@ -1497,9 +1505,10 @@ impl<S> Walk<'_, S> {
                     layer,
                 },
                 connection: Link::within(&live.tracker, &self.within),
-                path: Path::NOWHERE,
+                path: StreamStack::NOWHERE,
                 choice: None,
                 marks: Marks(marks.as_ref()),
+                steps: Steps(Some(&steps)),
             };
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
                 callback.call(&mut live.state, &mut notice);
@@ -1659,9 +1668,10 @@ fn layer<'a>(
             },
         },
         connection: Link::None,
-        path: Path::NOWHERE,
+        path: StreamStack::NOWHERE,
         choice: None,
         marks: Marks::NONE,
+        steps: Steps::NONE,
     }
 }
 
@@ -1736,6 +1746,66 @@ struct Mark {
 /// What callbacks can ask about the layers that the labels of their filter name.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Marks<'a>(Option<&'a MarksOf<'a>>);
+
+/// The layers of the packet that caused an event, as far as the event goes. See
+/// [`Notice::stack`].
+#[derive(Clone, Copy)]
+pub(crate) struct Steps<'a>(Option<&'a StepsOf<'a>>);
+
+impl fmt::Debug for Steps<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let steps = self.0.map_or(0, |of| of.steps.len());
+        f.debug_struct("Steps").field("steps", &steps).finish()
+    }
+}
+
+/// Kept by whoever makes the events, which point to it, so that those stay small.
+struct StepsOf<'a> {
+    steps: &'a [Step],
+    buffer: &'a Buffer<'a>,
+    entries: &'a [Entry],
+    packet: &'a Packet<'a>,
+}
+
+impl<'a> StepsOf<'a> {
+    fn new<S>(
+        steps: &'a [Step],
+        buffer: &'a Buffer<'a>,
+        setup: &'a Setup<S>,
+        packet: &'a Packet<'a>,
+    ) -> Self {
+        let entries = setup.registry.entries();
+        Self {
+            steps,
+            buffer,
+            entries,
+            packet,
+        }
+    }
+}
+
+impl<'a> Steps<'a> {
+    pub(crate) const NONE: Self = Self(None);
+
+    /// Each layer, and whether its protocol has connections.
+    pub(crate) fn layers(self) -> impl Iterator<Item = (Notice<'a, Layer<'a>>, bool)> + 'a {
+        self.0.into_iter().flat_map(|of| {
+            of.steps.iter().filter_map(move |step| match step {
+                Step::Layer {
+                    place,
+                    error,
+                    track,
+                    ..
+                } => {
+                    let entry = &of.entries[place.entry];
+                    let layer = layer(entry, of.buffer, *place, *error, of.packet);
+                    Some((layer, track.is_some()))
+                }
+                Step::Undissected { .. } => None,
+            })
+        })
+    }
+}
 
 impl fmt::Debug for Marks<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1881,7 +1951,7 @@ impl<'a> Marks<'a> {
         self,
         asks: &Asks,
         label: &str,
-        (connection, path): (Option<Connection<'_>>, Path<'_>),
+        (connection, path): (Option<Connection<'_>>, StreamStack<'_>),
     ) -> bool {
         let Some(of) = self.0 else {
             return false;
@@ -1951,7 +2021,7 @@ fn follow<S>(
     place: &Place,
     track: &Track,
     keys: &[Key<'_>],
-    (streams, marks): (Option<InStreams<'_>>, Marks<'_>),
+    (streams, marks, steps): (Option<InStreams<'_>>, Marks<'_>, Steps<'_>),
 ) -> (Option<(Id, ConnectionId)>, u64) {
     let entries = setup.registry.entries();
     let entry = &entries[place.entry];
@@ -1992,6 +2062,7 @@ fn follow<S>(
         taps: Some(state.active),
         streams,
         marks,
+        steps,
     };
     let id = (entry.protocol, key);
     let mut within = None;
@@ -2010,6 +2081,7 @@ fn follow<S>(
                 taps: None,
                 streams,
                 marks: Marks::NONE,
+                steps: Steps::NONE,
                 ..at
             };
             connection(&setup.callbacks, state, &alone, out);
@@ -2032,6 +2104,8 @@ struct Source<'a> {
     streams: Option<InStreams<'a>>,
     /// What the labels of filters name, if a packet of this connection caused it.
     marks: Marks<'a>,
+    /// The layers of that packet, up to the connection's.
+    steps: Steps<'a>,
 }
 
 /// Where the graphs of filters were at the layer of a connection, to tell which taps
@@ -2055,7 +2129,12 @@ impl<'a> InStreams<'a> {
 
     /// The entries of `path` after the connection's, up to the one that a stream node
     /// with this label took, in a graph of the tap with this bit.
-    fn entries_at(&self, bit: u64, label: &str, path: Path<'_>) -> Option<Box<[PathEntry]>> {
+    fn entries_at(
+        &self,
+        bit: u64,
+        label: &str,
+        path: StreamStack<'_>,
+    ) -> Option<Box<[StackEntry]>> {
         let after = self.after?;
         let (range, _) = self.groups.iter().find(|(_, of)| *of == bit)?;
         let protocols = || path.iter().skip(1).map(|entry| entry.protocol);
@@ -2067,7 +2146,7 @@ impl<'a> InStreams<'a> {
 
     /// Those of the taps `to` whose filters this path can still match. A tap whose
     /// filter has no stream nodes is not asked.
-    fn keep(&self, mut to: u64, path: Path<'_>) -> u64 {
+    fn keep(&self, mut to: u64, path: StreamStack<'_>) -> u64 {
         let connection = path.iter().next().map(|entry| entry.protocol);
         let Some(connection) = connection else {
             return to;
@@ -2104,9 +2183,10 @@ impl<'a> Source<'a> {
             origin: origin(self.pieces),
             what,
             connection: Link::Known(connection),
-            path: Path::connection(connection.protocol()),
+            path: StreamStack::connection(connection.protocol()),
             choice: None,
             marks: self.marks,
+            steps: self.steps,
         }
     }
 }
@@ -2383,6 +2463,7 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                         path,
                         choice: Some(choice),
                         marks: at.marks,
+                        steps: at.steps,
                     },
                 );
             }
@@ -2414,9 +2495,10 @@ fn discarded<S>(
             origin: Origin::Packet,
             what,
             connection: Link::None,
-            path: Path::NOWHERE,
+            path: StreamStack::NOWHERE,
             choice: None,
             marks: Marks::NONE,
+            steps: Steps::NONE,
         };
         callback.call(state, &mut notice);
     }
@@ -2484,7 +2566,8 @@ impl<'a> PacketEvent<'a> {
         let Some(asks) = self.asks() else {
             return false;
         };
-        self.marks.drop_at(asks, label, (None, Path::NOWHERE))
+        self.marks
+            .drop_at(asks, label, (None, StreamStack::NOWHERE))
     }
 
     /// Drops the flow of this key; see [`Notice::drop`].
@@ -2513,14 +2596,22 @@ impl PacketEvent<'_> {
     ///
     /// Layers of fragmented payloads are included only if something else needed
     /// them put together; see [`Builder::defragment`].
-    pub fn layers(&mut self) -> Layers<'_> {
+    pub fn packet_layers(&mut self) -> PacketLayers<'_> {
         let source = match self.found {
-            Some((steps, buffer)) => Found::Steps(steps.iter(), buffer),
+            Some((steps, buffer)) => Found::Steps {
+                steps: steps.iter(),
+                buffer,
+                entries: self.registry.entries(),
+                packet: self.packet,
+            },
             None => {
                 self.selectors.clear();
                 self.selectors
                     .push(Selector::LinkType(self.packet.link_type));
                 Found::Ahead {
+                    packet: self.packet,
+                    registry: self.registry,
+                    plan: self.plan,
                     keys: Keys(recycle(self.keys.pop().unwrap_or_default())),
                     pool: self.keys,
                     selectors: self.selectors,
@@ -2533,29 +2624,31 @@ impl PacketEvent<'_> {
                 }
             }
         };
-        Layers {
-            packet: self.packet,
-            registry: self.registry,
-            plan: self.plan,
+        PacketLayers {
             connection: self.connection,
             source,
         }
     }
 }
 
-/// The layers of a packet. See [`PacketEvent::layers`].
-pub struct Layers<'a> {
-    packet: &'a Packet<'a>,
-    registry: &'a Registry,
-    plan: &'a Plan,
+/// The layers of a packet, outermost first. See [`PacketEvent::packet_layers`].
+pub struct PacketLayers<'a> {
     connection: Link<'a>,
     source: Found<'a>,
 }
 
 enum Found<'a> {
-    Steps(std::slice::Iter<'a, Step>, &'a Buffer<'a>),
+    Steps {
+        steps: std::slice::Iter<'a, Step>,
+        buffer: &'a Buffer<'a>,
+        entries: &'a [Entry],
+        packet: &'a Packet<'a>,
+    },
     /// Still to be looked for.
     Ahead {
+        packet: &'a Packet<'a>,
+        registry: &'a Registry,
+        plan: &'a Plan,
         keys: Keys<'a>,
         /// Where the memory of `keys` goes back to.
         pool: &'a mut Vec<Vec<Key<'static>>>,
@@ -2569,7 +2662,7 @@ enum Found<'a> {
     },
 }
 
-impl<'a> Iterator for Layers<'a> {
+impl<'a> Iterator for PacketLayers<'a> {
     type Item = Notice<'a, Layer<'a>>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -2579,18 +2672,25 @@ impl<'a> Iterator for Layers<'a> {
     }
 }
 
-impl<'a> Layers<'a> {
+impl<'a> PacketLayers<'a> {
     fn find_next(&mut self) -> Option<Notice<'a, Layer<'a>>> {
-        let (packet, registry) = (self.packet, self.registry);
         match &mut self.source {
-            Found::Steps(steps, buffer) => steps.find_map(|step| match step {
+            Found::Steps {
+                steps,
+                buffer,
+                entries,
+                packet,
+            } => steps.find_map(|step| match step {
                 Step::Layer { place, error, .. } => {
-                    let entry = &registry.entries()[place.entry];
+                    let entry = &entries[place.entry];
                     Some(layer(entry, buffer, *place, *error, packet))
                 }
                 Step::Undissected { .. } => None,
             }),
             Found::Ahead {
+                packet,
+                registry,
+                plan,
                 keys,
                 selectors,
                 range,
@@ -2625,7 +2725,7 @@ impl<'a> Layers<'a> {
                     keys,
                     selectors,
                     (missing, verifiable),
-                    self.plan.verify,
+                    plan.verify,
                     none,
                 );
                 *parent = Some(entry.protocol);
@@ -2640,7 +2740,7 @@ impl<'a> Layers<'a> {
                 *verifiable &= !matches!(parsed.next, Ok(Next::Fragment(_)));
                 let later = parsed.fragment.unwrap_or(UNPLACED).offset != 0;
                 *range = match parsed.next {
-                    _ if self.plan.stop[index] => 0..0,
+                    _ if plan.stop[index] => 0..0,
                     // Only a first fragment makes sense alone.
                     Ok(Next::Fragment(_)) if later => 0..0,
                     Ok(Next::Payload(p) | Next::Fragment(p)) => offset + p.start..offset + p.end,

@@ -305,7 +305,7 @@ fn websocket_in_http2() {
                 }
             })
             .on(websocket::TEXT, |found: &mut Log, text| {
-                found.push(text.path().to_string());
+                found.push(text.stack().from_connection().to_string());
                 log(found, text);
             })
     };

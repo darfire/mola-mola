@@ -51,7 +51,7 @@ fn names(datagrams: &[Vec<u8>]) -> Vec<String> {
             log.extend(packet.value(PACKET_TYPE).map(|kind| kind.to_string()));
         })
         .on(tls::CLIENT_HELLO, |log, hello| {
-            assert!(hello.path().contains(QUIC));
+            assert!(hello.stack().from_connection().contains(QUIC));
             log.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
         })
         .build(Vec::new())

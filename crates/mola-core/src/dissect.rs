@@ -6,10 +6,9 @@ use std::time::Duration;
 
 use crate::keys::Key;
 use crate::messages::{InnerStreams, Kept, Message, Noted, Protocols, Room, Told};
-use crate::path::Node;
-use crate::{
-    Checksums, EventId, FieldId, Keys, Layer, LinkType, Path, ProtocolId, Timestamp, Value,
-};
+use crate::stream_stack::Node;
+use crate::stream_stack::StreamStack;
+use crate::{Checksums, EventId, FieldId, Keys, Layer, LinkType, ProtocolId, Timestamp, Value};
 
 /// A key that leads to the protocol of a payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -726,7 +725,7 @@ pub struct StreamContext<'a> {
     /// Memory that was counted for the dissector.
     pub(crate) reserved: &'a mut usize,
     /// What this protocol is in.
-    pub(crate) within: Path<'a>,
+    pub(crate) within: StreamStack<'a>,
     /// How many protocols came before in this connection.
     pub(crate) depth: u8,
     /// The protocol's place among the registered ones.
@@ -781,7 +780,7 @@ impl<'a> StreamContext<'a> {
         (event.protocol() != node.protocol).then(|| Node {
             protocol: event.protocol(),
             stream: None,
-            within: Path::node(node),
+            within: StreamStack::node(node),
         })
     }
 
@@ -791,7 +790,7 @@ impl<'a> StreamContext<'a> {
         let shared = self.shared(event, &node);
         (self.out)(Message {
             direction: self.direction,
-            path: Path::node(shared.as_ref().unwrap_or(&node)),
+            path: StreamStack::node(shared.as_ref().unwrap_or(&node)),
             inner: self.within.is_inner(),
             what: Told::Event {
                 protocol: self.protocols.get(self.index),
@@ -834,7 +833,7 @@ impl<'a> StreamContext<'a> {
         let shared = self.shared(event, &node);
         (self.out)(Message {
             direction: from.unwrap_or(self.direction),
-            path: Path::node(shared.as_ref().unwrap_or(&node)),
+            path: StreamStack::node(shared.as_ref().unwrap_or(&node)),
             inner: self.within.is_inner(),
             what: Told::Event {
                 protocol: self.protocols.get(self.index),

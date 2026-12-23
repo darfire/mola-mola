@@ -3,10 +3,11 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
+use crate::StackEntry;
 use crate::connections::{Id, Tracker};
 use crate::events::Asks;
+use crate::stream_stack::StreamStack;
 use crate::{ConnectionId, Direction, FieldId, ProtocolId, Timestamp, Value};
-use crate::{Path, PathEntry};
 
 /// Fields that swap places in the reply direction.
 pub(crate) type Pairs = &'static [(FieldId, FieldId)];
@@ -27,20 +28,20 @@ pub(crate) struct Facts {
     pub seen: u64,
     /// Those that are done with it.
     pub done: u64,
-    /// Streams in it that taps are done with, as [`Path::stream_entries`] names
+    /// Streams in it that taps are done with, as [`StreamStack::stream_entries`] names
     /// them, with the bits of those taps.
     // Most connections have none: one word for them, rather than a vector's three.
     #[allow(clippy::box_collection)]
     pub streams: Option<Box<Vec<Skipped>>>,
 }
 
-/// A stream that taps are done with, as [`Path::stream_entries`] names it, and the
+/// A stream that taps are done with, as [`StreamStack::stream_entries`] names it, and the
 /// bits of those taps.
-pub(crate) type Skipped = (Box<[PathEntry]>, u64);
+pub(crate) type Skipped = (Box<[StackEntry]>, u64);
 
 impl Facts {
     /// The taps that are done with a stream that `path` is within.
-    pub fn stream_skips(&self, path: Path<'_>) -> u64 {
+    pub fn stream_skips(&self, path: StreamStack<'_>) -> u64 {
         let Some(streams) = &self.streams else {
             return 0;
         };
@@ -84,7 +85,7 @@ impl<'a> Connection<'a> {
 
     /// The same for the stream in it that these entries of a path name, as
     /// [`Stream::skip`] does for the innermost one.
-    pub(crate) fn skip_within(&self, entries: Box<[PathEntry]>) {
+    pub(crate) fn skip_within(&self, entries: Box<[StackEntry]>) {
         self.asks.skip(*self.key, Some(entries));
     }
 
@@ -268,11 +269,11 @@ impl<'a> Link<'a> {
 pub struct Stream<'a> {
     connection: Connection<'a>,
     /// The path of the event that it was found from.
-    path: Path<'a>,
+    path: StreamStack<'a>,
 }
 
 impl<'a> Stream<'a> {
-    pub(crate) fn new(connection: Connection<'a>, path: Path<'a>) -> Option<Self> {
+    pub(crate) fn new(connection: Connection<'a>, path: StreamStack<'a>) -> Option<Self> {
         path.stream().map(|_| Self { connection, path })
     }
 

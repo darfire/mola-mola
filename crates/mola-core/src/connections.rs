@@ -10,10 +10,11 @@ use crate::events::Asks;
 use crate::hash::Seeded;
 use crate::memory::{ALLOCATION, Memory, Pool};
 use crate::messages::{FOLLOWING, Follower, Message, Protocols, Room};
+use crate::stream_stack::StreamStack;
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
-    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Form, Path, PathEntry,
-    ProtocolId, ReadAs, Signal, Timestamp,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Form, ProtocolId, ReadAs,
+    Signal, StackEntry, Timestamp,
 };
 
 /// How many connections to keep track of. Workers share out the number of
@@ -470,7 +471,7 @@ impl Tracker {
         let unwanted = flow.ended || skipped || !wanted(&flow.follower);
         if let (Some((None, payload, _)), false) = (segment, unwanted) {
             let out = &mut |m: Message<'_>| out(Out::Message(connection, m));
-            let path = Path::connection(id.0);
+            let path = StreamStack::connection(id.0);
             let protocols = &self.protocols;
             flow.follower.datagram(
                 protocols,
@@ -494,7 +495,7 @@ impl Tracker {
                     out(Out::Stream(connection, s));
                     if self.protocols.any() {
                         let out = &mut |m: Message<'_>| out(Out::Message(connection, m));
-                        let path = Path::connection(id.0);
+                        let path = StreamStack::connection(id.0);
                         flow.follower
                             .take(&self.protocols, path, s, &mut self.room, out);
                     }
@@ -563,10 +564,10 @@ impl Tracker {
     }
 
     /// Notes that these taps are done with a stream in a connection, as
-    /// [`Path::stream_entries`](crate::Path) names it. Once all that follow the
+    /// [`StreamStack::stream_entries`](crate::stream_stack::StreamStack::stream_entries) names it. Once all that follow the
     /// connection are, stops following the stream.
     #[cold]
-    pub fn skip_stream(&mut self, id: &Id, stream: Box<[PathEntry]>, taps: u64) {
+    pub fn skip_stream(&mut self, id: &Id, stream: Box<[StackEntry]>, taps: u64) {
         let Some(flow) = self.table.get_mut(id).filter(|flow| !flow.skipped) else {
             return;
         };
@@ -658,7 +659,7 @@ impl Tracker {
                     out(Out::Stream(connection, s));
                     if self.protocols.any() {
                         let out = &mut |m: Message<'_>| out(Out::Message(connection, m));
-                        let path = Path::connection(id.0);
+                        let path = StreamStack::connection(id.0);
                         flow.follower
                             .take(&self.protocols, path, s, &mut self.room, out);
                     }

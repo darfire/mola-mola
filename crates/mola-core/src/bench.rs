@@ -14,7 +14,7 @@
 //!     data: b"abc",
 //! }];
 //! let mut mola = Mola::new(Registry::new())
-//!     .on(PACKET, |layers: &mut usize, packet| *layers += packet.layers().count())
+//!     .on(PACKET, |layers: &mut usize, packet| *layers += packet.packet_layers().count())
 //!     .build(0)?;
 //! # let quick = std::time::Duration::from_millis(1);
 //! let report = Benchmark::new()

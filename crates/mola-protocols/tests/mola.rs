@@ -133,11 +133,11 @@ fn callbacks_share_the_state_and_run_in_order() {
 fn packet_layers_are_found_on_demand() {
     let mut mola = Mola::new(registry())
         .on(PACKET, |seen: &mut Vec<String>, event| {
-            let names: Vec<_> = event.layers().map(|l| l.protocol.name()).collect();
+            let names: Vec<_> = event.packet_layers().map(|l| l.protocol.name()).collect();
             seen.push(names.join(" "));
             // Asking again starts over, and stopping early is fine.
-            assert_eq!(event.layers().next().unwrap().offset, 0);
-            let port = event.layers().find_map(|l| {
+            assert_eq!(event.packet_layers().next().unwrap().offset, 0);
+            let port = event.packet_layers().find_map(|l| {
                 let value = l.value(tcp::DST_PORT)?;
                 Some(value.into_owned())
             });
@@ -330,7 +330,7 @@ fn fragments_are_judged_once_whole() {
             log.push(format!("{} udp {} {pieces}", layer.packet, layer.len));
         })
         .on(PACKET, |log, event| {
-            let count = event.layers().count();
+            let count = event.packet_layers().count();
             log.push(format!("{} packet {count}", event.packet.number));
         })
         .build(Vec::new())
@@ -343,7 +343,7 @@ fn fragments_are_judged_once_whole() {
 #[test]
 fn packets_alone_are_not_put_together_unless_asked() {
     let count = |log: &mut Vec<usize>, event: &mut PacketEvent<'_>| {
-        log.push(event.layers().count());
+        log.push(event.packet_layers().count());
     };
     let mut alone = Mola::new(registry())
         .on(PACKET, count)

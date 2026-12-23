@@ -278,7 +278,7 @@ fn any_event_can_skip_its_connection() {
                 connection.skip();
             }
         }
-        log.push(format!("packet {number} {}", event.layers().count()));
+        log.push(format!("packet {number} {}", event.packet_layers().count()));
     });
     check(
         packet,

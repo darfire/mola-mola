@@ -186,7 +186,12 @@ mod hellos {
     fn hellos() -> Builder<Log> {
         Mola::new(registry())
             .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
-                let path: Vec<_> = hello.path().iter().map(|p| p.protocol.name()).collect();
+                let path: Vec<_> = hello
+                    .stack()
+                    .from_connection()
+                    .iter()
+                    .map(|p| p.protocol().name())
+                    .collect();
                 assert_eq!(path, ["udp", "quic", "tls"]);
                 let name = hello.value(tls::SERVER_NAME).unwrap().to_string();
                 let mut offers = 0;

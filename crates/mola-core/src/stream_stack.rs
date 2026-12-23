@@ -4,30 +4,17 @@ use std::fmt;
 
 use crate::ProtocolId;
 
-/// The protocols that an event in a stream sits on, from the one that carries the
-/// connection to the one that reports the event. Shown as `tcp > tls > http2[5] > http`,
-/// with the [number](PathEntry::stream) of a stream if it has one.
-///
-/// Starts at the connection, such as TCP: the packets of one stream can come by
-/// different ways below that. A protocol that made way for another one is included, as
-/// in `tcp > http > tls` for TLS through a web proxy.
-///
-/// ```
-/// # use mola_core::*;
-/// # fn example(registry: Registry, tls: ProtocolId, request: EventId) -> Builder<usize> {
-/// // Those that were encrypted.
-/// Mola::new(registry).on(request, move |count: &mut usize, event| {
-///     *count += usize::from(event.path().contains(tls));
-/// })
-/// # }
-/// ```
+/// The protocols of streams that an event sits on, from the one that carries the
+/// connection, such as TCP, to the one that reports the event. A protocol that made way
+/// for another one is included, as in `tcp > http > tls` for TLS through a web proxy.
+/// The part of a [`Stack`](crate::Stack) above the packet.
 #[derive(Clone, Copy)]
-pub struct Path<'a>(At<'a>);
+pub(crate) struct StreamStack<'a>(At<'a>);
 
-/// One protocol in a [`Path`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A protocol of a stream, in a [`LayerKey`](crate::LayerKey).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub struct PathEntry {
+pub struct StackEntry {
     /// The protocol.
     pub protocol: ProtocolId,
     /// Which of its streams it is, if it numbers them. See
@@ -42,14 +29,14 @@ enum At<'a> {
     Connection(ProtocolId),
     Node(&'a Node<'a>),
     /// What made way for another protocol, within the rest.
-    Before(&'a Before, &'a Path<'a>),
+    Before(&'a Before, &'a StreamStack<'a>),
 }
 
 /// A protocol in a stream.
 pub(crate) struct Node<'a> {
     pub protocol: ProtocolId,
     pub stream: Option<u64>,
-    pub within: Path<'a>,
+    pub within: StreamStack<'a>,
 }
 
 /// The protocols that a stream had before the current one, the last one first.
@@ -59,7 +46,7 @@ pub(crate) struct Before {
     pub before: Option<Box<Before>>,
 }
 
-impl<'a> Path<'a> {
+impl<'a> StreamStack<'a> {
     pub(crate) const NOWHERE: Self = Self(At::Nowhere);
 
     pub(crate) fn connection(protocol: ProtocolId) -> Self {
@@ -71,7 +58,7 @@ impl<'a> Path<'a> {
     }
 
     /// Where the current protocol of a stream is.
-    pub(crate) fn after(before: Option<&'a Before>, within: &'a Path<'a>) -> Self {
+    pub(crate) fn after(before: Option<&'a Before>, within: &'a StreamStack<'a>) -> Self {
         match before {
             Some(before) => Self(At::Before(before, within)),
             None => *within,
@@ -88,8 +75,8 @@ impl<'a> Path<'a> {
     }
 
     /// The innermost protocol, and what that is in.
-    fn split_last(self) -> Option<(PathEntry, Self)> {
-        let entry = |protocol, stream| PathEntry { protocol, stream };
+    fn split_last(self) -> Option<(StackEntry, Self)> {
+        let entry = |protocol, stream| StackEntry { protocol, stream };
         match self.0 {
             At::Nowhere => None,
             At::Connection(protocol) => Some((entry(protocol, None), Self::NOWHERE)),
@@ -101,7 +88,7 @@ impl<'a> Path<'a> {
         }
     }
 
-    fn backwards(self) -> impl Iterator<Item = PathEntry> + use<'a> {
+    fn backwards(self) -> impl Iterator<Item = StackEntry> + use<'a> {
         let mut rest = self;
         std::iter::from_fn(move || {
             let (last, before) = rest.split_last()?;
@@ -115,24 +102,14 @@ impl<'a> Path<'a> {
         self.backwards().count()
     }
 
-    /// Whether there are none, as for events that are not about a connection.
-    pub fn is_empty(&self) -> bool {
-        matches!(self.0, At::Nowhere)
-    }
-
     /// The protocol that is the event's own, or that provides the stream that the event
     /// is about.
-    pub fn last(&self) -> Option<PathEntry> {
+    pub fn last(&self) -> Option<StackEntry> {
         self.backwards().next()
     }
 
-    /// Whether this protocol is among them.
-    pub fn contains(&self, protocol: ProtocolId) -> bool {
-        self.backwards().any(|entry| entry.protocol == protocol)
-    }
-
     /// Each protocol, the one that carries the connection first.
-    pub fn iter(&self) -> impl Iterator<Item = PathEntry> + use<'a> {
+    pub fn iter(&self) -> impl Iterator<Item = StackEntry> + use<'a> {
         let path = *self;
         // There are few.
         (0..self.len())
@@ -147,7 +124,7 @@ impl<'a> Path<'a> {
 
     /// What names the innermost numbered stream within the connection: the entries
     /// after the connection's own, up to that stream's.
-    pub(crate) fn stream_entries(&self) -> Option<Box<[PathEntry]>> {
+    pub(crate) fn stream_entries(&self) -> Option<Box<[StackEntry]>> {
         let mut entries: Vec<_> = self.iter().skip(1).collect();
         let last = entries.iter().rposition(|entry| entry.stream.is_some())?;
         entries.truncate(last + 1);
@@ -156,13 +133,13 @@ impl<'a> Path<'a> {
 
     /// Whether this is within the stream that these [entries](Self::stream_entries)
     /// name, or is that stream.
-    pub(crate) fn is_within(&self, entries: &[PathEntry]) -> bool {
+    pub(crate) fn is_within(&self, entries: &[StackEntry]) -> bool {
         let mut own = self.iter().skip(1);
         entries.iter().all(|entry| own.next() == Some(*entry))
     }
 }
 
-impl fmt::Display for PathEntry {
+impl fmt::Display for StackEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.stream {
             Some(stream) => write!(f, "{}[{stream}]", self.protocol),
@@ -171,7 +148,7 @@ impl fmt::Display for PathEntry {
     }
 }
 
-impl fmt::Display for Path<'_> {
+impl fmt::Display for StreamStack<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, entry) in self.iter().enumerate() {
             if i > 0 {
@@ -183,8 +160,8 @@ impl fmt::Display for Path<'_> {
     }
 }
 
-impl fmt::Debug for Path<'_> {
+impl fmt::Debug for StreamStack<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Path({self})")
+        write!(f, "StreamStack({self})")
     }
 }

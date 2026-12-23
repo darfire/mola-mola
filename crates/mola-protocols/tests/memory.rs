@@ -325,7 +325,7 @@ fn builder(limit: usize) -> Builder<()> {
         .on(CONNECTION_PACKET, |(), _| {})
         .on(tcp::STREAM_DATA, |_, _| {})
         .on(http::REQUEST, |_, request| {
-            if request.path().contains(http2::HTTP2) {
+            if request.stack().from_connection().contains(http2::HTTP2) {
                 HTTP2.fetch_add(1, Ordering::Relaxed);
             }
         })

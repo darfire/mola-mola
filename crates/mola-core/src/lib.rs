@@ -36,11 +36,12 @@ mod mola;
 mod packet;
 mod panics;
 mod parallel;
-mod path;
 mod plan;
 mod reassembly;
 mod registry;
+mod stack;
 mod stats;
+mod stream_stack;
 mod streams;
 mod tap;
 
@@ -67,16 +68,17 @@ pub use events::{
 pub use graph::{Graph, NodeId, NodeMut, Test};
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
 pub use keys::{FlowKey, Keys};
-pub use mola::{Builder, Layers, MAX_LAYERS, Mola, PacketEvent};
+pub use mola::{Builder, MAX_LAYERS, Mola, PacketEvent, PacketLayers};
 pub use packet::{Checksums, LinkType, Packet, Timestamp};
 pub use panics::Panicked;
 pub use parallel::{
     DistributionKey, KeyBuilder, PacketBlock, Parallel, StackKey, Walk, WorkerPanicked,
 };
-pub use path::{Path, PathEntry};
 pub use plan::BuildError;
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;
+pub use stack::{LayerKey, Stack, StackLayer};
 pub use stats::{Metrics, RunStats, Stats};
+pub use stream_stack::StackEntry;
 pub use streams::Segment;
 pub use tap::{MAX_TAPS, Tap, TapHandle};

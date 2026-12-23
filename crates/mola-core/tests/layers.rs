@@ -202,7 +202,9 @@ fn payloads_can_be_left_alone() {
     assert_eq!(protocols(&found), [OUTER], "and nothing left over");
 
     let count = |builder: Builder<usize>| {
-        let builder = builder.on(PACKET, |count, packet| *count += packet.layers().count());
+        let builder = builder.on(PACKET, |count, packet| {
+            *count += packet.packet_layers().count()
+        });
         run_with(builder, 0, data)
     };
     assert_eq!(count(Mola::new(registry())), 2);

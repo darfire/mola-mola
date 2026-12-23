@@ -117,7 +117,10 @@ mod recorded {
         let mut registry = registry();
         registry.register_stream(quic::Quic::with_keys(keys));
         let mut builder = Mola::new(registry).on(tls::DECRYPTED, move |_: &mut All, inside| {
-            assert_eq!(inside.path().to_string(), "udp > quic > tls");
+            assert_eq!(
+                inside.stack().from_connection().to_string(),
+                "udp > quic > tls"
+            );
             // If the server's answer is missing, it could also be the other one.
             let chosen = inside.value(tls::ALPN);
             assert!(chosen == Some("h3".into()) || chosen.is_none() && how != Guess);
@@ -129,7 +132,7 @@ mod recorded {
             builder = builder.on(event, move |all, notice| {
                 let id = notice.stream_id().unwrap();
                 let path = format!("udp > quic > http3[{id}] > http");
-                assert_eq!(notice.path().to_string(), path);
+                assert_eq!(notice.stack().from_connection().to_string(), path);
                 let found = all.entry((id, from_server(notice))).or_default();
                 let mut lines = headers(notice);
                 lines.sort();
@@ -589,7 +592,10 @@ fn inside() {
         .on(grpc::MESSAGE, |log, message| {
             let text = String::from_utf8_lossy(message.bytes);
             let method = message.value(grpc::METHOD).unwrap();
-            log.push(format!("{} {method} {text}", message.path()));
+            log.push(format!(
+                "{} {method} {text}",
+                message.stack().from_connection()
+            ));
         });
     let (log, _) = run(builder, Log::new(), PORT, &parts);
     let message = "udp > bundle > http3[0] > grpc /a.B/C hello";

@@ -61,15 +61,15 @@ type Log = Vec<String>;
 
 /// Which side, how many streams inside, and where.
 fn place<T>(notice: &Notice<'_, T>, is_event: bool) -> String {
-    let path = notice.path();
+    let path = notice.stack().from_connection();
     let (direction, place) = match &notice.origin {
         Origin::Stream { direction, place } => (direction, place),
         Origin::Inner { direction, place } => (direction, place),
         other => panic!("not from a stream: {other:?}"),
     };
-    let made = path.iter().filter(|entry| entry.protocol == VEIL).count();
+    let made = path.iter().filter(|entry| entry.protocol() == VEIL).count();
     // Its own event is about the stream it reads, not about one it makes.
-    let level = made - usize::from(is_event && path.last().unwrap().protocol == VEIL);
+    let level = made - usize::from(is_event && path.last().unwrap().protocol() == VEIL);
     let inner = matches!(notice.origin, Origin::Inner { .. });
     assert_eq!(inner, level > 0);
     let side = match direction {
@@ -506,15 +506,19 @@ fn stream_events_need_a_protocol_with_streams() {
 
 #[test]
 fn paths_have_every_protocol() {
-    fn note(log: &mut Log, path: Path<'_>) {
+    fn note(log: &mut Log, path: Stack<'_>) {
         log.push(path.to_string());
     }
     let watch = |builder: Builder<Log>| {
         builder
             .on(OPENED, |_, opened| opened.read_as(Guess))
             .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
-            .on(http::REQUEST, |log, e| note(log, e.path()))
-            .on(veil::STREAM_DATA, |log, e| note(log, e.path()))
+            .on(http::REQUEST, |log, e| {
+                note(log, e.stack().from_connection())
+            })
+            .on(veil::STREAM_DATA, |log, e| {
+                note(log, e.stack().from_connection())
+            })
     };
     let around =
         |number, data: &[u8]| [about(b'O', number, b""), about(b'D', number, data)].concat();
@@ -552,9 +556,9 @@ fn paths_have_every_protocol() {
     let builder = new()
         .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
         .on(STREAM_UNRECOGNIZED, |log: &mut Log, data| {
-            let path = data.path();
+            let path = data.stack().from_connection();
             assert!(path.contains(http::HTTP) && !path.contains(VEIL));
-            let first = path.iter().next().map(|entry| entry.protocol);
+            let first = path.iter().next().map(|entry| entry.protocol());
             assert_eq!((path.len(), first), (2, Some(tcp::TCP)));
             note(log, path);
         });
@@ -562,8 +566,10 @@ fn paths_have_every_protocol() {
 
     // Events about connections, and about layers.
     let builder = new()
-        .on(CONNECTION_START, |log, e| note(log, e.path()))
-        .on(tcp::LAYER, |log, e| note(log, e.path()));
+        .on(CONNECTION_START, |log, e| {
+            note(log, e.stack().from_connection())
+        })
+        .on(tcp::LAYER, |log, e| note(log, e.stack().from_connection()));
     assert_eq!(run(builder, &[Client(b"x")]), ["", "tcp"]);
 }
 

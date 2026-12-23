@@ -477,7 +477,7 @@ fn layers_found_on_demand_agree() {
             Mola::new(registry())
                 .verify_checksums()
                 .on(PACKET, |log: &mut Vec<String>, packet| {
-                    let names = packet.layers().map(|layer| {
+                    let names = packet.packet_layers().map(|layer| {
                         let wrong = layer.error == Some(DissectError::BadChecksum);
                         format!("{}{}", layer.protocol, if wrong { "!" } else { "" })
                     });

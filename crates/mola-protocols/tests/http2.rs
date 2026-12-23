@@ -272,7 +272,7 @@ fn every_level_in_order() {
 #[test]
 fn paths_and_fields() {
     fn check(event: &mut Notice<'_, ProtocolEvent<'_>>, path: &str) {
-        assert_eq!(event.path().to_string(), path);
+        assert_eq!(event.stack().from_connection().to_string(), path);
         assert_eq!(event.stream_id(), Some(1));
     }
     let header = |event: &Notice<'_, ProtocolEvent<'_>>, name| {
@@ -593,7 +593,7 @@ fn streams_are_read_as_asked() {
             })
             .on(http::REQUEST, |log: &mut Log, request| {
                 let target = request.value(http::TARGET).unwrap();
-                log.push(format!("{} {target}", request.path()));
+                log.push(format!("{} {target}", request.stack().from_connection()));
             })
     };
     let expected = [

@@ -27,7 +27,7 @@ pub enum Origin<'a> {
     },
     /// As for [`Stream`](Self::Stream), but in a stream that a protocol made from what
     /// it carries, for example by decrypting it. Places count from that stream's own
-    /// start. [`Notice::path`](crate::Notice::path) says which protocols it is inside of.
+    /// start. [`Notice::stack`](crate::Notice::stack) says which protocols it is inside of.
     Inner {
         /// Which side sent them.
         direction: crate::Direction,

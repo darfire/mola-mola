@@ -13,13 +13,14 @@ use crate::connections::Id;
 
 use crate::drops::Rule;
 use crate::keys::Key;
-use crate::mola::Marks;
+use crate::mola::{Marks, Steps};
 use crate::panics;
+use crate::stack::Stack;
+use crate::stream_stack::StreamStack;
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, FieldId, FlowKey, Layer, Origin,
-    PacketEvent, Panicked, Path, PathEntry, ProtocolId, ReadAs, StreamConflict, StreamData,
-    StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason,
-    Value,
+    PacketEvent, Panicked, ProtocolId, ReadAs, StackEntry, StreamConflict, StreamData, StreamEnd,
+    StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
 };
 
 /// Something that happened, and where.
@@ -37,9 +38,10 @@ pub struct Notice<'a, T> {
     /// What happened.
     pub what: T,
     pub(crate) connection: Link<'a>,
-    pub(crate) path: Path<'a>,
+    pub(crate) path: StreamStack<'a>,
     pub(crate) choice: Option<&'a Cell<Option<ReadAs>>>,
     pub(crate) marks: Marks<'a>,
+    pub(crate) steps: Steps<'a>,
 }
 
 impl<'a, T> Notice<'a, T> {
@@ -110,7 +112,7 @@ impl<'a, T> Notice<'a, T> {
     /// connection is [skipped](crate::Connection::skip) too.
     ///
     /// The label can also be of a stream node, such as HTTP/2 after TLS: then the stream
-    /// of the event's [path](Self::path) that the node took is
+    /// of the event's [stack](Self::stack) that the node took is
     /// [skipped](crate::Stream::skip), with what is inside it.
     ///
     /// Returns false if the label names no layer of this packet, nor a stream of the
@@ -198,11 +200,21 @@ impl<'a, T> Notice<'a, T> {
         self.path.stream()
     }
 
-    /// Which protocols this sits on, from the connection's to the one whose event it
-    /// is, such as TCP, TLS and HTTP. Just the connection's for events about connections,
-    /// and empty for events about packets and their layers.
-    pub fn path(&self) -> Path<'_> {
-        self.path
+    /// The protocols that this sits on, outermost first, up to the one whose event it
+    /// is: the layers of the packet that caused it, then those of streams. See
+    /// [`Stack`].
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(registry: Registry, request: EventId) -> Builder<Vec<String>> {
+    /// // Such as "ethernet > ipv4 > tcp > tls > http2[5] > http".
+    /// Mola::new(registry).on(request, |log: &mut Vec<String>, event| {
+    ///     log.push(event.stack().to_string());
+    /// })
+    /// # }
+    /// ```
+    pub fn stack(&self) -> Stack<'a> {
+        Stack::new(self.steps, self.path, self.connection)
     }
 
     /// The innermost numbered stream that this is in or about, such as an HTTP/2
@@ -337,8 +349,8 @@ pub struct Asks {
 #[derive(Debug)]
 pub(crate) struct Asked {
     pub key: Id,
-    /// The stream, as [`Path::stream_entries`] names it; none for the whole connection.
-    pub stream: Option<Box<[PathEntry]>>,
+    /// The stream, as [`StreamStack::stream_entries`] names it; none for the whole connection.
+    pub stream: Option<Box<[StackEntry]>>,
     /// The tap's bit.
     pub bit: u64,
 }
@@ -357,7 +369,7 @@ impl Default for Asks {
 impl Asks {
     /// The tap of the callback that runs now is done with this connection, or with
     /// this stream in it.
-    pub(crate) fn skip(&self, key: Id, stream: Option<Box<[PathEntry]>>) {
+    pub(crate) fn skip(&self, key: Id, stream: Option<Box<[StackEntry]>>) {
         let bit = self.current.get();
         self.skips.borrow_mut().push(Asked { key, stream, bit });
         self.any.set(true);
@@ -390,7 +402,7 @@ impl Asks {
 
     /// The taps that are done with a stream that `path` is within, since the last
     /// time they were taken.
-    pub(crate) fn of_stream(&self, key: &Id, path: Path<'_>) -> u64 {
+    pub(crate) fn of_stream(&self, key: &Id, path: StreamStack<'_>) -> u64 {
         let skips = self.skips.borrow();
         let ours = skips
             .iter()
@@ -745,7 +757,7 @@ of_protocol! {
     /// That is a protocol whose [connections carry streams](crate::Connections::streams),
     /// or one that makes a [stream of its own](crate::StreamProtocol::has_inner) from
     /// what it carries, for example by decrypting it. Offsets then count from the start
-    /// of that stream, [`Notice::origin`] says so, [`Notice::path`] says what it is
+    /// of that stream, [`Notice::origin`] says so, [`Notice::stack`] says what it is
     /// in, and [`Notice::stream_id`] which one it is if there are several. Nothing has to ask for those with
     /// [`Notice::read_as`].
     OnStreamData => Notice<'a, StreamData<'a>>, stream_data;

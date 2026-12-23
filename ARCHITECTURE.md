@@ -102,10 +102,12 @@ graph LR
 | `EventId`, `EventType` | Names an event, global (`PACKET`, `CONNECTION_START`) or a protocol's (`tls::CLIENT_HELLO`), and what its callbacks get. |
 | `Callbacks<S>`, `Callback` (internal) | Every registered callback, by event, each marked with its tap's bit. |
 | `States<S>` (internal) | The application's state, a slot for each tap's, and the bits of the taps that the current event is for. |
-| `Notice<'a, T>` | What a callback gets: the event, with its packet, path, connection, stream, fields and values. |
+| `Notice<'a, T>` | What a callback gets: the event, with its packet, stack, connection, stream, fields and values. |
 | `PacketEvent` | What `PACKET` callbacks get: the packet, whose layers are found as they are asked for. |
 | `Layer`, `Field`, `Value` | A layer found in a packet, one of its fields, and that field's value. |
-| `Path` | Which protocols an event sits on, such as `tcp > tls > http2[5] > http`. |
+| `Stack`, `StackLayer` | The protocols an event sits on, outermost first: the packet's layers up to the event's own or its connection's, then the streams on that connection, such as `ethernet > ipv4 > tcp > tls > http2[5] > http`. Packet layers have their fields; the connection's layer and those above have the connection. |
+| `LayerKey`, `StackEntry` | Names the layer of a connection, or a stream on it, within a run: the connection's id and the protocols and stream numbers up to it. For keeping more about it aside. |
+| `StreamStack` (internal) | The stream part of a stack, each entry knowing what it is in, so nothing is copied. |
 
 ## How they relate
 

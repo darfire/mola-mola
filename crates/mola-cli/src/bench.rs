@@ -134,7 +134,7 @@ fn modes() -> [(&'static str, Builder<()>); 5] {
     let setup = || Mola::new(mola_protocols::registry());
     let each_layer = |look: fn(&Layer<'_>)| {
         setup().defragment().on(PACKET, move |(), packet| {
-            packet.layers().for_each(|layer| look(&layer));
+            packet.packet_layers().for_each(|layer| look(&layer));
         })
     };
     [

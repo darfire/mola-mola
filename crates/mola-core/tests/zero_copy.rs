@@ -105,7 +105,7 @@ fn run(look: impl Fn(&Layer<'_>, &[u8]) + Copy + Send + Sync + 'static) -> usize
             })])
             .on(PACKET, move |count, event| {
                 let data = event.packet.data;
-                for layer in event.layers() {
+                for layer in event.packet_layers() {
                     look(&layer, data);
                     *count += 1;
                 }

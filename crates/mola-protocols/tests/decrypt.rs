@@ -149,7 +149,7 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
 /// Logs decrypted bytes. Those that follow each other are put together.
 fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     assert!(matches!(data.origin, Origin::Inner { .. }));
-    assert_eq!(data.path().to_string(), "tcp > tls");
+    assert_eq!(data.stack().from_connection().to_string(), "tcp > tls");
     let start = format!("{} ", side(&data.origin));
     let text = String::from_utf8_lossy(&data.bytes).into_owned();
     match log.last_mut().filter(|last| last.starts_with(&start)) {
@@ -414,7 +414,7 @@ fn http2_inside() {
         .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
         .on(http::REQUEST, |log: &mut Log, request| {
             let target = request.value(http::TARGET).unwrap();
-            log.push(format!("{} {target}", request.path()));
+            log.push(format!("{} {target}", request.stack().from_connection()));
         });
     let (found, stats) = run(builder, &recording, 1400);
     assert_eq!(stats.errors, []);
