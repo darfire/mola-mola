@@ -39,7 +39,7 @@ What sets it apart:
 | Network services | DNS, DHCP, DHCPv6 |
 | Security | TLS and X.509 certificates, SSH |
 | Web | HTTP/1.1, HTTP/2, HTTP/3, WebSocket |
-| Messages | gRPC, with a Protocol Buffers decoder for its messages (with their definitions or without) |
+| Messages | gRPC |
 
 With the `decrypt` feature, TLS and QUIC can be read with keys from the application, and
 QUIC handshakes, which need none.
