@@ -309,7 +309,7 @@ fn websocket_in_http2() {
                 log(found, text);
             })
     };
-    let path = "tcp > http2[1] > websocket";
+    let path = "tcp > http2 > http2[1] > websocket";
     let expected = [path, "< text hello", path, "> text hi"];
     assert_eq!(run_all(builder, &parts), expected);
 }

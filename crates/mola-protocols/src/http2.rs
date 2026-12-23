@@ -13,7 +13,8 @@
 //!   the same as for HTTP/1.1.
 //!
 //! [`Notice::stream_id`](mola_core::Notice::stream_id) says which stream an event is
-//! about. It is 0 for what concerns the whole connection.
+//! about. It is `None` for what concerns the whole connection,
+//! such as [`SETTINGS`] and [`GOAWAY`], and their stack ends at HTTP/2.
 //!
 //! Only frames can be read without having seen the start of the connection, since
 //! headers are compressed with the help of those before them. The same goes for a side
@@ -363,6 +364,14 @@ struct Conversation {
     reserved: usize,
 }
 
+/// Selects the frame's stream; stream 0 is the connection as a whole, not a stream.
+fn choose(context: &mut StreamContext<'_>, stream: u32) {
+    match stream {
+        0 => context.unselect(),
+        _ => context.select(stream.into()),
+    }
+}
+
 fn index(direction: Direction) -> usize {
     match direction {
         Direction::FromInitiator => 0,
@@ -482,7 +491,7 @@ impl Conversation {
             return Ok(0);
         }
         let frame = Frame::read(data).ok_or(DissectError::Invalid("not a frame"))?;
-        context.select(frame.stream.into());
+        choose(context, frame.stream);
         context.event(FRAME, 0..HEADER);
         if let Some(block) = self.sides[at].block {
             // Nothing else may come before the rest of the headers.
@@ -530,7 +539,7 @@ impl Conversation {
         data: &[u8],
         context: &mut StreamContext<'_>,
     ) -> Result<usize, DissectError> {
-        context.select(frame.stream.into());
+        choose(context, frame.stream);
         if frame.kind == DATA {
             return self.body(at, frame, data, context);
         }

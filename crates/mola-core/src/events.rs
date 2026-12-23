@@ -207,14 +207,14 @@ impl<'a, T> Notice<'a, T> {
     /// ```
     /// # use mola_core::*;
     /// # fn example(registry: Registry, request: EventId) -> Builder<Vec<String>> {
-    /// // Such as "ethernet > ipv4 > tcp > tls > http2[5] > http".
+    /// // Such as "ethernet > ipv4 > tcp > tls > http2 > http2[5] > http".
     /// Mola::new(registry).on(request, |log: &mut Vec<String>, event| {
     ///     log.push(event.stack().to_string());
     /// })
     /// # }
     /// ```
     pub fn stack(&self) -> Stack<'a> {
-        Stack::new(self.steps, self.path, self.connection)
+        Stack::new(self.steps, self.path, self.connection, self.marks)
     }
 
     /// The innermost numbered stream that this is in or about, such as an HTTP/2

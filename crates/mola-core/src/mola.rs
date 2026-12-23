@@ -1803,22 +1803,25 @@ impl<'a> StepsOf<'a> {
 impl<'a> Steps<'a> {
     pub(crate) const NONE: Self = Self(None);
 
-    /// Each layer, and whether its protocol has connections.
-    pub(crate) fn layers(self) -> impl Iterator<Item = (Notice<'a, Layer<'a>>, bool)> + 'a {
+    /// Each layer, with its step, and whether its protocol has connections.
+    pub(crate) fn layers(self) -> impl Iterator<Item = (usize, Notice<'a, Layer<'a>>, bool)> + 'a {
         self.0.into_iter().flat_map(|of| {
-            of.steps.iter().filter_map(move |step| match step {
-                Step::Layer {
-                    place,
-                    error,
-                    track,
-                    ..
-                } => {
-                    let entry = &of.entries[place.entry];
-                    let layer = layer(entry, of.buffer, *place, *error, of.packet);
-                    Some((layer, track.is_some()))
-                }
-                Step::Undissected { .. } => None,
-            })
+            of.steps
+                .iter()
+                .enumerate()
+                .filter_map(move |(tag, step)| match step {
+                    Step::Layer {
+                        place,
+                        error,
+                        track,
+                        ..
+                    } => {
+                        let entry = &of.entries[place.entry];
+                        let layer = layer(entry, of.buffer, *place, *error, of.packet);
+                        Some((tag, layer, track.is_some()))
+                    }
+                    Step::Undissected { .. } => None,
+                })
         })
     }
 }
@@ -1899,6 +1902,14 @@ impl<'a> Marks<'a> {
                 .any(|other| other.at.label == Some(label));
             (!earlier).then_some(label)
         })
+    }
+
+    /// The label that the tap with this bit gave the layer of this step, if any.
+    pub(crate) fn label_of(self, bit: u64, tag: usize) -> Option<&'static str> {
+        let mark = self
+            .own(bit)
+            .rfind(|mark| mark.at.tag == tag && mark.at.label.is_some());
+        mark.and_then(|mark| mark.at.label)
     }
 
     /// The innermost mark of this label.

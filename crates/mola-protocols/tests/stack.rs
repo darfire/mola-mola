@@ -3,7 +3,7 @@
 mod common;
 
 use mola_core::*;
-use mola_protocols::{dns, http, tcp, udp};
+use mola_protocols::{dns, http, ipv4, tcp, udp};
 
 const A: [u8; 4] = [10, 0, 0, 1];
 const B: [u8; 4] = [10, 0, 0, 2];
@@ -81,13 +81,17 @@ fn packets(datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
 
 /// The stack, with `*` after the layer that carries the connection.
 fn names(stack: Stack<'_>) -> String {
-    let names: Vec<_> = stack
-        .iter()
+    let mut names: Vec<_> = stack
+        .packet()
         .map(|layer| match layer.is_connection() {
-            true => format!("{layer}*"),
-            false => layer.to_string(),
+            true => format!("{}*", layer.protocol),
+            false => layer.protocol.to_string(),
         })
         .collect();
+    if names.is_empty() {
+        names.extend(stack.connection().map(|c| format!("{}*", c.protocol())));
+    }
+    names.extend(stack.streams().map(|layer| layer.to_string()));
     names.join(" > ")
 }
 
@@ -165,20 +169,31 @@ fn a_stream_event_has_packet_layers_then_streams() {
 }
 
 #[test]
-fn layers_of_a_connection_have_it_and_a_key() {
+fn packet_layers_then_the_connection_then_streams() {
     let datas = http_request();
     let mut mola = Mola::new(mola_protocols::registry())
         .on(CONNECTION_START, |log: &mut Vec<String>, e| {
-            let tcp = e.stack().last().unwrap();
-            let key = tcp.key().unwrap();
-            log.push(format!("start {} {:?}", key.connection.0, key.streams));
+            let stack = e.stack();
+            let tcp = stack.packet().last().unwrap();
+            let id = stack.connection().unwrap().id().0;
+            log.push(format!("start {id} {}", tcp.is_connection()));
         })
         .on(http::REQUEST, |log, e| {
-            for layer in e.stack().iter() {
+            let stack = e.stack();
+            for layer in stack.packet() {
                 let port = layer.value(tcp::DST_PORT).map(|v| v.to_string());
-                let key = layer.key().map(|key| (key.connection.0, key.streams.len()));
-                let ports = layer.connection().and_then(|c| c.responder().port());
-                log.push(format!("{layer} {port:?} {key:?} {ports:?}"));
+                log.push(format!(
+                    "{} {port:?} {}",
+                    layer.protocol,
+                    layer.is_connection()
+                ));
+            }
+            let port = stack.connection().and_then(|c| c.responder().port());
+            log.push(format!("connection {port:?}"));
+            for layer in stack.streams() {
+                let key = layer.key().unwrap();
+                let layers: Vec<_> = key.layers.iter().map(|l| l.to_string()).collect();
+                log.push(format!("{layer} {} {layers:?}", key.connection.0));
             }
         })
         .build(Vec::new())
@@ -187,13 +202,13 @@ fn layers_of_a_connection_have_it_and_a_key() {
     assert_eq!(
         mola.finish(),
         [
-            "start 0 []",
-            // Below the connection: fields, no connection, no key.
-            "ipv4 None None None",
-            // The connection's layer: fields, the connection and its key.
-            "tcp Some(\"80\") Some((0, 0)) Some(80)",
-            // A stream on it: no fields, the connection, a key of its own.
-            "http None Some((0, 1)) Some(80)",
+            "start 0 true",
+            // The packet's layers, with their fields.
+            "ipv4 None false",
+            "tcp Some(\"80\") true",
+            "connection Some(80)",
+            // A stream on it, with a key.
+            "http 0 [\"http\"]",
         ]
     );
 }
@@ -216,10 +231,9 @@ fn reassembled_layers_follow_the_completing_fragment() {
     let packets = packets(&datas);
     let mut mola = Mola::new(mola_protocols::registry())
         .on(dns::QUERY, |log: &mut Vec<String>, e| {
-            for layer in e.stack().iter() {
-                let origin = &layer.layer().unwrap().origin;
-                let whole = matches!(origin, Origin::Reassembled(_));
-                log.push(format!("{layer} {whole}"));
+            for layer in e.stack().packet() {
+                let whole = matches!(layer.origin, Origin::Reassembled(_));
+                log.push(format!("{} {whole}", layer.protocol));
             }
         })
         .build(Vec::new())
@@ -271,6 +285,44 @@ fn layers_say_what_they_carry() {
             "ipv4 Some(20..".to_string() + &format!("{request})"),
             // The request goes to TCP's stream, and the packet has no more layers.
             "tcp Some(40..".to_string() + &format!("{request})"),
+        ]
+    );
+}
+
+#[test]
+fn packet_layers_have_the_labels_of_the_filter() {
+    let request = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n";
+    let mut datas = http_request();
+    let next = 2 + request.len() as u32;
+    datas.push(ipv4(6, 0x4000, &tcp(next, ACK, request)));
+    let mut mola = Mola::new(mola_protocols::registry())
+        .filter([Graph::build(|g| {
+            g.start(ipv4::IPV4).label("ip").then(tcp::TCP).label("tcp");
+        })])
+        .on(http::REQUEST, |log: &mut Vec<String>, e| {
+            let stack = e.stack();
+            for layer in stack.packet() {
+                let key = layer.key();
+                log.push(format!(
+                    "{} {:?} {}",
+                    layer.protocol,
+                    layer.label(),
+                    key.is_some()
+                ));
+            }
+            // Done with this flow up to TCP: no more of it, from the next packet on.
+            let tcp = stack.packet().find(|layer| layer.is_connection()).unwrap();
+            log.push(format!("dropped {}", tcp.drop()));
+        })
+        .build(Vec::new())
+        .unwrap();
+    let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
+    assert_eq!(
+        mola.finish(),
+        [
+            "ipv4 Some(\"ip\") true",
+            "tcp Some(\"tcp\") true",
+            "dropped true"
         ]
     );
 }

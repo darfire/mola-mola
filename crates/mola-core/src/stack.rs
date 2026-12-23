@@ -1,28 +1,32 @@
-//! The protocols that an event sits on, from the packet's first layer to streams.
+//! The protocols that an event sits on: the packet's layers, then those of streams.
 
 use std::fmt;
+use std::ops::Deref;
 
 use crate::connection::{Connection, Link};
-use crate::mola::Steps;
+use crate::events::Asks;
+use crate::mola::{Marks, Steps};
 use crate::stream_stack::{StackEntry, StreamStack};
-use crate::{ConnectionId, FieldId, Layer, Notice, ProtocolId, Value};
+use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
 
 /// The protocols that an event sits on, outermost first, up to the one whose event it
-/// is. Shown as `ethernet > ipv4 > tcp > tls > http2[5] > http`, with the number of a
-/// stream if it has one.
+/// is, in two parts:
 ///
-/// Two kinds of [layer](StackLayer) make it up:
+/// - [`packet`](Self::packet): the layers of the packet that caused the event, with
+///   their fields, up to the event's own. For an event in a stream, up to the layer
+///   that carries the [connection](Self::connection), such as TCP.
+/// - [`streams`](Self::streams): then the protocols of streams on that connection,
+///   such as TLS, HTTP/2 and HTTP. A stream that a protocol numbers is a layer of its
+///   own, after its protocol's: `http2 > http2[5]`.
 ///
-/// - Layers of the packet that caused the event, with their fields, up to the event's
-///   own. For an event in a stream, up to the layer that carries the connection, such
-///   as TCP, which also has the [connection](StackLayer::connection).
-/// - Then the protocols of streams on that connection, such as TLS, HTTP/2 and HTTP.
-///   They have no fields of their own, just the connection and a
-///   [key](StackLayer::key) that names them, for keeping more about them aside.
+/// Shown as `ethernet > ipv4 > tcp > tls > http2 > http2[5] > http`. What no packet
+/// caused, such as a connection that timed out, has no packet layers, and is shown from
+/// the connection's protocol on. Packet layers further in than the event are not looked
+/// for: [`PACKET`](crate::PACKET) has them all.
 ///
-/// What no packet caused, such as a connection that timed out, starts at the
-/// connection, without packet layers. Packet layers further in than the event are not
-/// looked for: [`PACKET`](crate::PACKET) has them all.
+/// Each layer can be told apart from others, to keep more about it aside, and the
+/// calling tap can be done with it: packet layers by the [`FlowKey`] up to them, if its
+/// filter labels them, and layers of streams by a [`LayerKey`].
 ///
 /// ```
 /// # use mola_core::*;
@@ -38,47 +42,65 @@ pub struct Stack<'a> {
     steps: Steps<'a>,
     streams: StreamStack<'a>,
     connection: Link<'a>,
-    /// Only from the connection on.
+    marks: Marks<'a>,
+    /// Only from the connection's layer on.
     from_connection: bool,
 }
 
-/// One protocol of a [`Stack`].
+/// A layer of the packet in a [`Stack`]: the [`Layer`], with its fields, and what the
+/// calling tap's filter says about it.
 #[derive(Clone)]
-pub struct StackLayer<'a> {
-    protocol: ProtocolId,
-    layer: Option<Notice<'a, Layer<'a>>>,
-    stream: Option<u64>,
-    /// For the connection's layer and those above it.
-    connection: Option<Link<'a>>,
-    /// For the connection's layer and streams: how many protocols of streams there
-    /// are up to this one.
-    depth: Option<usize>,
-    streams: StreamStack<'a>,
+pub struct PacketLayer<'a> {
+    layer: Notice<'a, Layer<'a>>,
+    /// Its step, which the labels of filters refer to.
+    tag: usize,
+    is_connection: bool,
+    stack: Stack<'a>,
 }
 
-/// Names a layer of a connection, or of a stream in it, within a run: such as
-/// stream 5 of HTTP/2 in TLS in connection 17. See [`StackLayer::key`].
+/// A layer of a stream in a [`Stack`]: a protocol, or one of the streams that it
+/// numbers.
+#[derive(Clone, Copy)]
+pub struct StreamLayer<'a> {
+    protocol: ProtocolId,
+    stream: Option<u64>,
+    /// Where its protocol is among those of streams, the connection's first.
+    at: usize,
+    /// How many layers of streams there are up to this one.
+    count: usize,
+    stack: Stack<'a>,
+}
+
+/// Names a layer of a stream within a run: such as HTTP/2 in TLS in connection 17, or
+/// its stream 5. The same for all their events, so it can key what the application
+/// keeps about them. See [`StreamLayer::key`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LayerKey {
     /// The connection.
     pub connection: ConnectionId,
-    /// The protocols of streams on it, up to the layer, with stream numbers. Empty for
-    /// the connection's own layer.
-    pub streams: Box<[StackEntry]>,
+    /// The layers of streams on it, up to this one.
+    pub layers: Box<[StackEntry]>,
 }
 
 impl<'a> Stack<'a> {
-    pub(crate) fn new(steps: Steps<'a>, streams: StreamStack<'a>, connection: Link<'a>) -> Self {
+    pub(crate) fn new(
+        steps: Steps<'a>,
+        streams: StreamStack<'a>,
+        connection: Link<'a>,
+        marks: Marks<'a>,
+    ) -> Self {
         Self {
             steps,
             streams,
             connection,
+            marks,
             from_connection: false,
         }
     }
 
-    /// Only the layers from the connection's on, such as `tcp > tls > http`. Empty if
-    /// the event is not about a connection.
+    /// Only from the connection on: its packet layer and those above, and the layers of
+    /// streams, such as `tcp > tls > http`. Empty if the event is not about a
+    /// connection.
     pub fn from_connection(&self) -> Self {
         Self {
             from_connection: true,
@@ -86,122 +108,194 @@ impl<'a> Stack<'a> {
         }
     }
 
-    /// Each layer, outermost first.
-    pub fn iter(&self) -> impl Iterator<Item = StackLayer<'a>> + use<'a> {
-        let link = self.connection;
-        let connection = link.get().map(|connection| connection.protocol());
+    /// The connection that the event is about or in, if it is tracked. Its packet layer
+    /// is among [`packet`](Self::packet)'s, if a packet of it caused the event, but not
+    /// for the events of that layer itself, which come before the connection is known.
+    pub fn connection(&self) -> Option<Connection<'a>> {
+        self.connection.get()
+    }
+
+    /// The layers of the packet, outermost first.
+    pub fn packet(&self) -> impl Iterator<Item = PacketLayer<'a>> + use<'a> {
+        let stack = *self;
+        let protocol = self.connection().map(|connection| connection.protocol());
         // The packet's layer that carries the connection.
-        let junction = connection.and_then(|protocol| {
-            let layers = self.steps.layers().enumerate();
-            let ours =
-                layers.filter(|(_, (layer, tracked))| *tracked && layer.protocol == protocol);
-            ours.map(|(at, _)| at).last()
+        let junction = protocol.and_then(|protocol| {
+            let layers = self.steps.layers();
+            let ours = layers.filter(|(_, layer, tracked)| *tracked && layer.protocol == protocol);
+            ours.map(|(tag, ..)| tag).last()
         });
-        let (streams, from_connection) = (self.streams, self.from_connection);
-        let packet = self.steps.layers().enumerate();
-        let packet =
-            packet.filter(move |(at, _)| !from_connection || junction.is_some_and(|j| *at >= j));
-        let packet = packet.map(move |(at, (layer, _))| {
-            let inside = junction.is_some_and(|j| at >= j);
-            StackLayer {
-                protocol: layer.protocol,
-                layer: Some(layer),
-                stream: None,
-                connection: inside.then_some(link),
-                depth: (junction == Some(at)).then_some(0),
-                streams,
-            }
+        let wanted = move |tag: usize| !stack.from_connection || junction.is_some_and(|j| tag >= j);
+        let layers = self.steps.layers().filter(move |(tag, ..)| wanted(*tag));
+        layers.map(move |(tag, layer, _)| PacketLayer {
+            layer,
+            tag,
+            is_connection: junction == Some(tag),
+            stack,
+        })
+    }
+
+    /// The layers of streams on the connection, outermost first.
+    pub fn streams(&self) -> impl Iterator<Item = StreamLayer<'a>> + use<'a> {
+        let stack = *self;
+        let entries = self.streams.iter().enumerate().skip(1);
+        let layers = entries.flat_map(|(at, entry)| {
+            let own = [Some(None), entry.stream.map(Some)];
+            own.into_iter()
+                .flatten()
+                .map(move |stream| (at, entry.protocol, stream))
         });
-        // The connection's own protocol is the packet's layer, if there is one.
-        let skip = usize::from(junction.is_some());
-        let known = connection.is_some();
-        let above = streams
-            .iter()
+        layers
             .enumerate()
-            .skip(skip)
-            .map(move |(depth, entry)| StackLayer {
-                protocol: entry.protocol,
-                layer: None,
-                stream: entry.stream,
-                connection: known.then_some(link),
-                depth: Some(depth),
-                streams,
-            });
-        packet.chain(above)
+            .map(move |(index, (at, protocol, stream))| StreamLayer {
+                protocol,
+                stream,
+                at,
+                count: index + 1,
+                stack,
+            })
     }
 
-    /// How many layers there are.
+    /// Each protocol as shown, with the number of the stream for a layer of one,
+    /// outermost first.
+    pub fn protocols(&self) -> impl Iterator<Item = StackEntry> + use<'a> {
+        let packet = self.packet().map(|layer| StackEntry {
+            protocol: layer.protocol,
+            stream: None,
+        });
+        // Without a packet layer, the connection's protocol starts it.
+        let has_packet = self.packet().next().is_some();
+        let connection = self.streams.iter().next().filter(|_| !has_packet);
+        let streams = self.streams().map(|layer| StackEntry {
+            protocol: layer.protocol,
+            stream: layer.stream,
+        });
+        packet.chain(connection).chain(streams)
+    }
+
+    /// How many layers there are, of both kinds.
     pub fn len(&self) -> usize {
-        self.iter().count()
+        self.protocols().count()
     }
 
-    /// Whether there are none, as for an event that no packet caused and that is not
-    /// about a connection.
+    /// Whether there are none.
     pub fn is_empty(&self) -> bool {
-        self.iter().next().is_none()
-    }
-
-    /// The innermost layer: the event's own, or the one that it is about.
-    pub fn last(&self) -> Option<StackLayer<'a>> {
-        self.iter().last()
+        self.protocols().next().is_none()
     }
 
     /// Whether this protocol is among them.
     pub fn contains(&self, protocol: ProtocolId) -> bool {
-        self.iter().any(|layer| layer.protocol == protocol)
+        self.protocols().any(|entry| entry.protocol == protocol)
+    }
+
+    /// Where the calling tap's callbacks are told who they are.
+    fn asks(&self) -> Option<&'a Asks> {
+        self.connection.asks().or(self.marks.asks())
+    }
+
+    /// The bit of the tap whose callback runs.
+    fn bit(&self) -> u64 {
+        self.asks().map_or(0, |asks| asks.current.get())
     }
 }
 
-impl<'a> StackLayer<'a> {
+impl PacketLayer<'_> {
+    /// Whether this is the layer that carries the connection, such as TCP.
+    pub fn is_connection(&self) -> bool {
+        self.is_connection
+    }
+
+    /// The label that the calling tap's filter gave this layer, if any.
+    pub fn label(&self) -> Option<&'static str> {
+        self.stack.marks.label_of(self.stack.bit(), self.tag)
+    }
+
+    /// The key of the flow up to this layer, as [`Notice::key_at`] gives it for the
+    /// layer's [label](Self::label). None without one.
+    pub fn key(&self) -> Option<FlowKey> {
+        self.stack.marks.key(self.stack.bit(), self.label()?)
+    }
+
+    /// The calling tap is done with the flow up to this layer, as [`Notice::drop_at`]
+    /// does for the layer's [label](Self::label). Returns false without one.
+    pub fn drop(&self) -> bool {
+        let (Some(asks), Some(label)) = (self.stack.asks(), self.label()) else {
+            return false;
+        };
+        let connection = self.stack.connection();
+        let streams = self.stack.streams;
+        self.stack.marks.drop_at(asks, label, (connection, streams))
+    }
+}
+
+impl<'a> Deref for PacketLayer<'a> {
+    type Target = Notice<'a, Layer<'a>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.layer
+    }
+}
+
+impl StreamLayer<'_> {
     /// The protocol.
     pub fn protocol(&self) -> ProtocolId {
         self.protocol
     }
 
-    /// The layer of the packet, with its fields, unless this is the protocol of a
-    /// stream.
-    pub fn layer(&self) -> Option<&Notice<'a, Layer<'a>>> {
-        self.layer.as_ref()
-    }
-
-    /// A field of the packet's layer; see [`Layer::value`]. None for the protocol of a
-    /// stream.
-    pub fn value(&self, id: FieldId) -> Option<Value<'_>> {
-        self.layer.as_ref()?.value(id)
-    }
-
-    /// Which of its streams this is, if the protocol numbers them, as HTTP/2 does.
+    /// The stream's number, for the layer of one of the streams that the protocol
+    /// numbers, as HTTP/2 does. None for the protocol's own layer.
     pub fn stream(&self) -> Option<u64> {
         self.stream
     }
 
-    /// The connection, for the layer that carries it and those above, if it is
-    /// tracked. Not yet for the events of the layer that a connection starts at, which
-    /// come first.
-    pub fn connection(&self) -> Option<Connection<'a>> {
-        self.connection?.get()
-    }
-
-    /// Whether this is the layer that carries the connection, such as TCP.
-    pub fn is_connection(&self) -> bool {
-        self.depth == Some(0)
-    }
-
-    /// What names this layer within the run, for the connection's and those of streams
-    /// on it. The same for all their events, so it can key what the application keeps
-    /// about them.
+    /// What names this layer within the run, if the connection is tracked.
     pub fn key(&self) -> Option<LayerKey> {
-        let depth = self.depth?;
-        let connection = self.connection?.id()?;
-        let streams = self.streams.iter().skip(1).take(depth).collect();
+        let connection = self.stack.connection.id()?;
+        let layers = self
+            .stack
+            .streams()
+            .take(self.count)
+            .map(|layer| StackEntry {
+                protocol: layer.protocol,
+                stream: layer.stream,
+            });
         Some(LayerKey {
             connection,
-            streams,
+            layers: layers.collect(),
         })
+    }
+
+    /// The calling tap is done with this layer and what is inside it, as with
+    /// [`Stream::skip`](crate::Stream::skip): for a stream, with that stream; for a
+    /// protocol, with the stream that it is in, or else with the whole
+    /// [connection](Connection::skip). Other streams and taps go on. Returns false if
+    /// the connection is not tracked.
+    pub fn skip(&self) -> bool {
+        let Some(connection) = self.stack.connection() else {
+            return false;
+        };
+        // The protocols of streams up to this one, after the connection's.
+        let entries: Vec<_> = self.stack.streams.iter().skip(1).take(self.at).collect();
+        let within = match self.stream {
+            Some(_) => Some(entries.len()),
+            // The innermost stream before this protocol.
+            None => {
+                let before = &entries[..entries.len().saturating_sub(1)];
+                before
+                    .iter()
+                    .rposition(|entry| entry.stream.is_some())
+                    .map(|at| at + 1)
+            }
+        };
+        match within {
+            Some(len) => connection.skip_within(entries[..len].into()),
+            None => connection.skip(),
+        }
+        true
     }
 }
 
-impl fmt::Display for StackLayer<'_> {
+impl fmt::Display for StreamLayer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.stream {
             Some(stream) => write!(f, "{}[{stream}]", self.protocol),
@@ -210,19 +304,25 @@ impl fmt::Display for StackLayer<'_> {
     }
 }
 
-impl fmt::Debug for StackLayer<'_> {
+impl fmt::Debug for StreamLayer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "StackLayer({self})")
+        write!(f, "StreamLayer({self})")
+    }
+}
+
+impl fmt::Debug for PacketLayer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PacketLayer({})", self.layer.protocol)
     }
 }
 
 impl fmt::Display for Stack<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, layer) in self.iter().enumerate() {
+        for (i, entry) in self.protocols().enumerate() {
             if i > 0 {
                 f.write_str(" > ")?;
             }
-            write!(f, "{layer}")?;
+            write!(f, "{entry}")?;
         }
         Ok(())
     }

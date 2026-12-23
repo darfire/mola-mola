@@ -67,9 +67,12 @@ fn place<T>(notice: &Notice<'_, T>, is_event: bool) -> String {
         Origin::Inner { direction, place } => (direction, place),
         other => panic!("not from a stream: {other:?}"),
     };
-    let made = path.iter().filter(|entry| entry.protocol() == VEIL).count();
+    let made = path
+        .streams()
+        .filter(|layer| layer.protocol() == VEIL && layer.stream().is_none())
+        .count();
     // Its own event is about the stream it reads, not about one it makes.
-    let level = made - usize::from(is_event && path.last().unwrap().protocol() == VEIL);
+    let level = made - usize::from(is_event && path.streams().last().unwrap().protocol() == VEIL);
     let inner = matches!(notice.origin, Origin::Inner { .. });
     assert_eq!(inner, level > 0);
     let side = match direction {
@@ -525,9 +528,9 @@ fn paths_have_every_protocol() {
     let inside = around(5, GET);
     let found = run(watch(new()), &[Client(&around(9, &inside))]);
     let expected = [
-        "tcp > veil[9]",
-        "tcp > veil[9] > veil[5]",
-        "tcp > veil[9] > veil[5] > http",
+        "tcp > veil > veil[9]",
+        "tcp > veil > veil[9] > veil > veil[5]",
+        "tcp > veil > veil[9] > veil > veil[5] > http",
     ];
     assert_eq!(found, expected);
 
@@ -558,7 +561,7 @@ fn paths_have_every_protocol() {
         .on(STREAM_UNRECOGNIZED, |log: &mut Log, data| {
             let path = data.stack().from_connection();
             assert!(path.contains(http::HTTP) && !path.contains(VEIL));
-            let first = path.iter().next().map(|entry| entry.protocol());
+            let first = path.protocols().next().map(|entry| entry.protocol);
             assert_eq!((path.len(), first), (2, Some(tcp::TCP)));
             note(log, path);
         });

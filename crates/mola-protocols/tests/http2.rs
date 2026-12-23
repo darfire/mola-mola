@@ -178,7 +178,7 @@ fn start<T>(event: &Notice<'_, T>) -> String {
     let (Origin::Stream { direction, .. } | Origin::Inner { direction, .. }) = event.origin else {
         panic!("not from a stream: {:?}", event.origin);
     };
-    format!("{}{}", side(direction), event.stream_id().unwrap())
+    format!("{}{}", side(direction), event.stream_id().unwrap_or(0))
 }
 
 fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
@@ -280,13 +280,13 @@ fn paths_and_fields() {
     };
     let builder = Mola::new(registry())
         .on(http2::STREAM_START, move |count: &mut usize, event| {
-            check(event, "tcp > http2[1]");
+            check(event, "tcp > http2 > http2[1]");
             assert_eq!(header(event, ":path").unwrap(), "/a");
             assert_eq!(header(event, ":authority").unwrap(), "a.example");
             *count += 1;
         })
         .on(http::REQUEST, move |count, event| {
-            check(event, "tcp > http2[1] > http");
+            check(event, "tcp > http2 > http2[1] > http");
             let head = b"GET /a HTTP/2\r\nhost: a.example\r\n\r\n";
             assert_eq!(event.bytes, head);
             assert_eq!(event.value(http::VERSION).unwrap().to_string(), "2");
@@ -295,7 +295,7 @@ fn paths_and_fields() {
             *count += 1;
         })
         .on(http::RESPONSE, move |count, event| {
-            check(event, "tcp > http2[1] > http");
+            check(event, "tcp > http2 > http2[1] > http");
             assert_eq!(event.bytes, b"HTTP/2 200\r\n\r\n");
             assert_eq!(event.value(http::VERSION).unwrap().to_string(), "2");
             *count += 1;
@@ -326,7 +326,7 @@ fn recording() -> Vec<Part> {
 
 fn collect() -> Builder<BTreeMap<u64, Seen>> {
     fn of<'s, T>(all: &'s mut BTreeMap<u64, Seen>, event: &Notice<'_, T>) -> &'s mut Seen {
-        all.entry(event.stream_id().unwrap()).or_default()
+        all.entry(event.stream_id().unwrap_or(0)).or_default()
     }
     Mola::new(registry())
         .on(http::REQUEST, |all, event| {
@@ -597,11 +597,84 @@ fn streams_are_read_as_asked() {
             })
     };
     let expected = [
-        "tcp > http2[1] > http b.example:80",
-        "tcp > http2[3] > http /not-a-tunnel",
-        "tcp > http2[1] > http /inside",
+        "tcp > http2 > http2[1] > http b.example:80",
+        "tcp > http2 > http2[3] > http /not-a-tunnel",
+        "tcp > http2 > http2[1] > http /inside",
     ];
     assert_eq!(run(builder, &parts), expected);
+}
+
+/// A CONNECT on stream 1, a request on stream 3, then one through the tunnel.
+fn tunnel_parts() -> Vec<Part> {
+    let connect = fields(&[(":method", "CONNECT"), (":authority", "b.example:80")]);
+    let mut parts = opening().to_vec();
+    let inside = b"GET /inside HTTP/1.1\r\n\r\n";
+    parts.push(client(&[
+        frame(HEADERS, END_HEADERS, 1, &connect),
+        frame(HEADERS, END_HEADERS, 3, &get("/not-a-tunnel")),
+    ]));
+    parts.push(server(&[frame(HEADERS, END_HEADERS, 1, &ok())]));
+    parts.push(client(&[frame(DATA, 0, 1, inside)]));
+    parts
+}
+
+fn tunnels() -> Builder<Log> {
+    Mola::new(registry()).on(http2::STREAM_START, |_, stream| {
+        if http::header(stream, ":method") == Some("CONNECT".into()) {
+            stream.read_as(Guess);
+        }
+    })
+}
+
+#[test]
+fn stream_layers_have_keys() {
+    let builder = || {
+        tunnels().on(http::REQUEST, |log: &mut Log, request| {
+            let keys: Vec<_> = request
+                .stack()
+                .streams()
+                .map(|layer| {
+                    let key = layer.key().unwrap();
+                    let layers: Vec<_> = key.layers.iter().map(|l| l.to_string()).collect();
+                    format!("{layer}={}", layers.join(","))
+                })
+                .collect();
+            log.push(keys.join(" "));
+        })
+    };
+    let expected = [
+        "http2=http2 http2[1]=http2,http2[1] http=http2,http2[1],http",
+        // The same HTTP/2, another stream.
+        "http2=http2 http2[3]=http2,http2[3] http=http2,http2[3],http",
+        "http2=http2 http2[1]=http2,http2[1] http=http2,http2[1],http",
+    ];
+    assert_eq!(run(builder, &tunnel_parts()), expected);
+}
+
+#[test]
+fn any_stream_layer_can_be_skipped() {
+    // At the CONNECT, the layer that skip() is called on.
+    let skipping = |which: &'static str| {
+        move || {
+            tunnels().on(http::REQUEST, move |log: &mut Log, request| {
+                let target = request.value(http::TARGET).unwrap();
+                log.push(target.to_string());
+                if target.to_string() == "b.example:80" {
+                    let stack = request.stack();
+                    let layer = stack.streams().find(|layer| layer.to_string() == which);
+                    assert!(layer.unwrap().skip());
+                }
+            })
+        }
+    };
+    let parts = tunnel_parts();
+    // Its stream: what goes through the tunnel, but not stream 3.
+    let stream = ["b.example:80", "/not-a-tunnel"];
+    assert_eq!(run(skipping("http2[1]"), &parts), stream);
+    // A protocol in a stream: the stream that it is in.
+    assert_eq!(run(skipping("http"), &parts), stream);
+    // A protocol in no stream: the whole connection.
+    assert_eq!(run(skipping("http2"), &parts), ["b.example:80"]);
 }
 
 #[test]
@@ -899,4 +972,25 @@ fn workers_skip_streams_as_one_engine_does() {
     all.sort();
     assert_eq!(all, expected);
     assert!(!all.iter().any(|line| line.contains("1 data")));
+}
+
+#[test]
+fn connection_events_are_in_no_stream() {
+    let mut parts = opening().to_vec();
+    parts.push(client(&[frame(HEADERS, LAST, 1, &get("/a"))]));
+    let builder = || {
+        let note = |log: &mut Log, e: &mut Notice<'_, ProtocolEvent<'_>>| {
+            let stack = e.stack().from_connection();
+            log.push(format!("{} {stack} {:?}", e.id.name(), e.stream_id()));
+        };
+        Mola::new(registry())
+            .on(http2::SETTINGS, note)
+            .on(http2::STREAM_START, note)
+    };
+    let expected = [
+        "settings tcp > http2 None",
+        "settings tcp > http2 None",
+        "stream_start tcp > http2 > http2[1] Some(1)",
+    ];
+    assert_eq!(run(builder, &parts), expected);
 }

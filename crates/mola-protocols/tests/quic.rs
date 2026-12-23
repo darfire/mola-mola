@@ -189,8 +189,8 @@ mod hellos {
                 let path: Vec<_> = hello
                     .stack()
                     .from_connection()
-                    .iter()
-                    .map(|p| p.protocol().name())
+                    .protocols()
+                    .map(|p| p.protocol.name())
                     .collect();
                 assert_eq!(path, ["udp", "quic", "tls"]);
                 let name = hello.value(tls::SERVER_NAME).unwrap().to_string();

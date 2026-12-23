@@ -430,6 +430,6 @@ fn http2_inside() {
     ];
     let expected = (0..).zip(paths);
     let expected =
-        expected.map(|(i, path)| format!("tcp > tls > http2[{}] > http {path}", 2 * i + 1));
+        expected.map(|(i, path)| format!("tcp > tls > http2 > http2[{}] > http {path}", 2 * i + 1));
     assert_eq!(found, expected.collect::<Vec<_>>());
 }

@@ -131,7 +131,7 @@ mod recorded {
         for event in [http::REQUEST, http::RESPONSE, http::END] {
             builder = builder.on(event, move |all, notice| {
                 let id = notice.stream_id().unwrap();
-                let path = format!("udp > quic > http3[{id}] > http");
+                let path = format!("udp > quic > http3 > http3[{id}] > http");
                 assert_eq!(notice.stack().from_connection().to_string(), path);
                 let found = all.entry((id, from_server(notice))).or_default();
                 let mut lines = headers(notice);
@@ -598,7 +598,7 @@ fn inside() {
             ));
         });
     let (log, _) = run(builder, Log::new(), PORT, &parts);
-    let message = "udp > bundle > http3[0] > grpc /a.B/C hello";
+    let message = "udp > bundle > http3 > http3[0] > grpc /a.B/C hello";
     assert_eq!(log, ["3 at 0", "7 at 3", message]);
 }
 
