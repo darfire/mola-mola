@@ -1,0 +1,207 @@
+# Mola-mola
+
+Mola-mola is a protocol analysis library in Rust: packets in, protocol events out. Think
+of the part of Wireshark behind the window: no user interface, just dissectors,
+connections, reassembled streams and events, to embed in your own program.
+
+The name stands for what it is about:
+
+- **M**inimal-**O**verhead **L**azy **A**nalysis: it does as little work as it can, and
+  only when asked.
+- **M**any **O**bservers **L**istening **A**long: several analyses watch the same traffic,
+  dissected once for all of them.
+
+It is also a fish: *Mola mola*, the
+[ocean sunfish](https://en.wikipedia.org/wiki/Ocean_sunfish), one of the heaviest bony
+fish in the world.
+
+What sets it apart:
+
+- **Lazy.** The engine parses only as much of each packet as your filters and callbacks
+  need; layers and fields are found when somebody asks for them, and events point into the
+  packet or the reassembled stream instead of copying.
+- **Many observers.** Several analyses (taps) share one engine, each with its own state,
+  filter and callbacks, while packets are read and dissected once for all of them. Once
+  every tap is done with a connection or a stream, the engine stops following it.
+- **Explicit filters.** A filter is a graph of layers from the first one on, with branches,
+  optional layers and labels, that can go on into the protocols of a connection's streams.
+- **Threads when you want them.** `Parallel` spreads packets over workers by distribution
+  keys that you choose, so that both sides of a conversation land on the same one.
+- **Bounded memory, no I/O in the core.** `unsafe` only in mola-afpacket, for its packet
+  socket and the ring it shares with the kernel.
+
+## Protocols
+
+Ethernet, VLAN, Linux cooked captures (SLL, SLL2), loopback, ARP, IPv4, IPv6 and its
+extension headers, ICMP, ICMPv6, TCP, UDP, VXLAN, DHCP, DHCPv6, DNS, TLS and X.509,
+HTTP/1.1, HTTP/2, HTTP/3, QUIC, gRPC and protobuf, WebSocket, SSH.
+
+With the `decrypt` feature, TLS and QUIC can be read with keys from the application, and
+QUIC handshakes, which need none.
+
+## Crates
+
+| Crate | What it is |
+|---|---|
+| `mola-core` | The engine: layers, fields, connections, streams, events, filters, taps and threads. No protocols by name, no I/O, no dependencies. |
+| `mola-protocols` | The built-in dissectors, and `registry()`, which registers them all. |
+| `mola-io` | pcap and pcapng readers. |
+| `mola-afpacket` | Live capture on Linux, through packet sockets. |
+| `mola-cli` | The `mola` tool and the examples. |
+
+The crates are not on crates.io yet; depend on them by path or git.
+
+## Using it
+
+Count the server names that TLS clients ask for:
+
+```rust
+use std::collections::HashMap;
+
+use mola_core::Mola;
+use mola_io::CaptureReader;
+use mola_protocols::{registry, tls};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut mola = Mola::new(registry())
+        .on(tls::CLIENT_HELLO, |names: &mut HashMap<String, u64>, hello| {
+            if let Some(name) = hello.value(tls::SERVER_NAME) {
+                *names.entry(name.to_string()).or_default() += 1;
+            }
+        })
+        .build(HashMap::new())?;
+
+    let mut reader = CaptureReader::open("capture.pcap")?;
+    while let Some(packet) = reader.next_packet()? {
+        mola.process(&packet);
+    }
+    for (name, count) in mola.finish() {
+        println!("{count:>6}  {name}");
+    }
+    Ok(())
+}
+```
+
+Only TLS client hellos are asked for, so the engine reassembles TCP streams only as far as
+the hellos need, and parses nothing else.
+
+### Filters, labels and dropping flows
+
+A filter names the layers it wants. A label names a node, so that callbacks can ask for
+its layer, its values, or the key of the flow up to there, and drop that flow:
+
+```rust
+use std::collections::HashMap;
+
+use mola_core::{FlowKey, Graph, Mola, PACKET};
+use mola_protocols::{ethernet, ipv4, registry, tcp, udp, vxlan};
+
+// TCP inside VXLAN; only the inner layers make up the flow.
+let tunnel = Graph::build(|graph| {
+    graph
+        .start(ethernet::ETHERNET).unkeyed()
+        .then(ipv4::IPV4).unkeyed()
+        .then(udp::UDP).with(udp::DST_PORT, 4789u16).unkeyed()
+        .then(vxlan::VXLAN).unkeyed()
+        .then(ethernet::ETHERNET).unkeyed()
+        .then(ipv4::IPV4)
+        .then(tcp::TCP).label("inner");
+});
+let mut mola = Mola::new(registry())
+    .filter([tunnel])
+    .on(PACKET, |seen: &mut HashMap<FlowKey, u64>, packet| {
+        let Some(key) = packet.key_at("inner") else { return };
+        let count = seen.entry(key).or_default();
+        *count += 1;
+        // The first ten packets of each inner flow are enough.
+        if *count == 10 {
+            packet.drop_at("inner");
+        }
+    })
+    .build(HashMap::new())?;
+```
+
+Both directions of a flow have the same key. A key can leave out labelled layers, as in
+`key.without("outer")` for an inner flow whatever the tunnel, or be made `one_way()`.
+
+### Several threads
+
+`Parallel` takes the keys that decide which packets go together. A stack key is read at
+fixed offsets, which is the fastest; there are also keys that walk the packet's layers, and
+custom ones:
+
+```rust
+use mola_core::{DistributionKey, Mola};
+use mola_io::ChunkReader;
+use mola_protocols::{ethernet, ipv4, ipv6, registry, tcp, tls, vlan};
+
+// Ethernet, a VLAN tag or not, IPv4 or IPv6, then TCP: both directions of a
+// connection go to the same worker. The first key that fits a packet counts.
+let keys = [ipv4::IPV4, ipv6::IPV6].map(|ip| {
+    DistributionKey::stack()
+        .start(ethernet::ETHERNET).unkeyed()
+        .maybe(vlan::VLAN).unkeyed()
+        .then(ip)
+        .then(tcp::TCP)
+        .into()
+});
+let parallel = Mola::new(registry())
+    .on(tls::CLIENT_HELLO, |hellos: &mut u64, _| *hellos += 1)
+    .parallel(4, keys)?;
+
+let mut capture = ChunkReader::open("capture.pcap")?;
+let run = parallel.run_capture(&mut capture, |_worker| 0)?;
+println!("{} client hellos", run.states.iter().sum::<u64>());
+```
+
+Packets that fit no key go to any worker.
+
+## Examples
+
+```sh
+cargo run --release --example server_names -- capture.pcap [workers]
+```
+
+| Example | What it shows |
+|---|---|
+| `server_names` | The server names that TLS clients ask for, on any TCP port, and the version the server chose. |
+| `taps` | Two analyses of one capture, each a tap with its own state and filter. |
+| `tunnels` | The hosts that talk through VXLAN tunnels, and the tunnel ends that carry them, with labels. |
+| `dns_answers` | DNS responses matched to their queries, over UDP and TCP, with how long each took. |
+| `ca_classifier` | Which certificate authority each TLS server uses. |
+| `packet_tree` | Every layer and field of each packet, and the bytes each came from. |
+| `live_names` (mola-afpacket) | The names that machines look up with DNS or ask for with TLS, live. |
+| `site_log` (mola-afpacket) | The websites that programs on this machine visit, and who vouches for each. |
+
+## The `mola` tool
+
+A thin demo and test tool over the library:
+
+```sh
+cargo run --release -p mola-cli -- capture.pcap
+cargo run --release -p mola-cli -- --json --full capture.pcap
+cargo run --release -p mola-cli -- --workers 4 capture.pcap
+cargo run --release -p mola-cli -- bench capture.pcap
+```
+
+It prints one line per packet, with each layer and the fields that identify its traffic:
+
+```text
+2  1700000000.001000000  254 of 254 bytes  ethernet(src=02:00:00:00:00:01 dst=02:00:00:00:00:02)  ipv4(src=10.0.0.2 dst=10.1.0.2)  tcp(src_port=40001 dst_port=443)
+```
+
+## Building
+
+Rust 1.85 or later. From the repository root:
+
+```sh
+cargo build --release
+cargo test --workspace --all-features
+```
+
+[ARCHITECTURE.md](ARCHITECTURE.md) describes the main structures and how they relate.
+
+## License
+
+MIT or Apache-2.0, at your option: [LICENSE-MIT](LICENSE-MIT),
+[LICENSE-APACHE](LICENSE-APACHE).
