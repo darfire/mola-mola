@@ -4,10 +4,9 @@ use std::fmt;
 use std::ops::Deref;
 
 use crate::connection::{Connection, Link};
-use crate::drops::At;
 use crate::drops::Rule;
 use crate::events::Asks;
-use crate::keys::{KeyOrigin, StreamKey, StreamPick, StreamStep};
+use crate::keys::{KeyLayerOf, KeyOrigin, KeyPlace, StreamPick, StreamStep};
 use crate::mola::{Marks, Steps};
 use crate::stream_stack::{StackEntry, StreamStack};
 use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
@@ -29,7 +28,8 @@ use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
 ///
 /// Each layer can be told apart from others, to keep more about it aside, and the
 /// calling tap can be done with it: packet layers by the [`FlowKey`] up to them, and
-/// layers of streams by a [`StreamKey`]; a [`LayerId`] names a layer of a stream. [`find_protocol`](Self::find_protocol) and
+/// layers of streams by the same kind of key, with their streams after the packet's
+/// layers; a [`LayerId`] names a layer of a stream. [`find_protocol`](Self::find_protocol) and
 /// [`find_label`](Self::find_label) find one.
 ///
 /// ```
@@ -199,6 +199,14 @@ impl<'a> Stack<'a> {
         if key.origin() != Some(KeyOrigin::Layers(bit)) || key.len() == 0 {
             return false;
         }
+        // A key of a layer of a stream: a rule for the streams of its next events.
+        if !key.streams().is_empty() {
+            let Some(rule) = Rule::of(key) else {
+                return false;
+            };
+            asks.drop_flow((bit, rule));
+            return true;
+        }
         // Skips the connection if the key's last layer is this packet's at or below it.
         let all = Self {
             from_connection: false,
@@ -351,6 +359,32 @@ impl StackLayer<'_> {
 }
 
 impl<'a> StackLayer<'a> {
+    /// Its key: see [`PacketLayer::key`] and [`StreamLayer::key`].
+    pub fn key(&self) -> Option<FlowKey> {
+        match self {
+            Self::Packet(layer) => Some(layer.key()),
+            Self::Stream(layer) => layer.key(),
+        }
+    }
+
+    /// The calling tap is done with its flow: see [`PacketLayer::drop`] and
+    /// [`StreamLayer::drop`].
+    pub fn drop(&self) -> bool {
+        match self {
+            Self::Packet(layer) => layer.drop(),
+            Self::Stream(layer) => layer.drop(),
+        }
+    }
+
+    /// The same with a changed key: see [`PacketLayer::drop_key`] and
+    /// [`StreamLayer::drop_key`].
+    pub fn drop_key(&self, key: FlowKey) -> bool {
+        match self {
+            Self::Packet(layer) => layer.drop_key(key),
+            Self::Stream(layer) => layer.drop_key(key),
+        }
+    }
+
     /// The layer of the packet, if it is one.
     pub fn as_packet(&self) -> Option<&PacketLayer<'a>> {
         match self {
@@ -364,6 +398,30 @@ impl<'a> StackLayer<'a> {
         match self {
             Self::Packet(_) => None,
             Self::Stream(layer) => Some(layer),
+        }
+    }
+}
+
+impl KeyLayerOf for PacketLayer<'_> {
+    fn place(&self) -> KeyPlace {
+        KeyPlace::Packet(self.position)
+    }
+}
+
+impl KeyLayerOf for StreamLayer<'_> {
+    fn place(&self) -> KeyPlace {
+        KeyPlace::Stream {
+            at: self.at - 1,
+            stream: self.stream.is_some(),
+        }
+    }
+}
+
+impl KeyLayerOf for StackLayer<'_> {
+    fn place(&self) -> KeyPlace {
+        match self {
+            Self::Packet(layer) => layer.place(),
+            Self::Stream(layer) => layer.place(),
         }
     }
 }
@@ -413,24 +471,20 @@ impl StreamLayer<'_> {
 
     /// The key of this layer: that of its connection's packet layers, then the protocols
     /// of streams up to it, with the numbers of their streams. None if no packet of the
-    /// connection caused the event. See [`StreamKey`].
-    pub fn key(&self) -> Option<StreamKey> {
+    /// connection caused the event. See [`FlowKey`].
+    pub fn key(&self) -> Option<FlowKey> {
         let connection = self.stack.packet().find(|layer| layer.is_connection());
-        let mut flow = connection?.key();
-        flow.one_way = false;
+        let flow = connection?.key();
         let entries = self.entries();
         let last = entries.len() - 1;
         let layers = entries.iter().enumerate().map(|(at, entry)| StreamStep {
-            protocol: entry.protocol,
+            protocol: Some(entry.protocol),
             stream: match (at == last, self.stream) {
                 (true, None) => StreamPick::Inside,
                 _ => StreamPick::Is(entry.stream),
             },
         });
-        Some(StreamKey {
-            flow,
-            layers: layers.collect(),
-        })
+        Some(flow.with_streams(layers.collect()))
     }
 
     /// The calling tap is done with this layer and what is inside it, as with
@@ -446,28 +500,31 @@ impl StreamLayer<'_> {
     }
 
     /// The same as [`drop`](Self::drop), with a key made by [`key`](Self::key) for this
-    /// layer and maybe changed since: for [any stream](StreamKey::any_stream), or with
-    /// [another flow](StreamKey::with_flow), such as one without the ports.
+    /// layer and maybe changed since: for [any stream](FlowKey::any_stream), or without a
+    /// layer, such as TCP for any ports. Streams are skipped both ways: a
+    /// [one-way](FlowKey::one_way) key is taken for both.
     ///
     /// Returns false if the key is not of this layer, for the calling tap.
-    pub fn drop_key(&self, key: StreamKey) -> bool {
+    pub fn drop_key(&self, key: FlowKey) -> bool {
         let Some(asks) = self.stack.asks() else {
             return false;
         };
         let bit = asks.current.get();
         let entries = self.entries();
-        let fits = key.layers.len() == entries.len()
-            && (key.layers.iter().zip(&entries))
-                .all(|(step, entry)| step.protocol == entry.protocol)
-            && key
-                .layers
+        let steps = key.streams();
+        let fits = steps.len() == entries.len()
+            && (steps.iter().zip(&entries))
+                .all(|(step, entry)| step.protocol.is_none_or(|of| of == entry.protocol))
+            && steps
                 .last()
                 .is_some_and(|step| (step.stream == StreamPick::Inside) == self.stream.is_none());
-        if !fits || key.flow.origin() != Some(KeyOrigin::Layers(bit)) {
+        if !fits || key.origin() != Some(KeyOrigin::Layers(bit)) {
             return false;
         }
-        let at = At::Streams(bit, key.flow.protocols(), key.layers);
-        asks.drop_flow((bit, Rule { at, key: key.flow }));
+        let Some(rule) = Rule::of(key) else {
+            return false;
+        };
+        asks.drop_flow((bit, rule));
         self.skip()
     }
 

@@ -97,16 +97,20 @@ impl<'a> Key<'a> {
     }
 }
 
-/// Whose traffic a packet is, up to one of its layers: the [keys](crate::PacketDissector::keys)
-/// of its layers up to there, outermost first, such as the MAC addresses, the outer IP
-/// addresses, the VXLAN VNI, the inner IP addresses and the ports.
+/// Whose traffic something is, up to one of its layers: the [keys](crate::PacketDissector::keys)
+/// of the packet's layers up to there, outermost first, such as the MAC addresses, the
+/// outer IP addresses, the VXLAN VNI, the inner IP addresses and the ports; then, for a
+/// layer of a stream, the protocols of the streams on the connection up to it, with the
+/// numbers of their streams, such as `tls > http2 > http2[3]`.
 ///
 /// There are two kinds, which can be dropped with [`Notice::drop`](crate::Notice::drop):
 ///
-/// - Of a layer of the [stack](crate::Stack), from
-///   [`PacketLayer::key`](crate::PacketLayer::key): the protocols of the packet's layers
-///   up to it, and their keys. A rule made of it is checked at the layer in the same place
-///   of later packets, with the same protocols before it.
+/// - Of a layer of the [stack](crate::Stack), from [`PacketLayer::key`](crate::PacketLayer::key)
+///   or [`StreamLayer::key`](crate::StreamLayer::key): the protocols of the layers up
+///   to it, and their keys. A rule made of it for a packet layer is checked at the layer
+///   in the same place of later packets, with the same protocols before it. One for a
+///   layer of a stream skips each stream of the same key, on any connection, at its next
+///   event.
 /// - Of a label of the calling tap's filter, from
 ///   [`Notice::key_at`](crate::Notice::key_at): the layers on the way of the filter to the
 ///   labelled node. A rule made of it is checked where later packets reach that node,
@@ -137,9 +141,13 @@ pub struct FlowKey {
     /// Each layer, outermost first.
     layers: Vec<KeyLayer>,
     /// For showing it: each value.
-    shown: Vec<(FieldId, Value<'static>)>,
+    shown: Vec<(FieldId, Range<u32>)>,
+    /// The bytes of the shown values, which are decoded when the key is shown.
+    raw: Vec<u8>,
     pub(crate) one_way: bool,
     origin: Option<KeyOrigin>,
+    /// The layers of streams after the packet's, for a key of a layer of a stream.
+    streams: Vec<StreamStep>,
     /// For a key of a label: what was left out since, in order, as rules made of it leave
     /// it out of the keys of other packets.
     left_out: Vec<LeftOut>,
@@ -243,8 +251,8 @@ impl FlowKey {
             for (a, b) in layer.pairs {
                 let find = |id: FieldId| shown.iter().position(|(of, _)| *of == id);
                 if let (Some(a), Some(b)) = (find(*a), find(*b)) {
-                    let value = shown[a].1.clone();
-                    shown[a].1 = std::mem::replace(&mut shown[b].1, value);
+                    let range = shown[a].1.clone();
+                    shown[a].1 = std::mem::replace(&mut shown[b].1, range);
                 }
             }
         }
@@ -265,10 +273,21 @@ impl FlowKey {
         self.leave_out(at, LeftOut::Label(label))
     }
 
-    /// The same key without the innermost layer of this protocol that it still has.
-    /// For a key of a label, it is noted as for [`without_label`](Self::without_label).
+    /// The same key without the innermost layer of this protocol that it still has: of
+    /// a stream, any protocol and any stream can then be in its place. For a key of a
+    /// label, it is noted as for [`without_label`](Self::without_label).
     #[must_use]
     pub fn without_protocol(&self, protocol: ProtocolId) -> Self {
+        let of_stream = |step: &StreamStep| step.protocol == Some(protocol);
+        if let Some(at) = self.streams.iter().rposition(of_stream) {
+            let mut key = self.clone();
+            let step = &mut key.streams[at];
+            step.protocol = None;
+            if step.stream != StreamPick::Inside {
+                step.stream = StreamPick::Any;
+            }
+            return key;
+        }
         let of = |layer: &KeyLayer| !layer.removed && layer.protocol == Some(protocol);
         let at = self.layers.iter().rposition(of);
         self.leave_out(at, LeftOut::Protocol(protocol))
@@ -300,6 +319,20 @@ impl FlowKey {
     /// those of `from`'s innermost layer of it.
     #[must_use]
     pub fn replace_at_protocol(&self, protocol: ProtocolId, from: &FlowKey) -> Self {
+        let of_stream = |step: &StreamStep| step.protocol == Some(protocol);
+        if let Some(at) = self.streams.iter().rposition(of_stream) {
+            let mut key = self.clone();
+            let theirs = from.streams.iter().rfind(|step| of_stream(step));
+            match (theirs, key.streams[at].stream) {
+                (Some(theirs), mine)
+                    if (mine == StreamPick::Inside) == (theirs.stream == StreamPick::Inside) =>
+                {
+                    key.streams[at].stream = theirs.stream;
+                }
+                _ => {}
+            }
+            return key;
+        }
         let find = |key: &FlowKey| {
             let of = |layer: &KeyLayer| !layer.removed && layer.protocol == Some(protocol);
             key.layers.iter().rposition(of)
@@ -334,6 +367,7 @@ impl FlowKey {
             one_way: self.one_way,
             origin: self.origin,
             left_out: self.left_out.clone(),
+            streams: self.streams.clone(),
             ..FlowKey::default()
         };
         for (index, layer) in self.layers.iter().enumerate() {
@@ -352,8 +386,9 @@ impl FlowKey {
             };
             let (part, starts) = (of.layers[at], of.starts(at));
             key.bytes.extend(&of.bytes[starts.0..part.ends.0]);
-            key.shown
-                .extend_from_slice(&of.shown[starts.1..part.ends.1]);
+            for (id, range) in &of.shown[starts.1..part.ends.1] {
+                key.show(*id, &of.raw[range.start as usize..range.end as usize]);
+            }
             key.layers.push(KeyLayer {
                 ends: (key.bytes.len(), key.shown.len()),
                 swapped: part.swapped,
@@ -401,6 +436,118 @@ impl FlowKey {
         key
     }
 
+    /// The same key without this layer of the stack: any keys there, for a packet layer;
+    /// any stream there, for the layer of a stream that a protocol numbers; any
+    /// protocol and any stream there, for the layer of a protocol of a stream. Unlike
+    /// [`without_protocol`](Self::without_protocol), it can name an outer layer of a
+    /// protocol that is there twice, such as the outer IP of a tunnel.
+    ///
+    /// Changes nothing if the key is of a label, or does not have that layer.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(notice: &Notice<'_, ()>, udp: ProtocolId) -> Option<()> {
+    /// // This inner flow of an IP-in-IP tunnel, whatever the outer addresses.
+    /// let stack = notice.stack();
+    /// let outer = stack.packet().nth(0)?;
+    /// let StackLayer::Packet(layer) = stack.find_protocol(udp)? else {
+    ///     return None;
+    /// };
+    /// layer.drop_key(layer.key().without_layer(&outer));
+    /// # Some(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn without_layer(&self, layer: &impl KeyLayerOf) -> Self {
+        if !matches!(self.origin, Some(KeyOrigin::Layers(_))) {
+            return self.clone();
+        }
+        match layer.place() {
+            KeyPlace::Packet(at) => match self.layers.get(at) {
+                Some(of) if !of.removed => self.rebuilt(|index, _| match index == at {
+                    true => Change::Remove,
+                    false => Change::Keep,
+                }),
+                _ => self.clone(),
+            },
+            KeyPlace::Stream { at, stream } => {
+                let mut key = self.clone();
+                if let Some(step) = key.streams.get_mut(at) {
+                    if !stream {
+                        step.protocol = None;
+                    }
+                    if step.stream != StreamPick::Inside
+                        && (!stream || step.stream != StreamPick::Is(None))
+                    {
+                        step.stream = StreamPick::Any;
+                    }
+                }
+                key
+            }
+        }
+    }
+
+    /// The same key, with the keys of this layer of the stack replaced by those of the
+    /// same layer of `from`, if both have it with the same protocol: of a packet layer,
+    /// its key fields; of the layer of a stream, its number.
+    ///
+    /// Changes nothing if either key is of a label, or does not have that layer.
+    #[must_use]
+    pub fn replace_layer(&self, layer: &impl KeyLayerOf, from: &FlowKey) -> Self {
+        let layers = |key: &FlowKey| matches!(key.origin, Some(KeyOrigin::Layers(_)));
+        if !layers(self) || !layers(from) {
+            return self.clone();
+        }
+        match layer.place() {
+            KeyPlace::Packet(at) => match (self.layers.get(at), from.layers.get(at)) {
+                (Some(_), Some(_)) => self.replace((Some(at), Some(at)), from),
+                _ => self.clone(),
+            },
+            KeyPlace::Stream { at, .. } => {
+                let mut key = self.clone();
+                if let (Some(mine), Some(theirs)) = (key.streams.get_mut(at), from.streams.get(at))
+                {
+                    let inside = |step: &StreamStep| step.stream == StreamPick::Inside;
+                    if mine.protocol == theirs.protocol && inside(mine) == inside(theirs) {
+                        mine.stream = theirs.stream;
+                    }
+                }
+                key
+            }
+        }
+    }
+
+    /// The same for any stream of the protocols that number them, such as any HTTP/2
+    /// stream of a connection rather than stream 5.
+    #[must_use]
+    pub fn any_stream(mut self) -> Self {
+        for step in &mut self.streams {
+            if let StreamPick::Is(Some(_)) = step.stream {
+                step.stream = StreamPick::Any;
+            }
+        }
+        self
+    }
+
+    /// Its layers of streams.
+    pub(crate) fn streams(&self) -> &[StreamStep] {
+        &self.streams
+    }
+
+    /// The same, with these layers of streams.
+    pub(crate) fn with_streams(mut self, streams: Vec<StreamStep>) -> Self {
+        self.streams = streams;
+        self
+    }
+
+    /// Its packet layers alone, for both directions.
+    pub(crate) fn packet_part(&self) -> Self {
+        let mut key = self.clone();
+        key.streams.clear();
+        key.one_way = false;
+        key
+    }
+
     /// How many layers it was made of, including those left out.
     pub(crate) fn len(&self) -> usize {
         self.layers.len()
@@ -424,6 +571,13 @@ impl FlowKey {
         keyed.take(64).enumerate().fold(0, |swaps, (at, layer)| {
             swaps | u64::from(layer.swapped) << at
         })
+    }
+
+    /// Keeps the bytes of a value to show.
+    fn show(&mut self, id: FieldId, bytes: &[u8]) {
+        let start = self.raw.len() as u32;
+        self.raw.extend(bytes);
+        self.shown.push((id, start..self.raw.len() as u32));
     }
 
     /// Adds a layer that has a label but no part in the key, so that the label can still
@@ -470,8 +624,9 @@ impl FlowKey {
             self.bytes.extend((key.bytes().len() as u16).to_le_bytes());
             self.bytes.extend(key.bytes());
         }
-        self.shown
-            .extend(keys.iter().map(|key| (key.id, key.value().into_owned())));
+        for key in keys {
+            self.show(key.id, key.bytes());
+        }
         self.layers.push(KeyLayer {
             protocol: Some(protocol),
             label,
@@ -488,6 +643,7 @@ impl PartialEq for FlowKey {
         self.bytes == other.bytes
             && self.one_way == other.one_way
             && (!self.one_way || self.swaps() == other.swaps())
+            && self.streams == other.streams
     }
 }
 
@@ -499,6 +655,7 @@ impl Hash for FlowKey {
         if self.one_way {
             self.swaps().hash(state);
         }
+        self.streams.hash(state);
     }
 }
 
@@ -513,9 +670,21 @@ impl std::fmt::Debug for FlowKey {
                 };
                 continue;
             }
-            for (id, value) in &self.shown[self.starts(index).1..layer.ends.1] {
+            for (id, range) in &self.shown[self.starts(index).1..layer.ends.1] {
+                let bytes = &self.raw[range.start as usize..range.end as usize];
+                let value = id.decoder()(bytes, 0..bytes.len());
                 list.entry(&format_args!("{id}={value}"));
             }
+        }
+        for step in &self.streams {
+            let protocol = step.protocol.map_or("any".to_string(), |p| p.to_string());
+            match step.stream {
+                StreamPick::Is(Some(stream)) => list.entry(&format_args!("{protocol}[{stream}]")),
+                StreamPick::Any => list.entry(&format_args!("{protocol}[*]")),
+                StreamPick::Is(None) | StreamPick::Inside => {
+                    list.entry(&format_args!("{protocol}"))
+                }
+            };
         }
         if self.one_way {
             list.entry(&format_args!("one way"));
@@ -524,22 +693,29 @@ impl std::fmt::Debug for FlowKey {
     }
 }
 
-/// Whose traffic a layer of a stream is: the [`FlowKey`] of its connection's packet
-/// layers, then the protocols of the streams on that connection up to it, with the
-/// numbers of their streams. From [`StreamLayer::key`](crate::StreamLayer::key), to drop
-/// with [`StreamLayer::drop_key`](crate::StreamLayer::drop_key).
-///
-/// Its flow is always for both directions, as streams are.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct StreamKey {
-    pub(crate) flow: FlowKey,
-    pub(crate) layers: Box<[StreamStep]>,
+/// A layer of a [stack](crate::Stack) that [`FlowKey::without_layer`] and
+/// [`FlowKey::replace_layer`] can name: a [`PacketLayer`](crate::PacketLayer), a
+/// [`StreamLayer`](crate::StreamLayer) or a [`StackLayer`](crate::StackLayer).
+pub trait KeyLayerOf {
+    #[doc(hidden)]
+    fn place(&self) -> KeyPlace;
 }
 
-/// A protocol of a stream in a [`StreamKey`], and which of its streams.
+/// Where a layer is in a key of a stack layer.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub enum KeyPlace {
+    /// The packet layer with this many before it.
+    Packet(usize),
+    /// The protocol of a stream with this many before it, or one of its streams.
+    Stream { at: usize, stream: bool },
+}
+
+/// A layer of a stream in a [`FlowKey`]: its protocol, `None` for any, and which of its
+/// streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct StreamStep {
-    pub protocol: ProtocolId,
+    pub protocol: Option<ProtocolId>,
     pub stream: StreamPick,
 }
 
@@ -561,49 +737,6 @@ impl StreamPick {
             Self::Is(_) => Self::Is(None),
             other => other,
         }
-    }
-}
-
-impl StreamKey {
-    /// The key of its connection's packet layers.
-    pub fn flow(&self) -> &FlowKey {
-        &self.flow
-    }
-
-    /// The same, with this key of packet layers instead, such as one that leaves out the
-    /// ports, or of the IP layer alone: then it stands for any connection whose packet
-    /// layers start the same way. Made for both directions.
-    #[must_use]
-    pub fn with_flow(self, flow: FlowKey) -> Self {
-        let mut flow = flow;
-        flow.one_way = false;
-        Self { flow, ..self }
-    }
-
-    /// The same for any stream of the protocols that number them, such as any HTTP/2
-    /// stream of a connection rather than stream 5.
-    #[must_use]
-    pub fn any_stream(mut self) -> Self {
-        for step in &mut self.layers {
-            if let StreamPick::Is(Some(_)) = step.stream {
-                step.stream = StreamPick::Any;
-            }
-        }
-        self
-    }
-}
-
-impl std::fmt::Debug for StreamKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self.flow)?;
-        for step in &self.layers {
-            match step.stream {
-                StreamPick::Is(Some(stream)) => write!(f, " > {}[{stream}]", step.protocol)?,
-                StreamPick::Any => write!(f, " > {}[*]", step.protocol)?,
-                StreamPick::Is(None) | StreamPick::Inside => write!(f, " > {}", step.protocol)?,
-            }
-        }
-        Ok(())
     }
 }
 

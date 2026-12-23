@@ -2291,7 +2291,8 @@ fn check_streams(
         };
         let fits = (protocols.iter().zip(&layers))
             .all(|(of, tag)| of.is_none_or(|of| Some(of) == protocol(*tag)))
-            && (kinds.iter().zip(&entries)).all(|(kind, entry)| kind.protocol == entry.protocol);
+            && (kinds.iter().zip(&entries))
+                .all(|(kind, entry)| kind.protocol.is_none_or(|of| of == entry.protocol));
         if !fits {
             continue;
         }

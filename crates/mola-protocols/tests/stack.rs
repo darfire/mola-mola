@@ -490,3 +490,50 @@ fn layers_are_found_by_protocol_and_label() {
         ["packet tcp", "stream http", "none", "packet ipv4", "none"]
     );
 }
+
+/// A query from A:`port` to B:53, in IP-in-IP from `outer` to B.
+fn tunneled_query(outer: [u8; 4], port: u16) -> Vec<u8> {
+    let mut packet = ipv4(4, 0, &query_between(A, B, (port, 53)));
+    packet[12..16].copy_from_slice(&outer);
+    packet
+}
+
+#[test]
+fn layers_of_keys_are_named_by_the_stack() {
+    let datas = [
+        tunneled_query(A, 5000),
+        tunneled_query(C, 5000),
+        tunneled_query(A, 5001),
+    ];
+    let mut mola = Mola::new(mola_protocols::registry())
+        .on(dns::QUERY, |seen: &mut Seen, e| {
+            seen.0.push(e.packet.to_string());
+            let stack = e.stack();
+            let outer = stack.packet().next().unwrap();
+            let udp = layer(e, udp::UDP);
+            let Some(first) = &seen.1 else {
+                // This inner flow through any tunnel; not the inner addresses instead.
+                let key = udp.key();
+                let shown = |key: FlowKey| format!("{key:?}");
+                let ports = "src_port=5000, dst_port=53]";
+                let inner = "src=10.0.0.1, dst=10.0.0.2";
+                assert_eq!(
+                    shown(key.without_layer(&outer)),
+                    format!("[any ipv4, {inner}, {ports}")
+                );
+                // By protocol, the innermost goes.
+                let by_protocol = shown(key.without_protocol(ipv4::IPV4));
+                assert_eq!(by_protocol, format!("[{inner}, any ipv4, {ports}"));
+                assert!(udp.drop_key(key.without_layer(&outer)));
+                seen.1 = Some(key);
+                return;
+            };
+            // The first's outer addresses make this one the same.
+            let same = udp.key().replace_layer(&outer, first) == *first;
+            seen.0.push(format!("same {same}"));
+        })
+        .build((Vec::new(), None))
+        .unwrap();
+    let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
+    assert_eq!(mola.finish().0, ["1", "3", "same false"]);
+}

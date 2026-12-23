@@ -29,10 +29,19 @@ pub(crate) enum At {
 }
 
 impl Rule {
-    /// The rule for this key: at its label, or at its layers.
+    /// The rule for this key: at its label, at its layers, or in streams if it ends with
+    /// a layer of a stream.
     pub fn of(key: FlowKey) -> Option<Self> {
         let at = match key.origin()? {
             crate::keys::KeyOrigin::Label(graph, label) => At::Label(graph, label),
+            crate::keys::KeyOrigin::Layers(bit) if !key.streams().is_empty() => {
+                let steps = key.streams().into();
+                let key = key.packet_part();
+                return Some(Self {
+                    at: At::Streams(bit, key.protocols(), steps),
+                    key,
+                });
+            }
             crate::keys::KeyOrigin::Layers(bit) => At::Layers(bit, key.protocols()),
         };
         Some(Self { at, key })

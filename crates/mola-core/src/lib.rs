@@ -67,7 +67,7 @@ pub use events::{
 };
 pub use graph::{Graph, NodeId, NodeMut, Test};
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
-pub use keys::{FlowKey, Keys, StreamKey};
+pub use keys::{FlowKey, KeyLayerOf, KeyPlace, Keys};
 pub use mola::{Builder, MAX_LAYERS, Mola, PacketEvent, PacketLayers};
 pub use packet::{Checksums, LinkType, Packet, Timestamp};
 pub use panics::Panicked;
