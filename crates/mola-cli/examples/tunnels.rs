@@ -95,7 +95,10 @@ fn counter() -> Result<Mola<Pairs>, BuildError> {
                 // and through any tunnel: whatever the routers and the tunnel ends.
                 if *count == ENOUGH {
                     if let Some(key) = packet.key_at(label) {
-                        let key = key.without("link").without("outer4").without("outer6");
+                        let key = key
+                            .without_label("link")
+                            .without_label("outer4")
+                            .without_label("outer6");
                         packet.drop(key);
                     }
                 }

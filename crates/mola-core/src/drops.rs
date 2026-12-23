@@ -1,20 +1,39 @@
-//! What taps dropped: flows, by the key at a label of their filter.
+//! What taps dropped: flows, by the key at a label of their filter, or at a layer.
 
 use std::collections::HashMap;
 
 use crate::keys::Shape;
-use crate::{FlowKey, Timestamp};
+use crate::{FlowKey, ProtocolId, Timestamp};
 
 /// How often idle rules are looked for, in capture time.
 const CHECK_EVERY: i64 = 1_000_000_000;
 
-/// A flow that a tap dropped: a label of one of its filter's graphs, and the key there.
+/// A flow that a tap dropped: where it is checked, and the key there.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Rule {
-    /// Which graph, among the plan's; it is of one tap.
-    pub graph: usize,
-    pub label: &'static str,
+    pub at: At,
     pub key: FlowKey,
+}
+
+/// Where a rule is checked.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum At {
+    /// A label of one of the plan's graphs, which is of one tap.
+    Label(usize, &'static str),
+    /// For the tap with this bit, the last of these layers of a packet: their
+    /// protocols, or `None` for any.
+    Layers(u64, Box<[Option<ProtocolId>]>),
+}
+
+impl Rule {
+    /// The rule for this key: at its label, or at its layers.
+    pub fn of(key: FlowKey) -> Option<Self> {
+        let at = match key.origin()? {
+            crate::keys::KeyOrigin::Label(graph, label) => At::Label(graph, label),
+            crate::keys::KeyOrigin::Layers(bit) => At::Layers(bit, key.protocols()),
+        };
+        Some(Self { at, key })
+    }
 }
 
 /// The rules of one worker.
@@ -25,11 +44,18 @@ pub(crate) struct Drops {
     /// How many rules each graph and label has, by the shape of their keys, to know
     /// where to look.
     labels: Vec<(Place, usize)>,
+    /// How many rules there are at each place in the layers, by whether their keys are
+    /// for one direction.
+    layers: Vec<(LayersPlace, usize)>,
     limit: usize,
     idle: i64,
     next_check: i64,
     pub stats: DropCounts,
 }
+
+/// A tap's bit, the protocols of the layers up to one, `None` for any, and whether keys
+/// there are for one direction.
+pub(crate) type LayersPlace = (u64, Box<[Option<ProtocolId>]>, bool);
 
 /// A graph, a label, and the shape of keys there.
 type Place = (usize, &'static str, Shape);
@@ -47,6 +73,7 @@ impl Drops {
         Self {
             rules: HashMap::new(),
             labels: Vec::new(),
+            layers: Vec::new(),
             limit,
             idle: i64::try_from(idle.as_nanos()).unwrap_or(i64::MAX),
             next_check: i64::MIN,
@@ -69,6 +96,25 @@ impl Drops {
             .any(|((g, l, _), _)| *g == graph && *l == label)
     }
 
+    /// Whether there are rules at layers, of the taps `bits`.
+    pub fn has_layers(&self, bits: u64) -> bool {
+        self.layers.iter().any(|((bit, ..), _)| bits & bit != 0)
+    }
+
+    /// The places of rules at layers whose last layer is the `len`th, of the taps `bits`,
+    /// with whether their keys are for one direction.
+    pub fn layers_at(
+        &self,
+        len: usize,
+        bits: u64,
+    ) -> impl Iterator<Item = (u64, &[Option<ProtocolId>], bool)> {
+        let places = self
+            .layers
+            .iter()
+            .map(|((bit, protocols, one_way), _)| (*bit, &protocols[..], *one_way));
+        places.filter(move |(bit, protocols, _)| bits & bit != 0 && protocols.len() == len)
+    }
+
     /// Whether a rule drops a packet with this full key at this label of this graph,
     /// whatever the rule leaves out of it.
     pub fn hit_any(
@@ -83,7 +129,13 @@ impl Drops {
                 continue;
             }
             let key = shape.apply(key);
-            if self.hit(&Rule { graph, label, key }, now) {
+            if self.hit(
+                &Rule {
+                    at: At::Label(graph, label),
+                    key,
+                },
+                now,
+            ) {
                 return true;
             }
         }
@@ -107,10 +159,15 @@ impl Drops {
                 self.stats.evicted += 1;
             }
         }
-        let at = (rule.graph, rule.label, rule.key.shape());
-        match self.labels.iter_mut().find(|(of, _)| *of == at) {
-            Some((_, count)) => *count += 1,
-            None => self.labels.push((at, 1)),
+        match &rule.at {
+            At::Label(graph, label) => {
+                let at = (*graph, *label, rule.key.shape());
+                count(&mut self.labels, at);
+            }
+            At::Layers(bit, protocols) => {
+                let at = (*bit, protocols.clone(), rule.key.is_one_way());
+                count(&mut self.layers, at);
+            }
         }
         self.rules.insert(rule, now);
     }
@@ -119,11 +176,13 @@ impl Drops {
         if self.rules.remove(rule).is_none() {
             return;
         }
-        let at = (rule.graph, rule.label, rule.key.shape());
-        if let Some(index) = self.labels.iter().position(|(of, _)| *of == at) {
-            self.labels[index].1 -= 1;
-            if self.labels[index].1 == 0 {
-                self.labels.swap_remove(index);
+        match &rule.at {
+            At::Label(graph, label) => {
+                uncount(&mut self.labels, &(*graph, *label, rule.key.shape()));
+            }
+            At::Layers(bit, protocols) => {
+                let at = (*bit, protocols.clone(), rule.key.is_one_way());
+                uncount(&mut self.layers, &at);
             }
         }
     }
@@ -163,6 +222,24 @@ impl Drops {
     }
 }
 
+/// One more rule at this place.
+fn count<P: PartialEq>(places: &mut Vec<(P, usize)>, at: P) {
+    match places.iter_mut().find(|(of, _)| *of == at) {
+        Some((_, count)) => *count += 1,
+        None => places.push((at, 1)),
+    }
+}
+
+/// One rule less at this place.
+fn uncount<P: PartialEq>(places: &mut Vec<(P, usize)>, at: &P) {
+    if let Some(index) = places.iter().position(|(of, _)| of == at) {
+        places[index].1 -= 1;
+        if places[index].1 == 0 {
+            places.swap_remove(index);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,8 +247,7 @@ mod tests {
 
     fn rule(label: &'static str) -> Rule {
         Rule {
-            graph: 0,
-            label,
+            at: At::Label(0, label),
             key: FlowKey::default(),
         }
     }

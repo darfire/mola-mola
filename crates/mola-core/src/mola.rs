@@ -10,14 +10,14 @@ use crate::StackEntry;
 use crate::capture::{Pulled, pull};
 use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
-use crate::drops::{Drops, Rule};
+use crate::drops::{At, Drops, LayersPlace, Rule};
 use crate::event::FieldSource;
 use crate::events::{
     Asking, Asks, Callback, Callbacks, ConnectionStart, ProtocolEvent, Slot, States, bit,
 };
 use crate::graph::{Matching, OnPath};
-use crate::keys::FlowKey;
 use crate::keys::Key;
+use crate::keys::{FlowKey, KeyOrigin};
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
 use crate::panics;
@@ -1284,9 +1284,59 @@ impl<S> Walk<'_, S> {
 
     /// Notes a step, and passes it on if the packet passed the filter.
     fn note(&mut self, step: Step, buffer: &Buffer<'_>, keys: &Keys<'_>) {
+        let layer = matches!(step, Step::Layer { .. });
         self.live.steps.push(step);
+        if layer && !self.live.drops.is_empty() {
+            self.check_layers(keys);
+        }
         if self.matched {
             self.report(buffer, keys);
+        }
+    }
+
+    /// The taps that dropped the flow up to the layer just noted get nothing more of the
+    /// packet, from that layer on.
+    fn check_layers(&mut self, keys: &Keys<'_>) {
+        let bits = (self.accepted | self.pending) & !self.skipped;
+        let live = &mut *self.live;
+        if !live.drops.has_layers(bits) {
+            return;
+        }
+        let entries = self.setup.registry.entries();
+        let protocols: Vec<ProtocolId> = live
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Layer { place, .. } => Some(entries[place.entry].protocol),
+                Step::Undissected { .. } => None,
+            })
+            .collect();
+        let fits = |of: &[Option<ProtocolId>]| {
+            let mut pairs = of.iter().zip(&protocols);
+            pairs.all(|(rule, packet)| rule.is_none_or(|rule| rule == *packet))
+        };
+        let places: Vec<LayersPlace> = live
+            .drops
+            .layers_at(protocols.len(), bits)
+            .filter(|(_, of, _)| fits(of))
+            .map(|(bit, of, one_way)| (bit, of.into(), one_way))
+            .collect();
+        if places.is_empty() {
+            return;
+        }
+        let full = layers_key(&live.steps, &keys.0, entries, |_| None);
+        for (bit, of, one_way) in places {
+            if self.skipped & bit != 0 {
+                continue;
+            }
+            let key = full.shaped_as(&of, one_way);
+            let rule = Rule {
+                at: At::Layers(bit, of),
+                key,
+            };
+            if live.drops.hit(&rule, self.packet.timestamp) {
+                self.skipped |= bit;
+            }
         }
     }
 
@@ -1412,7 +1462,13 @@ impl<S> Walk<'_, S> {
         if !callbacks.is_empty() {
             let marks = (&live.marks[..], &live.steps[..], &live.tracker);
             let marks = MarksOf::new(marks, (buffer, keys), self.setup);
-            let steps = StepsOf::new(&live.steps[..index], buffer, self.setup, self.packet);
+            let steps = StepsOf::new(
+                &live.steps[..index],
+                (buffer, keys),
+                self.setup,
+                self.packet,
+            );
+            let steps = steps.asking(&live.tracker);
             let mut notice = Notice {
                 packet: self.packet.number,
                 timestamp: self.packet.timestamp,
@@ -1446,12 +1502,14 @@ impl<S> Walk<'_, S> {
         };
         let entry = &setup.registry.entries()[place.entry];
         let wanted = &setup.layer_callbacks[place.entry];
-        let steps = StepsOf::new(&live.steps[..=index], buffer, setup, self.packet);
+        // Where callbacks are told who they are is added where the tracker is not busy.
+        let steps = StepsOf::new(&live.steps[..=index], (buffer, keys), setup, self.packet);
         if !wanted.is_empty() {
             let mut notice = layer(entry, buffer, *place, *error, self.packet);
             let marks = (&live.marks[..], &live.steps[..], &live.tracker);
             let marks = MarksOf::new(marks, (buffer, keys), setup);
             notice.marks = Marks(marks.as_ref());
+            let steps = steps.asking(&live.tracker);
             notice.steps = Steps(Some(&steps));
             // Its own connection, if it is to have one, is not known yet.
             if track.is_none() {
@@ -1499,6 +1557,7 @@ impl<S> Walk<'_, S> {
         live.state.active = inside;
         let marks = (&live.marks[..], &live.steps[..], &live.tracker);
         let marks = MarksOf::new(marks, (buffer, keys), setup);
+        let steps = steps.asking(&live.tracker);
         for (id, range) in &live.events[events.clone()] {
             let Notice {
                 packet,
@@ -1775,18 +1834,48 @@ impl fmt::Debug for Steps<'_> {
     }
 }
 
+/// The key of these steps' layers, each with the label that `label` gives its step.
+fn layers_key(
+    steps: &[Step],
+    keys: &[Key<'_>],
+    entries: &[Entry],
+    label: impl Fn(usize) -> Option<&'static str>,
+) -> FlowKey {
+    let mut key = FlowKey::default();
+    for (at, step) in steps.iter().enumerate() {
+        if let Step::Layer {
+            place, keys: own, ..
+        } = step
+        {
+            let entry = &entries[place.entry];
+            key.push(
+                label(at),
+                entry.protocol,
+                &keys[own.clone()],
+                entry.endpoints,
+            );
+        }
+    }
+    key
+}
+
 /// Kept by whoever makes the events, which point to it, so that those stay small.
+#[derive(Clone, Copy)]
 struct StepsOf<'a> {
     steps: &'a [Step],
     buffer: &'a Buffer<'a>,
+    keys: &'a [Key<'a>],
     entries: &'a [Entry],
     packet: &'a Packet<'a>,
+    /// Where callbacks are told who they are, unless their event has a connection,
+    /// which knows.
+    asks: Option<&'a Asks>,
 }
 
 impl<'a> StepsOf<'a> {
     fn new<S>(
         steps: &'a [Step],
-        buffer: &'a Buffer<'a>,
+        (buffer, keys): (&'a Buffer<'a>, &'a Keys<'a>),
         setup: &'a Setup<S>,
         packet: &'a Packet<'a>,
     ) -> Self {
@@ -1794,14 +1883,41 @@ impl<'a> StepsOf<'a> {
         Self {
             steps,
             buffer,
+            keys: &keys.0,
             entries,
             packet,
+            asks: None,
         }
+    }
+
+    /// The same, with where callbacks are told who they are.
+    fn asking(self, tracker: &'a Tracker) -> Self {
+        let asks = Some(tracker.asks());
+        Self { asks, ..self }
     }
 }
 
 impl<'a> Steps<'a> {
     pub(crate) const NONE: Self = Self(None);
+
+    /// Where callbacks are told who they are.
+    pub(crate) fn asks(self) -> Option<&'a Asks> {
+        self.0.and_then(|of| of.asks)
+    }
+
+    /// The key of the layers up to the one of this step, for the tap with this bit,
+    /// with the labels that `label` says its filter gave them.
+    pub(crate) fn key(
+        self,
+        bit: u64,
+        tag: usize,
+        label: impl Fn(usize) -> Option<&'static str>,
+    ) -> Option<FlowKey> {
+        let of = self.0?;
+        let mut key = layers_key(of.steps.get(..=tag)?, of.keys, of.entries, label);
+        key.made_of(KeyOrigin::Layers(bit));
+        Some(key)
+    }
 
     /// Each layer, with its step, and whether its protocol has connections.
     pub(crate) fn layers(self) -> impl Iterator<Item = (usize, Notice<'a, Layer<'a>>, bool)> + 'a {
@@ -1943,16 +2059,12 @@ impl<'a> Marks<'a> {
             at.index == graph && at.label.is_none() && at.tag <= last
         };
         let mut key = FlowKey::default();
-        key.made_at(graph, mark.at.label.unwrap_or_default());
+        key.made_of(KeyOrigin::Label(graph, mark.at.label.unwrap_or_default()));
         for mark in self.own(bit).filter(on_way) {
             let label = self.own(bit).find_map(|other| {
                 let at = other.at;
                 (at.index == graph && at.tag == mark.at.tag).then_some(at.label)?
             });
-            if !mark.at.keyed {
-                key.push_unkeyed(label);
-                continue;
-            }
             let (entry, keys) = match (of.steps.get(mark.at.tag), &of.deciding) {
                 (Some(Step::Layer { place, keys, .. }), _) => (place.entry, keys.clone()),
                 (None, Some(deciding)) if deciding.tag == mark.at.tag => {
@@ -1961,6 +2073,10 @@ impl<'a> Marks<'a> {
                 _ => continue,
             };
             let entry = &of.entries[entry];
+            if !mark.at.keyed {
+                key.push_unkeyed(label, entry.protocol);
+                continue;
+            }
             key.push(
                 label,
                 entry.protocol,
@@ -2010,7 +2126,7 @@ impl<'a> Marks<'a> {
             return false;
         };
         let bit = asks.current.get();
-        let Some((graph, label)) = key.origin() else {
+        let Some(KeyOrigin::Label(graph, label)) = key.origin() else {
             return false;
         };
         let (graphs, groups) = of.filters;
@@ -2018,7 +2134,7 @@ impl<'a> Marks<'a> {
             .iter()
             .any(|(range, of)| *of == bit && range.contains(&graph));
         let known = |label: &str| graphs.get(graph).is_some_and(|g| g.has_label(label));
-        if !of_tap || !key.left_out().iter().all(|label| known(label)) {
+        if !of_tap || !key.left_out().all(known) {
             return false;
         }
         let step = self
@@ -2026,7 +2142,13 @@ impl<'a> Marks<'a> {
             .find(|mark| (mark.at.index, mark.at.label) == (graph, Some(label)))
             .map(|mark| mark.at.tag);
         let skip = !key.is_one_way();
-        asks.drop_flow((bit, Rule { graph, label, key }));
+        asks.drop_flow((
+            bit,
+            Rule {
+                at: At::Label(graph, label),
+                key,
+            },
+        ));
         if let (Some(connection), Some((at, _)), Some(step)) = (connection, of.connection, step) {
             if skip && step <= at {
                 connection.skip();

@@ -77,7 +77,7 @@ pub use parallel::{
 pub use plan::BuildError;
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;
-pub use stack::{LayerKey, PacketLayer, Stack, StreamLayer};
+pub use stack::{LayerKey, PacketLayer, Stack, StackLayer, StreamLayer};
 pub use stats::{Metrics, RunStats, Stats};
 pub use stream_stack::StackEntry;
 pub use streams::Segment;

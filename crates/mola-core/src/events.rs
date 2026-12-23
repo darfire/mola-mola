@@ -96,7 +96,7 @@ impl<'a, T> Notice<'a, T> {
     /// # use mola_core::*;
     /// # fn example(notice: &Notice<'_, ()>) -> Option<()> {
     /// // The inner flow of a tunnel, whatever the tunnel, in this direction alone.
-    /// let key = notice.key_at("inner")?.without("outer").one_way();
+    /// let key = notice.key_at("inner")?.without_label("outer").one_way();
     /// # Some(())
     /// # }
     /// ```
@@ -139,24 +139,32 @@ impl<'a, T> Notice<'a, T> {
     }
 
     /// The calling tap is done with the flow of this key, as [`drop_at`](Self::drop_at)
-    /// with the key's label, but the key can leave out layers, so that it drops more
-    /// than this flow, or be [one way](FlowKey::one_way), so that it drops this direction
-    /// alone; a one-way drop does not skip the connection.
+    /// with the key's label, or [`PacketLayer::drop`](crate::PacketLayer::drop) at the
+    /// key's layer, but the key can leave out layers, so that it drops more than this
+    /// flow, or be [one way](FlowKey::one_way), so that it drops this direction alone; a
+    /// one-way drop does not skip the connection.
     ///
-    /// The key is from [`key_at`](Self::key_at) for the same tap, of this packet or an
-    /// earlier one. Returns false if it is not, or if it leaves out a label that the
-    /// tap's filter does not have.
+    /// The key is from [`key_at`](Self::key_at) or
+    /// [`PacketLayer::key`](crate::PacketLayer::key) for the same tap, of this packet or
+    /// an earlier one. Returns false if it is not, or if a key of a label leaves out a
+    /// label that the tap's filter does not have.
+    ///
+    /// Rules are kept by each worker of a [parallel](crate::Parallel) run: they drop
+    /// what the worker that made them gets.
     ///
     /// ```
     /// # use mola_core::*;
     /// # fn example(notice: &Notice<'_, ()>) -> Option<()> {
     /// // Through any tunnel, IPv4 or IPv6.
-    /// let key = notice.key_at("inner")?.without("outer4").without("outer6");
+    /// let key = notice.key_at("inner")?.without_label("outer4").without_label("outer6");
     /// notice.drop(key);
     /// # Some(())
     /// # }
     /// ```
     pub fn drop(&self, key: FlowKey) -> bool {
+        if matches!(key.origin(), Some(crate::keys::KeyOrigin::Layers(_))) {
+            return self.stack().drop_key(key);
+        }
         let Some(asks) = self.asks() else {
             return false;
         };
@@ -425,7 +433,8 @@ pub trait Asking {
 
 impl<T> Asking for Notice<'_, T> {
     fn asks(&self) -> Option<&Asks> {
-        self.connection.asks().or(self.marks.asks())
+        let asks = self.connection.asks().or(self.marks.asks());
+        asks.or(self.steps.asks())
     }
 }
 

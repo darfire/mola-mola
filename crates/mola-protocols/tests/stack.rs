@@ -303,12 +303,7 @@ fn packet_layers_have_the_labels_of_the_filter() {
             let stack = e.stack();
             for layer in stack.packet() {
                 let key = layer.key();
-                log.push(format!(
-                    "{} {:?} {}",
-                    layer.protocol,
-                    layer.label(),
-                    key.is_some()
-                ));
+                log.push(format!("{} {:?} {key:?}", layer.protocol, layer.label()));
             }
             // Done with this flow up to TCP: no more of it, from the next packet on.
             let tcp = stack.packet().find(|layer| layer.is_connection()).unwrap();
@@ -320,9 +315,178 @@ fn packet_layers_have_the_labels_of_the_filter() {
     assert_eq!(
         mola.finish(),
         [
-            "ipv4 Some(\"ip\") true",
-            "tcp Some(\"tcp\") true",
+            "ipv4 Some(\"ip\") [src=10.0.0.1, dst=10.0.0.2]",
+            "tcp Some(\"tcp\") [src=10.0.0.1, dst=10.0.0.2, src_port=40000, dst_port=80]",
             "dropped true"
         ]
+    );
+}
+
+const C: [u8; 4] = [10, 0, 0, 3];
+
+/// A DNS query between these addresses and ports.
+fn query_between(from: [u8; 4], to: [u8; 4], ports: (u16, u16)) -> Vec<u8> {
+    let datagram = udp(ports.0, ports.1, &query());
+    let mut packet = ipv4(17, 0, &datagram);
+    packet[12..16].copy_from_slice(&from);
+    packet[16..20].copy_from_slice(&to);
+    packet
+}
+
+/// A:5000 to B:53 twice, A:5001 to B:53, the reply B:53 to A:5000, and C:5000 to B:53.
+fn queries() -> Vec<Vec<u8>> {
+    vec![
+        query_between(A, B, (5000, 53)),
+        query_between(A, B, (5000, 53)),
+        query_between(A, B, (5001, 53)),
+        query_between(B, A, (53, 5000)),
+        query_between(C, B, (5000, 53)),
+    ]
+}
+
+type Seen = (Vec<String>, Option<FlowKey>);
+
+/// The numbers of the packets whose query the tap saw, when `first` is called at the first.
+fn seen_when(
+    first: impl Fn(&mut Seen, &Notice<'_, ProtocolEvent<'_>>) + Send + Sync + 'static,
+) -> Vec<String> {
+    let datas = queries();
+    let mut mola = Mola::new(mola_protocols::registry())
+        .on(dns::QUERY, move |seen: &mut Seen, e| {
+            seen.0.push(e.packet.to_string());
+            if e.packet == 1 {
+                first(seen, e);
+            }
+        })
+        .build((Vec::new(), None))
+        .unwrap();
+    let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
+    mola.finish().0
+}
+
+/// The layer of this protocol in the event's stack.
+fn layer<'a>(e: &Notice<'a, ProtocolEvent<'a>>, protocol: ProtocolId) -> PacketLayer<'a> {
+    let found = e.stack().find_protocol(protocol).unwrap();
+    found.as_packet().unwrap().clone()
+}
+
+#[test]
+fn any_layer_drops_its_flow_without_a_filter() {
+    // Both directions of A:5000 to B:53.
+    let seen = seen_when(|_, e| assert!(layer(e, udp::UDP).drop()));
+    assert_eq!(seen, ["1", "3", "5"]);
+    // Every port between A and B.
+    let seen = seen_when(|_, e| assert!(layer(e, ipv4::IPV4).drop()));
+    assert_eq!(seen, ["1", "5"]);
+}
+
+#[test]
+fn keys_can_leave_layers_out() {
+    let seen = seen_when(|_, e| {
+        let udp = layer(e, udp::UDP);
+        let key = udp.key().without_protocol(udp::UDP);
+        assert_eq!(format!("{key:?}"), "[src=10.0.0.1, dst=10.0.0.2, any udp]");
+        assert!(udp.drop_key(key));
+    });
+    assert_eq!(seen, ["1", "5"]);
+    // Whatever the addresses: ports 5000 and 53, also from C.
+    let seen = seen_when(|_, e| {
+        let udp = layer(e, udp::UDP);
+        assert!(udp.drop_key(udp.key().without_protocol(ipv4::IPV4)));
+    });
+    assert_eq!(seen, ["1", "3"]);
+}
+
+#[test]
+fn one_way_keys_drop_one_direction() {
+    let seen = seen_when(|_, e| {
+        let udp = layer(e, udp::UDP);
+        assert!(udp.drop_key(udp.key().one_way()));
+    });
+    assert_eq!(seen, ["1", "3", "4", "5"]);
+    // The replies alone.
+    let seen = seen_when(|_, e| {
+        let udp = layer(e, udp::UDP);
+        assert!(udp.drop_key(udp.key().one_way().revert()));
+    });
+    assert_eq!(seen, ["1", "2", "3", "5"]);
+}
+
+#[test]
+fn layers_of_keys_can_be_replaced() {
+    let datas = queries();
+    let mut mola = Mola::new(mola_protocols::registry())
+        .on(dns::QUERY, |seen: &mut Seen, e| {
+            let key = layer(e, udp::UDP).key();
+            let Some(first) = &seen.1 else {
+                seen.1 = Some(key);
+                return;
+            };
+            let other = key.replace_at_protocol(udp::UDP, first);
+            let address = key.replace_at_protocol(ipv4::IPV4, first);
+            seen.0.push(format!(
+                "{} ports {} addresses {}",
+                e.packet,
+                other == *first,
+                address == *first
+            ));
+        })
+        .build((Vec::new(), None))
+        .unwrap();
+    let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
+    assert_eq!(
+        mola.finish().0,
+        [
+            "2 ports true addresses true",
+            // Another port: the same with the first's ports.
+            "3 ports true addresses false",
+            // The reply is the same flow.
+            "4 ports true addresses true",
+            "5 ports false addresses true",
+        ]
+    );
+}
+
+#[test]
+fn a_key_drops_only_at_its_own_layer() {
+    let seen = seen_when(|_, e| {
+        let (ip, udp) = (layer(e, ipv4::IPV4), layer(e, udp::UDP));
+        assert!(!ip.drop_key(udp.key()));
+        assert!(!udp.drop_key(ip.key()));
+        // Other methods that name no layer change nothing.
+        let key = udp.key();
+        assert_eq!(key.without_protocol(tcp::TCP), key);
+        assert_eq!(key.without_label("nowhere"), key);
+        assert_eq!(key.replace_at_protocol(tcp::TCP, &ip.key()), key);
+    });
+    assert_eq!(seen, ["1", "2", "3", "4", "5"]);
+}
+
+#[test]
+fn layers_are_found_by_protocol_and_label() {
+    let datas = http_request();
+    let mut mola = Mola::new(mola_protocols::registry())
+        .filter([Graph::build(|g| {
+            g.start(ipv4::IPV4).label("ip").then(tcp::TCP);
+        })])
+        .on(http::REQUEST, |log: &mut Vec<String>, e| {
+            let stack = e.stack();
+            let found = |layer: Option<StackLayer<'_>>| match layer {
+                Some(StackLayer::Packet(layer)) => format!("packet {}", layer.protocol),
+                Some(StackLayer::Stream(layer)) => format!("stream {layer}"),
+                None => "none".to_string(),
+            };
+            log.push(found(stack.find_protocol(tcp::TCP)));
+            log.push(found(stack.find_protocol(http::HTTP)));
+            log.push(found(stack.find_protocol(dns::DNS)));
+            log.push(found(stack.find_label("ip")));
+            log.push(found(stack.find_label("tcp")));
+        })
+        .build(Vec::new())
+        .unwrap();
+    let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
+    assert_eq!(
+        mola.finish(),
+        ["packet tcp", "stream http", "none", "packet ipv4", "none"]
     );
 }

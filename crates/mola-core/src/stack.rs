@@ -4,7 +4,9 @@ use std::fmt;
 use std::ops::Deref;
 
 use crate::connection::{Connection, Link};
+use crate::drops::Rule;
 use crate::events::Asks;
+use crate::keys::KeyOrigin;
 use crate::mola::{Marks, Steps};
 use crate::stream_stack::{StackEntry, StreamStack};
 use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
@@ -25,8 +27,9 @@ use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
 /// for: [`PACKET`](crate::PACKET) has them all.
 ///
 /// Each layer can be told apart from others, to keep more about it aside, and the
-/// calling tap can be done with it: packet layers by the [`FlowKey`] up to them, if its
-/// filter labels them, and layers of streams by a [`LayerKey`].
+/// calling tap can be done with it: packet layers by the [`FlowKey`] up to them, and
+/// layers of streams by a [`LayerKey`]. [`find_protocol`](Self::find_protocol) and
+/// [`find_label`](Self::find_label) find one.
 ///
 /// ```
 /// # use mola_core::*;
@@ -54,8 +57,22 @@ pub struct PacketLayer<'a> {
     layer: Notice<'a, Layer<'a>>,
     /// Its step, which the labels of filters refer to.
     tag: usize,
+    /// How many layers there are before it.
+    position: usize,
     is_connection: bool,
     stack: Stack<'a>,
+}
+
+/// A layer of a [`Stack`], of either kind, as [`Stack::find_protocol`] and
+/// [`Stack::find_label`] find it.
+#[derive(Debug, Clone)]
+// Returned on the stack, which is cheaper in callbacks than a box.
+#[allow(clippy::large_enum_variant)]
+pub enum StackLayer<'a> {
+    /// A layer of the packet.
+    Packet(PacketLayer<'a>),
+    /// A layer of a stream.
+    Stream(StreamLayer<'a>),
 }
 
 /// A layer of a stream in a [`Stack`]: a protocol, or one of the streams that it
@@ -126,13 +143,84 @@ impl<'a> Stack<'a> {
             ours.map(|(tag, ..)| tag).last()
         });
         let wanted = move |tag: usize| !stack.from_connection || junction.is_some_and(|j| tag >= j);
-        let layers = self.steps.layers().filter(move |(tag, ..)| wanted(*tag));
-        layers.map(move |(tag, layer, _)| PacketLayer {
+        let layers = self.steps.layers().enumerate();
+        let layers = layers.filter(move |(_, (tag, ..))| wanted(*tag));
+        layers.map(move |(position, (tag, layer, _))| PacketLayer {
             layer,
             tag,
+            position,
             is_connection: junction == Some(tag),
             stack,
         })
+    }
+
+    /// The innermost layer of this protocol, of the streams or else of the packet. For a
+    /// protocol that numbers streams, its own layer rather than one of a stream.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(notice: &Notice<'_, ()>, vlan: ProtocolId) -> Option<()> {
+    /// // Done with this VLAN between these MAC addresses.
+    /// let StackLayer::Packet(layer) = notice.stack().find_protocol(vlan)? else {
+    ///     return None;
+    /// };
+    /// layer.drop();
+    /// # Some(())
+    /// # }
+    /// ```
+    pub fn find_protocol(&self, protocol: ProtocolId) -> Option<StackLayer<'a>> {
+        let stream = self.streams().filter(|layer| layer.stream.is_none());
+        if let Some(layer) = stream.filter(|layer| layer.protocol == protocol).last() {
+            return Some(StackLayer::Stream(layer));
+        }
+        let packet = self
+            .packet()
+            .filter(|layer| layer.protocol == protocol)
+            .last();
+        packet.map(StackLayer::Packet)
+    }
+
+    /// The layer of the packet that the calling tap's filter gave this label.
+    pub fn find_label(&self, label: &str) -> Option<StackLayer<'a>> {
+        let packet = self
+            .packet()
+            .filter(|layer| layer.label() == Some(label))
+            .last();
+        packet.map(StackLayer::Packet)
+    }
+
+    /// The calling tap drops the flow of this key of layers, as [`Notice::drop`] does.
+    pub(crate) fn drop_key(&self, key: FlowKey) -> bool {
+        let Some(asks) = self.asks() else {
+            return false;
+        };
+        let bit = asks.current.get();
+        if key.origin() != Some(KeyOrigin::Layers(bit)) || key.len() == 0 {
+            return false;
+        }
+        // Skips the connection if the key's last layer is this packet's at or below it.
+        let all = Self {
+            from_connection: false,
+            ..*self
+        };
+        let protocols = key.protocols();
+        let layers: Vec<_> = all.packet().take(protocols.len()).collect();
+        let fits = layers.len() == protocols.len()
+            && (layers.iter().zip(&protocols))
+                .all(|(layer, of)| of.is_none_or(|of| of == layer.protocol));
+        let below = all
+            .packet()
+            .skip(protocols.len() - 1)
+            .any(|layer| layer.is_connection);
+        let skip = fits && below && !key.is_one_way();
+        let Some(rule) = Rule::of(key) else {
+            return false;
+        };
+        asks.drop_flow((bit, rule));
+        if let (true, Some(connection)) = (skip, self.connection()) {
+            connection.skip();
+        }
+        true
     }
 
     /// The layers of streams on the connection, outermost first.
@@ -190,7 +278,8 @@ impl<'a> Stack<'a> {
 
     /// Where the calling tap's callbacks are told who they are.
     fn asks(&self) -> Option<&'a Asks> {
-        self.connection.asks().or(self.marks.asks())
+        let asks = self.connection.asks().or(self.marks.asks());
+        asks.or(self.steps.asks())
     }
 
     /// The bit of the tap whose callback runs.
@@ -210,21 +299,71 @@ impl PacketLayer<'_> {
         self.stack.marks.label_of(self.stack.bit(), self.tag)
     }
 
-    /// The key of the flow up to this layer, as [`Notice::key_at`] gives it for the
-    /// layer's [label](Self::label). None without one.
-    pub fn key(&self) -> Option<FlowKey> {
-        self.stack.marks.key(self.stack.bit(), self.label()?)
+    /// The key of the flow up to this layer: the protocols of the packet's layers up to
+    /// it, and their keys, with the labels that the calling tap's filter gave them, if
+    /// it has one. See [`FlowKey`].
+    pub fn key(&self) -> FlowKey {
+        let (stack, bit) = (&self.stack, self.stack.bit());
+        let label = |tag| stack.marks.label_of(bit, tag);
+        stack.steps.key(bit, self.tag, label).unwrap_or_default()
     }
 
-    /// The calling tap is done with the flow up to this layer, as [`Notice::drop_at`]
-    /// does for the layer's [label](Self::label). Returns false without one.
+    /// The calling tap is done with the flow up to this layer: it gets no more packets
+    /// with the same [key](Self::key) here, nor their events, from this layer on, from the
+    /// next packet on, until the flow is idle for a while; see
+    /// [`ConnectionLimits::drop_idle`](crate::ConnectionLimits::drop_idle). Other taps
+    /// still get them. If this is the layer of the event's connection or one below it,
+    /// the connection is [skipped](crate::Connection::skip) too.
+    ///
+    /// Rules are kept by each worker of a [parallel](crate::Parallel) run: they drop
+    /// what the worker that made them gets.
     pub fn drop(&self) -> bool {
-        let (Some(asks), Some(label)) = (self.stack.asks(), self.label()) else {
-            return false;
-        };
-        let connection = self.stack.connection();
-        let streams = self.stack.streams;
-        self.stack.marks.drop_at(asks, label, (connection, streams))
+        self.stack.drop_key(self.key())
+    }
+
+    /// The calling tap is done with the flows of this key, made by [`key`](Self::key)
+    /// for this layer and maybe changed since, as [`drop`](Self::drop) is with its own.
+    /// A key that leaves out layers drops more flows, and a
+    /// [one-way](FlowKey::one_way) key drops one direction, without skipping the
+    /// connection.
+    ///
+    /// Returns false if the key is not of this layer of this packet, or of the same
+    /// protocols there, for the calling tap.
+    pub fn drop_key(&self, key: FlowKey) -> bool {
+        let protocols = key.protocols();
+        let mine = self.stack.steps.layers().take(self.position + 1);
+        let mine: Vec<_> = mine.map(|(_, layer, _)| layer.protocol).collect();
+        let fits = protocols.len() == mine.len()
+            && (protocols.iter().zip(&mine)).all(|(of, layer)| of.is_none_or(|of| of == *layer));
+        fits && self.stack.drop_key(key)
+    }
+}
+
+impl StackLayer<'_> {
+    /// Its protocol.
+    pub fn protocol(&self) -> ProtocolId {
+        match self {
+            Self::Packet(layer) => layer.protocol,
+            Self::Stream(layer) => layer.protocol,
+        }
+    }
+}
+
+impl<'a> StackLayer<'a> {
+    /// The layer of the packet, if it is one.
+    pub fn as_packet(&self) -> Option<&PacketLayer<'a>> {
+        match self {
+            Self::Packet(layer) => Some(layer),
+            Self::Stream(_) => None,
+        }
+    }
+
+    /// The layer of a stream, if it is one.
+    pub fn as_stream(&self) -> Option<&StreamLayer<'a>> {
+        match self {
+            Self::Packet(_) => None,
+            Self::Stream(layer) => Some(layer),
+        }
     }
 }
 

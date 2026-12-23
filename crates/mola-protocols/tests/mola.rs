@@ -1007,7 +1007,7 @@ fn keys_leave_out_labelled_layers() {
         in_tunnel(false, 7, 9),
     ];
     let keys = keys_of(linked(|g| g), &packets);
-    let inner = |at: usize| keys[at].1.without("link").without("outer");
+    let inner = |at: usize| keys[at].1.without_label("link").without_label("outer");
     assert_eq!(inner(0), inner(2), "whichever router");
     assert_ne!(inner(0), keys[0].1);
     assert_eq!(
@@ -1015,8 +1015,8 @@ fn keys_leave_out_labelled_layers() {
         format!("{:?}", keys[0].1).matches('=').count() - 4
     );
     // A label that names no layer of the key changes nothing in it.
-    assert_eq!(keys[0].1.without("nowhere"), keys[0].1);
-    assert_eq!(inner(0).without("outer"), inner(0));
+    assert_eq!(keys[0].1.without_label("nowhere"), keys[0].1);
+    assert_eq!(inner(0).without_label("outer"), inner(0));
     // Both directions are still one flow, unless the key is for one way.
     assert_eq!(inner(0), inner(1));
     assert!(!inner(0).same_way(&inner(1)));
@@ -1027,7 +1027,7 @@ fn keys_leave_out_labelled_layers() {
     assert_ne!(one_way, inner(0));
     // A label of an unkeyed layer can be left out too.
     let keys = keys_of(linked(|g| g.unkeyed()), &packets);
-    assert_eq!(keys[0].1.without("link"), keys[0].1);
+    assert_eq!(keys[0].1.without_label("link"), keys[0].1);
 }
 
 /// The tunnel graph, with the outer Ethernet labelled "link" and changed by `change`.
@@ -1050,7 +1050,7 @@ fn labels_are_unique() {
 /// The inner flow of a packet, through any router and tunnel.
 fn inner_alone(packet: &PacketEvent<'_>) -> FlowKey {
     let key = packet.key_at("inner").unwrap();
-    key.without("link").without("outer")
+    key.without_label("link").without_label("outer")
 }
 
 /// A tap that notes the inner key of each packet that it gets, and then lets `act` do
@@ -1085,18 +1085,30 @@ fn taps_drop_flows_by_shorter_keys() {
             assert!(packet.drop(inner_alone(packet).one_way()));
         }
     }));
+    // The same, leaving out both Ethernet layers by protocol: the innermost first.
+    let (builder, by_protocol) = builder.tap(acting(|at, packet| {
+        if at == 0 {
+            let key = packet.key_at("inner").unwrap();
+            let key = key.without_protocol(ethernet::ETHERNET);
+            let key = key
+                .without_protocol(ethernet::ETHERNET)
+                .without_label("outer");
+            assert!(packet.drop(key));
+        }
+    }));
     // Not if the filter has no such label.
     let (builder, typo) = builder.tap(acting(|at, packet| {
         let key = packet.key_at("inner").unwrap();
-        assert!(!packet.drop(key.without("outter")), "{at}");
+        assert!(!packet.drop(key.without_label("outter")), "{at}");
     }));
     let mut mola = builder.build(()).unwrap();
     run(&mut mola, &packets);
     assert_eq!(mola.state_of(both).len(), 2);
     assert_eq!(mola.state_of(one).len(), 3);
+    assert_eq!(mola.state_of(by_protocol).len(), 2);
     assert_eq!(mola.state_of(typo).len(), 4);
     let stats = mola.connection_stats();
-    assert_eq!((stats.drop_rules, stats.dropped), (2, 2 + 1));
+    assert_eq!((stats.drop_rules, stats.dropped), (3, 2 + 1 + 2));
 }
 
 #[test]

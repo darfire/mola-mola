@@ -49,7 +49,7 @@ graph LR
 | `Node`, `Count` (internal) | One node: its protocol, its tests, its label, whether it is keyed and whether a packet may end there, and whether its layer is `One` or `Maybe`. |
 | `Matching` (internal) | How far each filter graph got in the current packet: a bit per node. With labels or stream nodes, also which nodes took each layer and where each graph was after it. |
 | `Marks` (internal) | What callbacks can ask about the layers that their filter's labels name: the labels, each layer, its keys, and the drops at it. |
-| `FlowKey` | Whose traffic a packet is, up to a labelled layer: the keys of the layers on the way, the same both ways unless `one_way`; `without(label)` leaves a labelled layer out; `key_at` gives it, `drop` and `drop_at` drop it. |
+| `FlowKey` | Whose traffic a packet is, up to a layer: the keys of the layers up to it, the same both ways unless `one_way`. Of a stack layer (`PacketLayer::key`, a rule at the same place of later packets) or of a filter label (`key_at`, a rule where packets reach the label). `without_label`/`without_protocol` leave a layer out, `replace_at_label`/`replace_at_protocol` take a layer's keys from another key, `revert` turns it the other way; protocol methods act on the innermost layer. `drop`, `drop_at`, `PacketLayer::drop`/`drop_key` drop it; rules are per worker. |
 | `Shape` (internal) | Which labels a `FlowKey` leaves out, and whether it is one way: the drop rules of a label are kept by it. |
 
 ### Running
@@ -106,7 +106,8 @@ graph LR
 | `PacketEvent` | What `PACKET` callbacks get: the packet, whose layers are found as they are asked for. |
 | `Layer`, `Field`, `Value` | A layer found in a packet, one of its fields, and that field's value. |
 | `Stack` | The protocols an event sits on, outermost first, in two parts: the packet's layers up to the event's own or its connection's, then the layers of streams on that connection, such as `ethernet > ipv4 > tcp > tls > http2 > http2[5] > http`; and the connection between them. |
-| `PacketLayer` | A layer of the packet in a stack: the `Layer` with its fields, whether it carries the connection, and the calling tap's label for it, with the `FlowKey` up to it and a way to drop that flow. |
+| `PacketLayer` | A layer of the packet in a stack: the `Layer` with its fields, whether it carries the connection, and the calling tap's label for it, with the `FlowKey` up to it and `drop`/`drop_key` for that flow or a changed key, with or without a filter. |
+| `StackLayer` | A layer of either kind, as `Stack::find_protocol` (innermost) and `Stack::find_label` find it. |
 | `StreamLayer` | A layer of a stream in a stack: a protocol, or a stream that it numbers, with a `LayerKey` and a way to skip it and what is inside. |
 | `LayerKey`, `StackEntry` | Names a layer of a stream within a run: the connection's id and the layers of streams up to it. For keeping more about it aside. |
 | `StreamStack` (internal) | The stream part of a stack, each entry knowing what it is in, so nothing is copied. |
@@ -233,7 +234,7 @@ flow; a bit per layer says which way the packet went.
 | a stream node, such as HTTP/2 | the stream of the event's path that the node took is skipped; stream protocols have no keys |
 
 A key can be made shorter before it is dropped, by whole labelled layers:
-`notice.key_at("inner4")?.without("outer4").without("outer6")` is the inner flow
+`notice.key_at("inner4")?.without_label("outer4").without_label("outer6")` is the inner flow
 through any tunnel, over IPv4 or IPv6; a label that names no layer of the packet changes
 nothing in its key, but still in those of the packets that a rule made from it is
 checked against. `one_way()` makes the key, and a rule, of the packet's direction alone;

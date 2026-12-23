@@ -148,7 +148,7 @@ let mut mola = Mola::new(registry())
 ```
 
 Both directions of a flow have the same key. A key can leave out labelled layers, as in
-`key.without("outer")` for an inner flow whatever the tunnel, or be made `one_way()`.
+`key.without_label("outer")` for an inner flow whatever the tunnel, or be made `one_way()`.
 
 ### Several threads
 
