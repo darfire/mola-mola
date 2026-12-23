@@ -378,7 +378,11 @@ impl Asks {
     /// The tap of the callback that runs now is done with this connection, or with
     /// this stream in it.
     pub(crate) fn skip(&self, key: Id, stream: Option<Box<[StackEntry]>>) {
-        let bit = self.current.get();
+        self.skip_for(self.current.get(), key, stream);
+    }
+
+    /// The same for the tap with this bit.
+    pub(crate) fn skip_for(&self, bit: u64, key: Id, stream: Option<Box<[StackEntry]>>) {
         self.skips.borrow_mut().push(Asked { key, stream, bit });
         self.any.set(true);
     }
@@ -395,6 +399,19 @@ impl Asks {
     }
 
     /// The flows that taps dropped, and forgets them.
+    /// The rules in streams that taps made since, leaving the others.
+    pub(crate) fn take_stream_drops(&self) -> Vec<(u64, Rule)> {
+        let mut drops = self.drops.borrow_mut();
+        if drops.is_empty() {
+            return Vec::new();
+        }
+        let (streams, others) = drops
+            .drain(..)
+            .partition(|(_, rule)| matches!(rule.at, crate::drops::At::Streams(..)));
+        *drops = others;
+        streams
+    }
+
     pub(crate) fn take_drops(&self) -> Vec<(u64, Rule)> {
         self.any.set(!self.skips.borrow().is_empty());
         self.drops.take()

@@ -108,8 +108,9 @@ graph LR
 | `Stack` | The protocols an event sits on, outermost first, in two parts: the packet's layers up to the event's own or its connection's, then the layers of streams on that connection, such as `ethernet > ipv4 > tcp > tls > http2 > http2[5] > http`; and the connection between them. |
 | `PacketLayer` | A layer of the packet in a stack: the `Layer` with its fields, whether it carries the connection, and the calling tap's label for it, with the `FlowKey` up to it and `drop`/`drop_key` for that flow or a changed key, with or without a filter. |
 | `StackLayer` | A layer of either kind, as `Stack::find_protocol` (innermost) and `Stack::find_label` find it. |
-| `StreamLayer` | A layer of a stream in a stack: a protocol, or a stream that it numbers, with a `LayerKey` and a way to skip it and what is inside. |
-| `LayerKey`, `StackEntry` | Names a layer of a stream within a run: the connection's id and the layers of streams up to it. For keeping more about it aside. |
+| `StreamLayer` | A layer of a stream in a stack: a protocol, or a stream that it numbers. `id` names it within the run; `skip` skips it and what is inside; `skip_stream(n)` on a protocol's layer skips another of its streams; `key`, `drop`, `drop_key` make rules that skip matching streams on any connection, also those already open, at their next event. |
+| `StreamKey` | The `FlowKey` of a connection's packet layers, then the protocols of streams up to a layer; `any_stream` and `with_flow` widen it. Always two-way. |
+| `LayerId`, `StackEntry` | Names a layer of a stream within a run: the connection's id and the layers of streams up to it. For keeping more about it aside. |
 | `StreamStack` (internal) | The stream part of a stack, each entry knowing what it is in, so nothing is copied. |
 
 ## How they relate

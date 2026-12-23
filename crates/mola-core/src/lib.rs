@@ -67,7 +67,7 @@ pub use events::{
 };
 pub use graph::{Graph, NodeId, NodeMut, Test};
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
-pub use keys::{FlowKey, Keys};
+pub use keys::{FlowKey, Keys, StreamKey};
 pub use mola::{Builder, MAX_LAYERS, Mola, PacketEvent, PacketLayers};
 pub use packet::{Checksums, LinkType, Packet, Timestamp};
 pub use panics::Panicked;
@@ -77,7 +77,7 @@ pub use parallel::{
 pub use plan::BuildError;
 pub use reassembly::{ReassemblyLimits, ReassemblyStats};
 pub use registry::Registry;
-pub use stack::{LayerKey, PacketLayer, Stack, StackLayer, StreamLayer};
+pub use stack::{LayerId, PacketLayer, Stack, StackLayer, StreamLayer};
 pub use stats::{Metrics, RunStats, Stats};
 pub use stream_stack::StackEntry;
 pub use streams::Segment;

@@ -11,7 +11,7 @@ use crate::ProtocolId;
 #[derive(Clone, Copy)]
 pub(crate) struct StreamStack<'a>(At<'a>);
 
-/// A protocol of a stream, in a [`LayerKey`](crate::LayerKey).
+/// A protocol of a stream, in a [`LayerId`](crate::LayerId).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct StackEntry {

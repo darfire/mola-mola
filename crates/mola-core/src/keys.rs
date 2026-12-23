@@ -138,7 +138,7 @@ pub struct FlowKey {
     layers: Vec<KeyLayer>,
     /// For showing it: each value.
     shown: Vec<(FieldId, Value<'static>)>,
-    one_way: bool,
+    pub(crate) one_way: bool,
     origin: Option<KeyOrigin>,
     /// For a key of a label: what was left out since, in order, as rules made of it leave
     /// it out of the keys of other packets.
@@ -521,6 +521,89 @@ impl std::fmt::Debug for FlowKey {
             list.entry(&format_args!("one way"));
         }
         list.finish()
+    }
+}
+
+/// Whose traffic a layer of a stream is: the [`FlowKey`] of its connection's packet
+/// layers, then the protocols of the streams on that connection up to it, with the
+/// numbers of their streams. From [`StreamLayer::key`](crate::StreamLayer::key), to drop
+/// with [`StreamLayer::drop_key`](crate::StreamLayer::drop_key).
+///
+/// Its flow is always for both directions, as streams are.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct StreamKey {
+    pub(crate) flow: FlowKey,
+    pub(crate) layers: Box<[StreamStep]>,
+}
+
+/// A protocol of a stream in a [`StreamKey`], and which of its streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StreamStep {
+    pub protocol: ProtocolId,
+    pub stream: StreamPick,
+}
+
+/// Which streams of a protocol a [`StreamStep`] stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StreamPick {
+    /// This one; `None` for a protocol that carries one alone.
+    Is(Option<u64>),
+    /// Any.
+    Any,
+    /// Whatever the stream: the key is of the protocol itself, its last layer.
+    Inside,
+}
+
+impl StreamPick {
+    /// The same kind, without the number.
+    pub fn kind(self) -> Self {
+        match self {
+            Self::Is(_) => Self::Is(None),
+            other => other,
+        }
+    }
+}
+
+impl StreamKey {
+    /// The key of its connection's packet layers.
+    pub fn flow(&self) -> &FlowKey {
+        &self.flow
+    }
+
+    /// The same, with this key of packet layers instead, such as one that leaves out the
+    /// ports, or of the IP layer alone: then it stands for any connection whose packet
+    /// layers start the same way. Made for both directions.
+    #[must_use]
+    pub fn with_flow(self, flow: FlowKey) -> Self {
+        let mut flow = flow;
+        flow.one_way = false;
+        Self { flow, ..self }
+    }
+
+    /// The same for any stream of the protocols that number them, such as any HTTP/2
+    /// stream of a connection rather than stream 5.
+    #[must_use]
+    pub fn any_stream(mut self) -> Self {
+        for step in &mut self.layers {
+            if let StreamPick::Is(Some(_)) = step.stream {
+                step.stream = StreamPick::Any;
+            }
+        }
+        self
+    }
+}
+
+impl std::fmt::Debug for StreamKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.flow)?;
+        for step in &self.layers {
+            match step.stream {
+                StreamPick::Is(Some(stream)) => write!(f, " > {}[{stream}]", step.protocol)?,
+                StreamPick::Any => write!(f, " > {}[*]", step.protocol)?,
+                StreamPick::Is(None) | StreamPick::Inside => write!(f, " > {}", step.protocol)?,
+            }
+        }
+        Ok(())
     }
 }
 

@@ -10,7 +10,7 @@ use crate::StackEntry;
 use crate::capture::{Pulled, pull};
 use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
-use crate::drops::{At, Drops, LayersPlace, Rule};
+use crate::drops::{At, Drops, LayersPlace, Rule, StreamsPlace};
 use crate::event::FieldSource;
 use crate::events::{
     Asking, Asks, Callback, Callbacks, ConnectionStart, ProtocolEvent, Slot, States, bit,
@@ -18,6 +18,7 @@ use crate::events::{
 use crate::graph::{Matching, OnPath};
 use crate::keys::Key;
 use crate::keys::{FlowKey, KeyOrigin};
+use crate::keys::{StreamPick, StreamStep};
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
 use crate::panics;
@@ -1446,8 +1447,11 @@ impl<S> Walk<'_, S> {
             let within = self.within.map(|(key, _)| key);
             self.skipped |= self.live.apply_skips(within);
             for (bit, rule) in self.live.tracker.asks().take_drops() {
-                // Nothing more of this packet for that tap, either.
-                self.skipped |= bit;
+                // Nothing more of this packet for that tap, either, unless the rule is
+                // about streams, which are skipped one by one.
+                if !matches!(rule.at, At::Streams(..)) {
+                    self.skipped |= bit;
+                }
                 self.live.drops.add(rule, self.packet.timestamp);
             }
         }
@@ -1521,6 +1525,7 @@ impl<S> Walk<'_, S> {
         }
         if let Some(track) = track {
             let (tracker, state) = (&mut live.tracker, &mut live.state);
+            let drops = &mut live.drops;
             let streams = InStreams::of(setup, live.matching.after_tag(index));
             let marks = (!live.marks.is_empty()).then(|| MarksOf {
                 marks: &live.marks,
@@ -1536,7 +1541,7 @@ impl<S> Walk<'_, S> {
             let keys = &keys.0[..count.end];
             let (within, done) = follow(
                 setup,
-                (tracker, state),
+                (tracker, state, drops),
                 buffer,
                 self.packet,
                 place,
@@ -2164,7 +2169,7 @@ impl<'a> Marks<'a> {
 #[inline(never)]
 fn follow<S>(
     setup: &Setup<S>,
-    (tracker, state): (&mut Tracker, &mut States<S>),
+    (tracker, state, drops): (&mut Tracker, &mut States<S>, &mut Drops),
     buffer: &Buffer<'_>,
     packet: &Packet<'_>,
     place: &Place,
@@ -2222,6 +2227,16 @@ fn follow<S>(
         // Others may be evicted before this one is known.
         let ours = within.is_some();
         if ours || !matches!(out, Out::Ended(..) | Out::Stream(..) | Out::Message(..)) {
+            // Rules in streams count from the next event.
+            if let Out::Message(of, _) = &out {
+                for (_, rule) in of.asks.take_stream_drops() {
+                    drops.add(rule, at.timestamp);
+                }
+            }
+            if let (Out::Message(of, message), false) = (&out, drops.is_empty()) {
+                let bits = at.taps.unwrap_or(0);
+                check_streams(drops, (at.steps, at.timestamp), of, message.path, bits);
+            }
             connection(&setup.callbacks, state, &at, out);
         } else {
             // Where the graphs were for another connection is not known.
@@ -2237,6 +2252,79 @@ fn follow<S>(
         }
     });
     (within, done)
+}
+
+/// Has the taps `bits` skip the streams of a message's path that their rules in streams
+/// match, given the layers of the connection's packet.
+fn check_streams(
+    drops: &mut Drops,
+    (steps, now): (Steps<'_>, Option<Timestamp>),
+    of: &Connection<'_>,
+    path: StreamStack<'_>,
+    bits: u64,
+) {
+    let Some(packet) = steps.0 else {
+        return;
+    };
+    let places: Vec<StreamsPlace> = drops.streams_of(bits).cloned().collect();
+    if places.is_empty() {
+        return;
+    }
+    // The steps of the packet's layers.
+    let layers: Vec<usize> = packet
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(tag, step)| matches!(step, Step::Layer { .. }).then_some(tag))
+        .collect();
+    let protocol = |tag: usize| match &packet.steps[tag] {
+        Step::Layer { place, .. } => Some(packet.entries[place.entry].protocol),
+        Step::Undissected { .. } => None,
+    };
+    let entries: Vec<StackEntry> = path.iter().skip(1).collect();
+    for (bit, protocols, kinds) in places {
+        let (Some(&last), true) = (
+            protocols.len().checked_sub(1).and_then(|at| layers.get(at)),
+            kinds.len() <= entries.len() && !kinds.is_empty(),
+        ) else {
+            continue;
+        };
+        let fits = (protocols.iter().zip(&layers))
+            .all(|(of, tag)| of.is_none_or(|of| Some(of) == protocol(*tag)))
+            && (kinds.iter().zip(&entries)).all(|(kind, entry)| kind.protocol == entry.protocol);
+        if !fits {
+            continue;
+        }
+        let steps = kinds.iter().zip(&entries).map(|(kind, entry)| StreamStep {
+            protocol: kind.protocol,
+            stream: match kind.stream {
+                StreamPick::Is(_) => StreamPick::Is(entry.stream),
+                other => other,
+            },
+        });
+        let flow = layers_key(&packet.steps[..=last], packet.keys, packet.entries, |_| {
+            None
+        });
+        let key = flow.shaped_as(&protocols, false);
+        let rule = Rule {
+            at: At::Streams(bit, protocols, steps.collect()),
+            key,
+        };
+        if !drops.hit(&rule, now) {
+            continue;
+        }
+        let len = kinds.len();
+        let within = match kinds[len - 1].stream {
+            // The protocol itself: the stream that it is in, or else the connection.
+            StreamPick::Inside => entries[..len - 1]
+                .iter()
+                .rposition(|entry| entry.stream.is_some())
+                .map(|at| at + 1),
+            _ => Some(len),
+        };
+        let stream = within.map(|len| entries[..len].into());
+        of.asks.skip_for(bit, *of.key, stream);
+    }
 }
 
 /// What an event about a connection comes from.

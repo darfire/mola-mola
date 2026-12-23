@@ -191,7 +191,7 @@ fn packet_layers_then_the_connection_then_streams() {
             let port = stack.connection().and_then(|c| c.responder().port());
             log.push(format!("connection {port:?}"));
             for layer in stack.streams() {
-                let key = layer.key().unwrap();
+                let key = layer.id().unwrap();
                 let layers: Vec<_> = key.layers.iter().map(|l| l.to_string()).collect();
                 log.push(format!("{layer} {} {layers:?}", key.connection.0));
             }

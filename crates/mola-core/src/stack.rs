@@ -4,9 +4,10 @@ use std::fmt;
 use std::ops::Deref;
 
 use crate::connection::{Connection, Link};
+use crate::drops::At;
 use crate::drops::Rule;
 use crate::events::Asks;
-use crate::keys::KeyOrigin;
+use crate::keys::{KeyOrigin, StreamKey, StreamPick, StreamStep};
 use crate::mola::{Marks, Steps};
 use crate::stream_stack::{StackEntry, StreamStack};
 use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
@@ -28,7 +29,7 @@ use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
 ///
 /// Each layer can be told apart from others, to keep more about it aside, and the
 /// calling tap can be done with it: packet layers by the [`FlowKey`] up to them, and
-/// layers of streams by a [`LayerKey`]. [`find_protocol`](Self::find_protocol) and
+/// layers of streams by a [`StreamKey`]; a [`LayerId`] names a layer of a stream. [`find_protocol`](Self::find_protocol) and
 /// [`find_label`](Self::find_label) find one.
 ///
 /// ```
@@ -90,9 +91,9 @@ pub struct StreamLayer<'a> {
 
 /// Names a layer of a stream within a run: such as HTTP/2 in TLS in connection 17, or
 /// its stream 5. The same for all their events, so it can key what the application
-/// keeps about them. See [`StreamLayer::key`].
+/// keeps about them. See [`StreamLayer::id`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct LayerKey {
+pub struct LayerId {
     /// The connection.
     pub connection: ConnectionId,
     /// The layers of streams on it, up to this one.
@@ -387,8 +388,9 @@ impl StreamLayer<'_> {
         self.stream
     }
 
-    /// What names this layer within the run, if the connection is tracked.
-    pub fn key(&self) -> Option<LayerKey> {
+    /// What names this layer within the run, if the connection is tracked: to keep more
+    /// about it aside.
+    pub fn id(&self) -> Option<LayerId> {
         let connection = self.stack.connection.id()?;
         let layers = self
             .stack
@@ -398,10 +400,104 @@ impl StreamLayer<'_> {
                 protocol: layer.protocol,
                 stream: layer.stream,
             });
-        Some(LayerKey {
+        Some(LayerId {
             connection,
             layers: layers.collect(),
         })
+    }
+
+    /// The protocols of streams up to this one, after the connection's.
+    fn entries(&self) -> Vec<StackEntry> {
+        self.stack.streams.iter().skip(1).take(self.at).collect()
+    }
+
+    /// The key of this layer: that of its connection's packet layers, then the protocols
+    /// of streams up to it, with the numbers of their streams. None if no packet of the
+    /// connection caused the event. See [`StreamKey`].
+    pub fn key(&self) -> Option<StreamKey> {
+        let connection = self.stack.packet().find(|layer| layer.is_connection());
+        let mut flow = connection?.key();
+        flow.one_way = false;
+        let entries = self.entries();
+        let last = entries.len() - 1;
+        let layers = entries.iter().enumerate().map(|(at, entry)| StreamStep {
+            protocol: entry.protocol,
+            stream: match (at == last, self.stream) {
+                (true, None) => StreamPick::Inside,
+                _ => StreamPick::Is(entry.stream),
+            },
+        });
+        Some(StreamKey {
+            flow,
+            layers: layers.collect(),
+        })
+    }
+
+    /// The calling tap is done with this layer and what is inside it, as with
+    /// [`skip`](Self::skip), and with those of the same [key](Self::key) on other
+    /// connections of the same flow, or that open later, until they are idle for a while;
+    /// see [`ConnectionLimits::drop_idle`](crate::ConnectionLimits::drop_idle). Each is
+    /// skipped at its next event. Returns false if the key is not known.
+    ///
+    /// Rules are kept by each worker of a [parallel](crate::Parallel) run: they drop
+    /// what the worker that made them gets.
+    pub fn drop(&self) -> bool {
+        self.key().is_some_and(|key| self.drop_key(key))
+    }
+
+    /// The same as [`drop`](Self::drop), with a key made by [`key`](Self::key) for this
+    /// layer and maybe changed since: for [any stream](StreamKey::any_stream), or with
+    /// [another flow](StreamKey::with_flow), such as one without the ports.
+    ///
+    /// Returns false if the key is not of this layer, for the calling tap.
+    pub fn drop_key(&self, key: StreamKey) -> bool {
+        let Some(asks) = self.stack.asks() else {
+            return false;
+        };
+        let bit = asks.current.get();
+        let entries = self.entries();
+        let fits = key.layers.len() == entries.len()
+            && (key.layers.iter().zip(&entries))
+                .all(|(step, entry)| step.protocol == entry.protocol)
+            && key
+                .layers
+                .last()
+                .is_some_and(|step| (step.stream == StreamPick::Inside) == self.stream.is_none());
+        if !fits || key.flow.origin() != Some(KeyOrigin::Layers(bit)) {
+            return false;
+        }
+        let at = At::Streams(bit, key.flow.protocols(), key.layers);
+        asks.drop_flow((bit, Rule { at, key: key.flow }));
+        self.skip()
+    }
+
+    /// For the layer of a protocol that numbers streams, such as HTTP/2: the calling tap
+    /// is done with its stream of this number, and what is inside it, as
+    /// [`skip`](Self::skip) is for one of the event's own. The stream can be open, over or
+    /// yet to come. Returns false for the layer of a stream, or if the connection is not
+    /// tracked.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(notice: &Notice<'_, ()>, http2: ProtocolId) -> Option<()> {
+    /// // From an event of stream 3: done with stream 2 of the same HTTP/2.
+    /// let StackLayer::Stream(h2) = notice.stack().find_protocol(http2)? else {
+    ///     return None;
+    /// };
+    /// h2.skip_stream(2);
+    /// # Some(())
+    /// # }
+    /// ```
+    pub fn skip_stream(&self, stream: u64) -> bool {
+        let (None, Some(connection)) = (self.stream, self.stack.connection()) else {
+            return false;
+        };
+        let mut entries = self.entries();
+        if let Some(last) = entries.last_mut() {
+            last.stream = Some(stream);
+        }
+        connection.skip_within(entries.into());
+        true
     }
 
     /// The calling tap is done with this layer and what is inside it, as with

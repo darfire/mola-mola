@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::keys::Shape;
+use crate::keys::{Shape, StreamStep};
 use crate::{FlowKey, ProtocolId, Timestamp};
 
 /// How often idle rules are looked for, in capture time.
@@ -23,6 +23,9 @@ pub(crate) enum At {
     /// For the tap with this bit, the last of these layers of a packet: their
     /// protocols, or `None` for any.
     Layers(u64, Box<[Option<ProtocolId>]>),
+    /// For the tap with this bit, a stream on a connection whose packet starts with these
+    /// layers, after these protocols of streams.
+    Streams(u64, Box<[Option<ProtocolId>]>, Box<[StreamStep]>),
 }
 
 impl Rule {
@@ -36,6 +39,19 @@ impl Rule {
     }
 }
 
+/// A place of rules in streams: as [`At::Streams`], with the kinds of streams but not
+/// their numbers.
+pub(crate) type StreamsPlace = (u64, Box<[Option<ProtocolId>]>, Box<[StreamStep]>);
+
+/// The place of rules in streams that this one is at.
+fn streams_place(bit: u64, protocols: &[Option<ProtocolId>], steps: &[StreamStep]) -> StreamsPlace {
+    let kinds = steps.iter().map(|step| StreamStep {
+        stream: step.stream.kind(),
+        ..*step
+    });
+    (bit, protocols.into(), kinds.collect())
+}
+
 /// The rules of one worker.
 #[derive(Debug)]
 pub(crate) struct Drops {
@@ -47,6 +63,8 @@ pub(crate) struct Drops {
     /// How many rules there are at each place in the layers, by whether their keys are
     /// for one direction.
     layers: Vec<(LayersPlace, usize)>,
+    /// How many rules there are at each place in streams.
+    streams: Vec<(StreamsPlace, usize)>,
     limit: usize,
     idle: i64,
     next_check: i64,
@@ -74,6 +92,7 @@ impl Drops {
             rules: HashMap::new(),
             labels: Vec::new(),
             layers: Vec::new(),
+            streams: Vec::new(),
             limit,
             idle: i64::try_from(idle.as_nanos()).unwrap_or(i64::MAX),
             next_check: i64::MIN,
@@ -99,6 +118,12 @@ impl Drops {
     /// Whether there are rules at layers, of the taps `bits`.
     pub fn has_layers(&self, bits: u64) -> bool {
         self.layers.iter().any(|((bit, ..), _)| bits & bit != 0)
+    }
+
+    /// The places of rules in streams, of the taps `bits`.
+    pub fn streams_of(&self, bits: u64) -> impl Iterator<Item = &StreamsPlace> {
+        let places = self.streams.iter().map(|(place, _)| place);
+        places.filter(move |(bit, ..)| bits & bit != 0)
     }
 
     /// The places of rules at layers whose last layer is the `len`th, of the taps `bits`,
@@ -168,6 +193,9 @@ impl Drops {
                 let at = (*bit, protocols.clone(), rule.key.is_one_way());
                 count(&mut self.layers, at);
             }
+            At::Streams(bit, protocols, steps) => {
+                count(&mut self.streams, streams_place(*bit, protocols, steps));
+            }
         }
         self.rules.insert(rule, now);
     }
@@ -183,6 +211,9 @@ impl Drops {
             At::Layers(bit, protocols) => {
                 let at = (*bit, protocols.clone(), rule.key.is_one_way());
                 uncount(&mut self.layers, &at);
+            }
+            At::Streams(bit, protocols, steps) => {
+                uncount(&mut self.streams, &streams_place(*bit, protocols, steps));
             }
         }
     }

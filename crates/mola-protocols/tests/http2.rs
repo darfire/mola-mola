@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use mola_core::*;
-use mola_protocols::{http, http2, registry};
+use mola_protocols::{http, http2, registry, tcp};
 
 mod common;
 
@@ -634,7 +634,7 @@ fn stream_layers_have_keys() {
                 .stack()
                 .streams()
                 .map(|layer| {
-                    let key = layer.key().unwrap();
+                    let key = layer.id().unwrap();
                     let layers: Vec<_> = key.layers.iter().map(|l| l.to_string()).collect();
                     format!("{layer}={}", layers.join(","))
                 })
@@ -993,4 +993,119 @@ fn connection_events_are_in_no_stream() {
         "stream_start tcp > http2 > http2[1] Some(1)",
     ];
     assert_eq!(run(builder, &parts), expected);
+}
+
+/// The layer of HTTP/2 itself in the request's stack.
+fn h2_of<'a>(request: &Notice<'a, ProtocolEvent<'a>>) -> StreamLayer<'a> {
+    let found = request.stack().find_protocol(http2::HTTP2).unwrap();
+    *found.as_stream().unwrap()
+}
+
+/// The layer of the request's HTTP/2 stream.
+fn stream_of<'a>(request: &Notice<'a, ProtocolEvent<'a>>) -> StreamLayer<'a> {
+    let stack = request.stack();
+    let streams = stack
+        .streams()
+        .filter(|layer| layer.protocol() == http2::HTTP2);
+    streams.last().unwrap()
+}
+
+/// Logs each request's target; `act` decides what to do at the CONNECT.
+fn acting_at_connect(act: fn(&Notice<'_, ProtocolEvent<'_>>) -> bool) -> impl Fn() -> Builder<Log> {
+    move || {
+        tunnels().on(http::REQUEST, move |log: &mut Log, request| {
+            let target = request.value(http::TARGET).unwrap().to_string();
+            if target == "b.example:80" {
+                assert!(act(request));
+            }
+            log.push(target);
+        })
+    }
+}
+
+#[test]
+fn another_stream_can_be_skipped() {
+    // At stream 1, stream 3: its request, in the same packet, is not seen.
+    let act = acting_at_connect(|request| h2_of(request).skip_stream(3));
+    assert_eq!(run(act, &tunnel_parts()), ["b.example:80", "/inside"]);
+    // Not from the layer of a stream.
+    let act = acting_at_connect(|request| !stream_of(request).skip_stream(3));
+    assert_eq!(
+        run(act, &tunnel_parts()),
+        ["b.example:80", "/not-a-tunnel", "/inside"]
+    );
+}
+
+#[test]
+fn stream_rules_reach_streams_in_progress() {
+    // This stream alone.
+    let act = acting_at_connect(|request| stream_of(request).drop());
+    assert_eq!(run(act, &tunnel_parts()), ["b.example:80", "/not-a-tunnel"]);
+    // Any stream of this HTTP/2: stream 3 is skipped at its next event.
+    let act = acting_at_connect(|request| {
+        let stream = stream_of(request);
+        stream.drop_key(stream.key().unwrap().any_stream())
+    });
+    assert_eq!(run(act, &tunnel_parts()), ["b.example:80"]);
+    // A key of another layer is refused.
+    let act =
+        acting_at_connect(|request| !h2_of(request).drop_key(stream_of(request).key().unwrap()));
+    assert_eq!(
+        run(act, &tunnel_parts()),
+        ["b.example:80", "/not-a-tunnel", "/inside"]
+    );
+}
+
+#[test]
+fn stream_rules_reach_other_connections() {
+    let parts = tunnel_parts();
+    let run_on = |act: fn(&Notice<'_, ProtocolEvent<'_>>) -> bool, ports: &[u16]| {
+        let builder = tunnels().on(http::REQUEST, move |log: &mut Log, request| {
+            let target = request.value(http::TARGET).unwrap().to_string();
+            log.push(format!(
+                "{} {target}",
+                request.connection().unwrap().responder().port().unwrap()
+            ));
+            if target == "b.example:80" && log.len() == 1 {
+                assert!(act(request));
+            }
+        });
+        let mut mola = builder.build(Log::new()).unwrap();
+        for port in ports {
+            process_on(*port, &mut mola, &parts, 1400);
+        }
+        mola.finish()
+    };
+    // HTTP/2 in no stream: the whole connection, and the same flow again, after it is
+    // over.
+    let same = |request: &Notice<'_, ProtocolEvent<'_>>| h2_of(request).drop();
+    assert_eq!(run_on(same, &[8080, 8080]), ["8080 b.example:80"]);
+    // Another port is another flow.
+    let found = run_on(same, &[8080, 8081]);
+    assert_eq!(
+        found[1..],
+        ["8081 b.example:80", "8081 /not-a-tunnel", "8081 /inside"]
+    );
+    // Unless the key leaves the ports out: HTTP/2 between these addresses.
+    let any_port = |request: &Notice<'_, ProtocolEvent<'_>>| {
+        let h2 = h2_of(request);
+        let flow = h2.key().unwrap().flow().without_protocol(tcp::TCP);
+        h2.drop_key(h2.key().unwrap().with_flow(flow))
+    };
+    assert_eq!(run_on(any_port, &[8080, 8081]), ["8080 b.example:80"]);
+    // Stream 1 of any connection between them: the request in stream 3 goes on.
+    let stream_one = |request: &Notice<'_, ProtocolEvent<'_>>| {
+        let stream = stream_of(request);
+        let flow = stream.key().unwrap().flow().without_protocol(tcp::TCP);
+        stream.drop_key(stream.key().unwrap().with_flow(flow))
+    };
+    let found = run_on(stream_one, &[8080, 8081]);
+    assert_eq!(
+        found,
+        [
+            "8080 b.example:80",
+            "8080 /not-a-tunnel",
+            "8081 /not-a-tunnel"
+        ]
+    );
 }
