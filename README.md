@@ -197,18 +197,19 @@ It prints one line per packet, with each layer and the fields that identify its 
 
 ## Roadmap
 
-- **Filters that grow while running.** A callback adds a layer to its tap's filter for one
-  flow it expects, such as an FTP data connection, RTP after SIP, or what an HTTP
-  `CONNECT` opens.
-- **Scripting and agents.** Bindings for scripting languages, and an interface that AI
-  agents can use to ask questions of a capture.
-- **More protocols.**
-- **More capture sources.** libpcap, for macOS, the BSDs, and Windows through Npcap;
-  `AF_XDP` and NFLOG on Linux; DPDK for the highest rates; and remote sources: mirrored
-  cloud traffic over VXLAN, ERSPAN, and remote pcap.
-- **Filtering in the kernel.** Classic BPF compiled from the filters, so that live capture
-  copies only what some tap may want; then, with `AF_XDP`, eBPF that spreads packets over
-  the workers' queues by the distribution keys, and drops the flows that every tap dropped.
+| Item | Description | Status |
+|---|---|---|
+| Filters that grow while running | A callback adds a layer to its tap's filter for one flow it expects, such as an FTP data connection, RTP after SIP, or what an HTTP `CONNECT` opens. | Someday |
+| Scripting and agents | Bindings for scripting languages, and an interface that AI agents can use to ask questions of a capture. | Planned |
+| More protocols | SMB, Kerberos, LDAP, NTLM, RDP; SMTP, IMAP, POP3 with STARTTLS, FTP; SIP, RTP, RTCP; NTP, SNMP, syslog, RADIUS, BGP, OSPF, NetFlow and IPFIX; GRE, Geneve, MPLS, IP-in-IP, GTP; PostgreSQL, MySQL, Redis, Kafka, MQTT; Wi-Fi with radiotap; Modbus and other industrial protocols. | Planned |
+| More decryption and formats | WPA2 and WPA3, IPsec ESP and Kerberos; compressed captures, snoop and ERF. Already there: TLS and QUIC decryption, pcap and pcapng. | Planned |
+| Text filters | Filters written as text rather than built in code. | Planned |
+| What user interfaces need | Random access into a capture, to dissect one packet again with the state of its connection at that point; a catalogue of every field, with its name, type and description; names for MAC vendors, hosts and services. Already there: each field's bytes in the packet, names for the values of fields. | Partial |
+| Deeper analysis | TCP duplicate ACKs, full windows, keep-alives and round-trip times; conversations and endpoints, the protocol hierarchy, and traffic over time; following a stream, and exporting the files it carries. Already there: retransmissions, out-of-order segments, gaps, conflicts and zero windows; reassembled streams. | Partial |
+| Writing captures | Of the packets that a filter keeps. | Planned |
+| Fuzzing support | Fuzz targets for every dissector. Already there: panics are caught and counted, and hostile traffic is tested. | Planned |
+| More capture sources | libpcap, for macOS, the BSDs, and Windows through Npcap; `AF_XDP` and NFLOG on Linux; DPDK for the highest rates; and remote sources: mirrored cloud traffic over VXLAN, ERSPAN, and remote pcap. Already there: files, packets in memory, and `AF_PACKET` on Linux. | Partial |
+| Filtering in the kernel | Classic BPF compiled from the filters, so that live capture copies only what some tap may want; then, with `AF_XDP`, eBPF that spreads packets over the workers' queues by the distribution keys, and drops the flows that every tap dropped. | Planned |
 
 ## Building
 
