@@ -4,7 +4,8 @@
 
 # Mola-mola
 
-Mola-mola is a protocol analysis library in Rust: packets in, protocol events out. It is specifically designed to be performant and be easy to build applications on it.
+Mola-mola is a protocol analysis library in Rust: packets in, protocol events out. It is
+designed to be fast, and easy to build applications on.
 
 ## Motivation
 
