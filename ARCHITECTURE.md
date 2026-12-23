@@ -35,9 +35,22 @@ graph LR
 | `Registry` | The dissectors the engine can use, and how protocols find each other: ports, EtherTypes, probes. |
 | `Builder<S>` | Collects the filter, callbacks and taps, then builds a `Mola` or a `Parallel`. |
 | `Tap<C>`, `TapHandle<C>` | One analysis with its own state, filter and callbacks; the handle takes its state back. |
-| `Graph` (`NodeMut`, `NodeId`, `Test`) | A filter: layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional layers, and labels; no way back. A node takes one layer, and a label names one node. After a connection's layer it can go on into the protocols of its streams, such as TLS. |
 | `Plan` (internal) | What the filters and callbacks together need parsed, worked out once when building. |
 | `BuildError` | Why building failed: an unknown protocol, event or field; a filter field that cannot be tested, is of another node's protocol or of a stream protocol; a filter that loops, or has a label twice; a stream event of a protocol without streams; a distribution key field that is not a key, or no distribution key; too many taps. |
+
+### Filter graphs
+
+| Structure | In a phrase |
+|---|---|
+| `Graph` | A filter: layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional layers, and labels; no way back. A node takes one layer, and a label names one node. After a connection's layer it can go on into the protocols of its streams, such as TLS. Built with `start` (or `start_maybe`) and the node's methods, or with `Graph::build` and a closure. |
+| `NodeMut` | The node just added, or gone back to with `at`: `then` and `maybe` add the next one, required or optional; `link` joins an existing one; `with`, `with_any`, `without` and `test` test its fields; `label` names it, `unkeyed` leaves it out of flow keys, `end` lets a packet end there. |
+| `NodeId` | A node to come back to later, to branch or join there. |
+| `Test` | What a field of a node's layer must hold: `Is`, `OneOf`, `Not`, `Within` a range, or `Any` of several tests. |
+| `Node`, `Count` (internal) | One node: its protocol, its tests, its label, whether it is keyed and whether a packet may end there, and whether its layer is `One` or `Maybe`. |
+| `Matching` (internal) | How far each filter graph got in the current packet: a bit per node. With labels or stream nodes, also which nodes took each layer and where each graph was after it. |
+| `Marks` (internal) | What callbacks can ask about the layers that their filter's labels name: the labels, each layer, its keys, and the drops at it. |
+| `FlowKey` | Whose traffic a packet is, up to a labelled layer: the keys of the layers on the way, the same both ways unless `one_way`; `without(label)` leaves a labelled layer out; `key_at` gives it, `drop` and `drop_at` drop it. |
+| `Shape` (internal) | Which labels a `FlowKey` leaves out, and whether it is one way: the drop rules of a label are kept by it. |
 
 ### Running
 
@@ -47,7 +60,6 @@ graph LR
 | `Setup<S>` (internal) | What does not change: the plan, the callbacks, the taps' filters and starting states. |
 | `Live<S>` (internal) | What does: the states, the connection table, the drop rules, fragment reassembly, statistics. |
 | `Walk` (internal) | One packet's pass through its layers: which taps took it, which are undecided, which skipped its connection. |
-| `Matching` (internal) | How far each filter graph got in the current packet: a bit per node. With labels or stream nodes, also which nodes took each layer and where each graph was after it. |
 | `Reassembler` (internal) | Puts fragmented payloads back together, when the filter or an event needs them. |
 | `Drops` (internal) | Flows that taps dropped: rules by graph, label and flow key, forgotten once idle or to make room. |
 
@@ -94,7 +106,6 @@ graph LR
 | `PacketEvent` | What `PACKET` callbacks get: the packet, whose layers are found as they are asked for. |
 | `Layer`, `Field`, `Value` | A layer found in a packet, one of its fields, and that field's value. |
 | `Path` | Which protocols an event sits on, such as `tcp > tls > http2[5] > http`. |
-| `FlowKey` | Whose traffic a packet is, up to a labelled layer: the keys of the layers on the way, the same both ways unless `one_way`; `without(label)` leaves a labelled layer out; `key_at` gives it, `drop` and `drop_at` drop it. |
 
 ## How they relate
 
