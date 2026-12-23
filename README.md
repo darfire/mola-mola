@@ -33,8 +33,9 @@ threads you choose, bounded memory, and a permissive license.
 
 The name is a fish first: *Mola mola*, the
 [ocean sunfish](https://en.wikipedia.org/wiki/Ocean_sunfish), one of the heaviest bony
-fish in the world. It is also a backronym: **M**inimal-**O**verhead **L**azy **A**nalysis,
-**M**any **O**bservers **L**istening **A**long.
+fish in the world.
+
+It is also a backronym: _**M**inimal-**O**verhead **L**azy **A**nalysis, **M**any **O**bservers **L**istening **A**long_.
 
 ## What sets it apart
 
