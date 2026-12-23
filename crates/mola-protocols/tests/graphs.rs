@@ -94,15 +94,15 @@ fn tunnel(g: &GraphBuilder<Log>, outer: &'static str, inner: &'static str) {
         }
     };
     let outside = g
-        .start(ethernet::ETHERNET, |n| n)
-        .then(ipv4::IPV4, |n| n.label(outer).on(ipv4::LAYER, note(outer)));
+        .start(ethernet::ETHERNET)
+        .then_with(ipv4::IPV4, |n| n.label(outer).on(ipv4::LAYER, note(outer)));
     // A tunnel, or else anything over UDP.
-    let udp = outside.then(udp::UDP, |n| n);
+    let udp = outside.then(udp::UDP);
     udp.branch()
-        .then(vxlan::VXLAN, |n| n)
-        .then(ethernet::ETHERNET, |n| n)
-        .then(ipv4::IPV4, |n| n.label(inner).on(ipv4::LAYER, note(inner)));
-    udp.branch().then(dns::DNS, |n| n);
+        .then(vxlan::VXLAN)
+        .then(ethernet::ETHERNET)
+        .then_with(ipv4::IPV4, |n| n.label(inner).on(ipv4::LAYER, note(inner)));
+    udp.branch().then(dns::DNS);
 }
 
 #[test]
@@ -142,9 +142,10 @@ fn a_tap_has_a_graph_of_its_own() {
 #[test]
 fn a_node_tests_its_layer() {
     let builder = Mola::new(registry()).graph(|g| {
-        g.start(ethernet::ETHERNET, |n| n)
-            .then(vlan::VLAN, |n| n.with(vlan::ID, 20u64))
-            .then(ipv4::IPV4, |n| {
+        g.start(ethernet::ETHERNET)
+            .then(vlan::VLAN)
+            .with(vlan::ID, 20u64)
+            .then_with(ipv4::IPV4, |n| {
                 n.on(ipv4::LAYER, |count: &mut usize, _| *count += 1)
             });
     });
@@ -160,12 +161,9 @@ fn a_node_tests_its_layer() {
 fn events_of_the_engine_on_the_graph() {
     // UDP only outside tunnels: VXLAN ends the graph.
     let builder = Mola::new(registry()).graph(|g| {
-        let udp = g
-            .start(ethernet::ETHERNET, |n| n)
-            .then(ipv4::IPV4, |n| n)
-            .then(udp::UDP, |n| n);
-        udp.branch().then(vxlan::VXLAN, |n| n);
-        udp.branch().then(dns::DNS, |n| n);
+        let udp = g.start(ethernet::ETHERNET).then(ipv4::IPV4).then(udp::UDP);
+        udp.branch().then(vxlan::VXLAN);
+        udp.branch().then(dns::DNS);
         // Connections where a node took their layer, packets all.
         g.on(CONNECTION_START, |count: &mut usize, _| *count += 1);
         g.on(PACKET, |count: &mut usize, _| *count += 100);
@@ -187,16 +185,16 @@ fn connection_events_on_the_node_that_took_the_connection() {
         let end = |what: &'static str| {
             move |log: &mut Log, _: &mut Notice<'_, ConnectionEnd>| log.push(format!("{what} end"))
         };
-        g.start(ethernet::ETHERNET, |n| n)
-            .then(ipv4::IPV4, |n| n)
-            .then(udp::UDP, |n| {
+        g.start(ethernet::ETHERNET)
+            .then(ipv4::IPV4)
+            .then_with(udp::UDP, |n| {
                 n.on(CONNECTION_START, start("outer"))
                     .on(CONNECTION_END, end("outer"))
             })
-            .then(vxlan::VXLAN, |n| n)
-            .then(ethernet::ETHERNET, |n| n)
-            .then(ipv4::IPV4, |n| n)
-            .then(udp::UDP, |n| {
+            .then(vxlan::VXLAN)
+            .then(ethernet::ETHERNET)
+            .then(ipv4::IPV4)
+            .then_with(udp::UDP, |n| {
                 n.on(CONNECTION_START, start("inner"))
                     .on(CONNECTION_END, end("inner"))
             });
@@ -216,15 +214,15 @@ fn stream_events_on_the_node_that_took_the_stream() {
                 log.push(format!("{what} {}", String::from_utf8_lossy(&data.bytes)));
             }
         };
-        let udp = g.start(ethernet::ETHERNET, |n| n).then(ipv4::IPV4, |n| n);
+        let udp = g.start(ethernet::ETHERNET).then(ipv4::IPV4);
         udp.branch()
-            .then(udp::UDP, |n| n)
-            .then(vxlan::VXLAN, |n| n)
-            .then(ethernet::ETHERNET, |n| n)
-            .then(ipv4::IPV4, |n| n)
-            .then(tcp::TCP, |n| n.on(tcp::STREAM_DATA, data("inner")));
+            .then(udp::UDP)
+            .then(vxlan::VXLAN)
+            .then(ethernet::ETHERNET)
+            .then(ipv4::IPV4)
+            .then_with(tcp::TCP, |n| n.on(tcp::STREAM_DATA, data("inner")));
         udp.branch()
-            .then(tcp::TCP, |n| n.on(tcp::STREAM_DATA, data("outer")));
+            .then_with(tcp::TCP, |n| n.on(tcp::STREAM_DATA, data("outer")));
     });
     let datas = [
         frame(None, &segment(0, 0x02, b"")),
@@ -241,14 +239,14 @@ fn stream_events_on_the_node_that_took_the_stream() {
 fn events_must_be_of_their_nodes() {
     let built = Mola::new(registry())
         .graph(|g| {
-            g.start(ethernet::ETHERNET, |n| n)
-                .then(ipv4::IPV4, |n| n.on(udp::LAYER, |_: &mut usize, _| {}));
+            g.start(ethernet::ETHERNET)
+                .then_with(ipv4::IPV4, |n| n.on(udp::LAYER, |_: &mut usize, _| {}));
         })
         .build(0);
     assert_eq!(built.err(), Some(BuildError::NotAtNode(ipv4::IPV4)));
     let built = Mola::new(registry())
         .graph(|g| {
-            g.start(ethernet::ETHERNET, |n| {
+            g.start_with(ethernet::ETHERNET, |n| {
                 n.on(CONNECTION_START, |_: &mut usize, _| {})
             });
         })
@@ -256,12 +254,86 @@ fn events_must_be_of_their_nodes() {
     assert_eq!(built.err(), Some(BuildError::NotAtNode(ethernet::ETHERNET)));
 }
 
+/// IPv4 with this label and a callback on it, then UDP.
+fn ip_udp<'g>(at: impl Into<Ends<'g, Log>>, label: &'static str) -> Node<'g, Log> {
+    let ip = at.into().then_with(ipv4::IPV4, |n| {
+        n.label(label)
+            .on(ipv4::LAYER, move |log: &mut Log, _| log.push(label.into()))
+    });
+    ip.then(udp::UDP)
+}
+
+#[test]
+fn subgraphs_go_on_from_anywhere() {
+    let builder = Mola::new(registry()).graph(|g| {
+        let outer = g.start(ethernet::ETHERNET).sub(|n| ip_udp(n, "outer"));
+        outer
+            .branch()
+            .then(vxlan::VXLAN)
+            .then(ethernet::ETHERNET)
+            .sub(|n| ip_udp(n, "inner"));
+        outer.branch().sub(|n| n.then(dns::DNS));
+    });
+    let log = run(
+        builder,
+        Log::new(),
+        &[in_vxlan(&dns_query()), frame(None, &dns_query())],
+    );
+    assert_eq!(log, ["outer", "inner", "outer"]);
+    // From the start: IPv4 without Ethernet never comes on Ethernet links.
+    let builder = Mola::new(registry()).graph(|g| {
+        g.sub(|start| ip_udp(start, "bare"));
+    });
+    assert_eq!(
+        run(builder, Log::new(), &[frame(None, &dns_query())]),
+        Log::new()
+    );
+}
+
+#[test]
+fn alternatives_that_never_win_are_refused() {
+    let build = |graph: fn(&GraphBuilder<usize>)| Mola::new(registry()).graph(graph).build(0).err();
+    // The optional VLAN takes every VLAN, so one alone never reaches IPv4.
+    let hidden = build(|g| {
+        g.start(ethernet::ETHERNET)
+            .maybe(vlan::VLAN)
+            .then(vlan::VLAN)
+            .then(ipv4::IPV4);
+    });
+    assert_eq!(hidden, Some(BuildError::Hidden(vlan::VLAN)));
+    // The first IPv4 takes every IPv4, so UDP never follows.
+    let hidden = build(|g| {
+        let ethernet = g.start(ethernet::ETHERNET);
+        ethernet.branch().then(ipv4::IPV4).then(tcp::TCP);
+        ethernet.branch().then(ipv4::IPV4).then(udp::UDP);
+    });
+    assert_eq!(hidden, Some(BuildError::Hidden(ipv4::IPV4)));
+    // Unless it tests more.
+    let fine = build(|g| {
+        let ethernet = g.start(ethernet::ETHERNET);
+        ethernet
+            .branch()
+            .then_with(ipv4::IPV4, |n| n.with(ipv4::TTL, 64u8))
+            .then(tcp::TCP);
+        ethernet.branch().then(ipv4::IPV4).then(udp::UDP);
+    });
+    assert_eq!(fine, None);
+    // Two optional VLANs in a row lose nothing.
+    let fine = build(|g| {
+        g.start(ethernet::ETHERNET)
+            .maybe(vlan::VLAN)
+            .maybe(vlan::VLAN)
+            .then(ipv4::IPV4);
+    });
+    assert_eq!(fine, None);
+}
+
 #[test]
 #[should_panic(expected = "not both")]
 fn a_node_goes_on_one_way() {
     let _ = Mola::<usize>::new(registry()).graph(|g| {
-        let ip = g.start(ipv4::IPV4, |n| n);
-        ip.then(udp::UDP, |n| n);
-        ip.branch().then(tcp::TCP, |n| n);
+        let ip = g.start(ipv4::IPV4);
+        ip.then(udp::UDP);
+        ip.branch().then(tcp::TCP);
     });
 }

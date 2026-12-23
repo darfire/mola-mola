@@ -866,8 +866,8 @@ fn labels_name_the_layers_of_the_way_taken() {
             .then(ipv4::IPV4);
         inner.label("inner").link(tcp);
     });
-    // Two ways that start alike: the one added first takes IPv4 for good, so the other
-    // is never reached, and TCP ends the first.
+    // Two ways that start alike: the one added first would take IPv4 for good, so the
+    // other is never reached, and building refuses it.
     let alike = Graph::build(|g| {
         let ethernet = g.start(ethernet::ETHERNET).id();
         g.at(ethernet)
@@ -880,7 +880,11 @@ fn labels_name_the_layers_of_the_way_taken() {
             .then(tcp::TCP);
     });
     let (builder, tunnels) = Mola::new(registry()).tap(labelled(graph));
-    let (builder, alike) = builder.tap(labelled(alike));
+    let built = Mola::new(registry())
+        .tap(labelled(alike))
+        .0
+        .build(Vec::<usize>::new());
+    assert_eq!(built.err(), Some(BuildError::Hidden(ipv4::IPV4)));
     let (builder, plain) = builder.tap(labelled(path(TCP, [])));
     let mut mola = builder
         .filter([path(IP, [])])
@@ -899,9 +903,6 @@ fn labels_name_the_layers_of_the_way_taken() {
             format!("outer,tcp {outer:?} None Some(\"tcp\")"),
         ]
     );
-    // The tunnel is UDP over IPv4 too.
-    let alike_found = ["udp ip None None None"];
-    assert_eq!(mola.state_of(alike), &alike_found);
     assert_eq!(mola.state_of(plain), &[" None None None"]);
     assert_eq!(mola.finish(), [0, 0], "no labels of its own");
 }

@@ -305,6 +305,32 @@ impl Graph {
     }
 
     /// Whether each label names one node.
+    /// A node that an earlier alternative hides, at some point of the graph: one of the
+    /// same protocol whose tests are among its own, so that it takes every layer the
+    /// node would, and after which not all can follow that could after the node. A
+    /// `maybe` node followed by one of its protocol hides it so; two `maybe` nodes of
+    /// one protocol in a row do not.
+    pub(crate) fn hidden(&self) -> Option<ProtocolId> {
+        let points = std::iter::once(self.start).chain(self.after.iter().copied());
+        for point in points {
+            let nodes = point & !(DONE | DONE_ENDED);
+            for at in bits(nodes) {
+                let node = &self.nodes[at];
+                let hides = |earlier: usize| {
+                    let follows = self.after[earlier] & self.after[at] == self.after[at];
+                    let earlier = &self.nodes[earlier];
+                    earlier.protocol == node.protocol
+                        && earlier.tests.iter().all(|test| node.tests.contains(test))
+                        && !follows
+                };
+                if bits(nodes & ((1 << at) - 1)).any(hides) {
+                    return Some(node.protocol);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn check_labels(&self) -> Result<(), crate::BuildError> {
         for (at, node) in self.nodes.iter().enumerate() {
             let Some(label) = node.label else {

@@ -49,6 +49,9 @@ pub enum BuildError {
     NoSuchLabel(&'static str),
     /// A callback is on a node of this protocol, which does not make its event.
     NotAtNode(ProtocolId),
+    /// A node of this protocol never takes a layer where it could: an alternative
+    /// before it, of the same protocol, takes all of those it would.
+    Hidden(ProtocolId),
 }
 
 impl fmt::Display for BuildError {
@@ -75,6 +78,7 @@ impl fmt::Display for BuildError {
             Self::NoStreams(id) => write!(f, "protocol `{id}` has no such stream events"),
             Self::NoDistributionKey => f.write_str("workers need a distribution key"),
             Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
+            Self::Hidden(id) => write!(f, "an earlier `{id}` node always comes first"),
             Self::Cycle(id) => write!(f, "a filter comes back to `{id}`"),
             Self::SameLabel(label) => write!(f, "two nodes of a filter are labelled `{label}`"),
             Self::PacketInStream(id) => write!(
@@ -294,6 +298,9 @@ pub(crate) fn check(graph: &Graph, registry: &Registry) -> Result<(), BuildError
         return Err(BuildError::Cycle(protocol));
     }
     graph.check_labels()?;
+    if let Some(protocol) = graph.hidden() {
+        return Err(BuildError::Hidden(protocol));
+    }
     let is_stream = |protocol| registry.streams().iter().any(|s| s.protocol() == protocol);
     for protocol in graph.protocols() {
         if registry.index(protocol).is_none() && !is_stream(protocol) {

@@ -24,12 +24,12 @@ use crate::{EngineEvent, EventType, FieldId, Graph, NodeId, ProtocolId, Test, Va
 /// # use mola_core::*;
 /// # fn example(registry: Registry, [ethernet, ipv6, udp, vxlan]: [ProtocolId; 4]) {
 /// let tap = Tap::new(0u64).graph(|g| {
-///     g.start(ethernet, |n| n)
-///         .then(ipv6, |n| n.label("outer"))
-///         .then(udp, |n| n)
-///         .then(vxlan, |n| n)
-///         .then(ethernet, |n| n)
-///         .then(ipv6, |n| n.label("inner").on(OnLayer::new(ipv6), |count, _| *count += 1));
+///     g.start(ethernet)
+///         .then_with(ipv6, |n| n.label("outer"))
+///         .then(udp)
+///         .then(vxlan)
+///         .then(ethernet)
+///         .then_with(ipv6, |n| n.label("inner").on(OnLayer::new(ipv6), |count, _| *count += 1));
 /// });
 /// # }
 /// ```
@@ -67,10 +67,66 @@ pub struct Branch<'g, C> {
     node: Node<'g, C>,
 }
 
-/// Nodes that the same node goes on from; see [`GraphBuilder::join`].
+/// Where a graph goes on from: nodes that the same node comes after, as
+/// [`GraphBuilder::join`] gives them, one node, one [alternative](Node::branch) after a
+/// node, or the start of the graph. Each of those converts into it, so a subgraph, a
+/// function that takes `impl Into<Ends>`, goes on from any of them:
+///
+/// ```
+/// # use mola_core::*;
+/// # fn example([ethernet, ipv4, udp, vxlan]: [ProtocolId; 4]) {
+/// /// IPv4 with this label, then UDP.
+/// fn ip_udp<'g, C>(
+///     at: impl Into<Ends<'g, C>>,
+///     [ipv4, udp]: [ProtocolId; 2],
+///     label: &'static str,
+/// ) -> Node<'g, C> {
+///     at.into().then_with(ipv4, |n| n.label(label)).then(udp)
+/// }
+/// Tap::new(0u64).graph(|g| {
+///     g.start(ethernet)
+///         .sub(|n| ip_udp(n, [ipv4, udp], "outer"))
+///         .then(vxlan)
+///         .then(ethernet)
+///         .sub(|n| ip_udp(n, [ipv4, udp], "inner"));
+/// });
+/// # }
+/// ```
 pub struct Ends<'g, C> {
     builder: &'g GraphBuilder<C>,
+    /// Empty for the start.
     nodes: Vec<NodeId>,
+    /// Whether they are one alternative after a node, rather than all that follows.
+    branch: bool,
+}
+
+impl<'g, C> From<Node<'g, C>> for Ends<'g, C> {
+    fn from(node: Node<'g, C>) -> Self {
+        Self {
+            builder: node.builder,
+            nodes: vec![node.id],
+            branch: false,
+        }
+    }
+}
+
+impl<'g, C> From<Branch<'g, C>> for Ends<'g, C> {
+    fn from(branch: Branch<'g, C>) -> Self {
+        Self {
+            branch: true,
+            ..branch.node.into()
+        }
+    }
+}
+
+impl<'g, C> From<&'g GraphBuilder<C>> for Ends<'g, C> {
+    fn from(builder: &'g GraphBuilder<C>) -> Self {
+        Self {
+            builder,
+            nodes: Vec::new(),
+            branch: false,
+        }
+    }
 }
 
 impl<C> GraphBuilder<C> {
@@ -87,13 +143,18 @@ impl<C> GraphBuilder<C> {
         (self.graph.into_inner(), self.callbacks.into_inner())
     }
 
-    /// A node for the first layer, set up by `node`. There can be several, as
+    /// A node for the first layer. There can be several, as
     /// alternatives, tried in the order they were added.
     ///
     /// # Panics
     ///
     /// If the graph would have too many nodes.
-    pub fn start(
+    pub fn start(&self, protocol: ProtocolId) -> Node<'_, C> {
+        self.start_with(protocol, |n| n)
+    }
+
+    /// The same, set up by `node`.
+    pub fn start_with(
         &self,
         protocol: ProtocolId,
         node: impl FnOnce(Node<'_, C>) -> Node<'_, C>,
@@ -102,7 +163,12 @@ impl<C> GraphBuilder<C> {
     }
 
     /// The same, for a first layer that may not be there.
-    pub fn start_maybe(
+    pub fn start_maybe(&self, protocol: ProtocolId) -> Node<'_, C> {
+        self.start_maybe_with(protocol, |n| n)
+    }
+
+    /// The same, set up by `node`.
+    pub fn start_maybe_with(
         &self,
         protocol: ProtocolId,
         node: impl FnOnce(Node<'_, C>) -> Node<'_, C>,
@@ -111,11 +177,23 @@ impl<C> GraphBuilder<C> {
     }
 
     /// Joins ways again: what comes next comes after any of these nodes.
+    ///
+    /// # Panics
+    ///
+    /// If there are none.
     pub fn join<'g>(&'g self, nodes: impl IntoIterator<Item = Node<'g, C>>) -> Ends<'g, C> {
+        let nodes: Vec<_> = nodes.into_iter().map(|node| node.id).collect();
+        assert!(!nodes.is_empty(), "nothing to join");
         Ends {
             builder: self,
-            nodes: nodes.into_iter().map(|node| node.id).collect(),
+            nodes,
+            branch: false,
         }
+    }
+
+    /// Goes on from the start with a subgraph: `sub(self)`.
+    pub fn sub<'g, R>(&'g self, sub: impl FnOnce(Ends<'g, C>) -> R) -> R {
+        sub(self.into())
     }
 
     /// Calls `callback` on each `event` of the engine: for events about whole packets,
@@ -221,12 +299,17 @@ impl<'g, C> Node<'g, C> {
         self
     }
 
-    /// Adds the one node that comes after this one, set up by `node`.
+    /// Adds the one node that comes after this one.
     ///
     /// # Panics
     ///
     /// If this node already goes on with [alternatives](Self::branch) or another node.
-    pub fn then(
+    pub fn then(self, protocol: ProtocolId) -> Node<'g, C> {
+        self.then_with(protocol, |n| n)
+    }
+
+    /// The same, set up by `node`.
+    pub fn then_with(
         self,
         protocol: ProtocolId,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
@@ -236,7 +319,12 @@ impl<'g, C> Node<'g, C> {
     }
 
     /// The same, for a layer that may not be there.
-    pub fn maybe(
+    pub fn maybe(self, protocol: ProtocolId) -> Node<'g, C> {
+        self.maybe_with(protocol, |n| n)
+    }
+
+    /// The same, set up by `node`.
+    pub fn maybe_with(
         self,
         protocol: ProtocolId,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
@@ -256,6 +344,13 @@ impl<'g, C> Node<'g, C> {
         Branch { node: self }
     }
 
+    /// Goes on with a subgraph: `sub(self)`. A subgraph is a function from where it
+    /// starts to where it ends; see [`Ends`].
+    #[allow(clippy::should_implement_trait)]
+    pub fn sub<R>(self, sub: impl FnOnce(Self) -> R) -> R {
+        sub(self)
+    }
+
     /// Its id in the graph.
     pub fn id(self) -> NodeId {
         self.id
@@ -270,8 +365,13 @@ impl<'g, C> Node<'g, C> {
 use crate::NodeMut;
 
 impl<'g, C> Branch<'g, C> {
-    /// The alternative's first node, set up by `node`.
-    pub fn then(
+    /// The alternative's first node.
+    pub fn then(self, protocol: ProtocolId) -> Node<'g, C> {
+        self.then_with(protocol, |n| n)
+    }
+
+    /// The same, set up by `node`.
+    pub fn then_with(
         self,
         protocol: ProtocolId,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
@@ -281,7 +381,12 @@ impl<'g, C> Branch<'g, C> {
     }
 
     /// The same, for a layer that may not be there.
-    pub fn maybe(
+    pub fn maybe(self, protocol: ProtocolId) -> Node<'g, C> {
+        self.maybe_with(protocol, |n| n)
+    }
+
+    /// The same, set up by `node`.
+    pub fn maybe_with(
         self,
         protocol: ProtocolId,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
@@ -289,15 +394,26 @@ impl<'g, C> Branch<'g, C> {
         let at = self.node;
         at.builder.add(&[at.id], protocol, Count::Maybe, node)
     }
+
+    /// Goes on with a subgraph: `sub(self)`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn sub<R>(self, sub: impl FnOnce(Self) -> R) -> R {
+        sub(self)
+    }
 }
 
 impl<'g, C> Ends<'g, C> {
-    /// The node that comes after each of these, set up by `node`.
+    /// The node that comes after each of these.
     ///
     /// # Panics
     ///
-    /// If one of them already goes on otherwise, or there are none.
-    pub fn then(
+    /// If one of them already goes on otherwise.
+    pub fn then(self, protocol: ProtocolId) -> Node<'g, C> {
+        self.then_with(protocol, |n| n)
+    }
+
+    /// The same, set up by `node`.
+    pub fn then_with(
         self,
         protocol: ProtocolId,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
@@ -306,7 +422,12 @@ impl<'g, C> Ends<'g, C> {
     }
 
     /// The same, for a layer that may not be there.
-    pub fn maybe(
+    pub fn maybe(self, protocol: ProtocolId) -> Node<'g, C> {
+        self.maybe_with(protocol, |n| n)
+    }
+
+    /// The same, set up by `node`.
+    pub fn maybe_with(
         self,
         protocol: ProtocolId,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
@@ -320,10 +441,17 @@ impl<'g, C> Ends<'g, C> {
         count: Count,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {
-        assert!(!self.nodes.is_empty(), "nothing to join");
-        for id in &self.nodes {
-            self.builder.goes_on(*id, GoesOn::Then);
+        if !self.branch {
+            for id in &self.nodes {
+                self.builder.goes_on(*id, GoesOn::Then);
+            }
         }
         self.builder.add(&self.nodes, protocol, count, node)
+    }
+
+    /// Goes on with a subgraph: `sub(self)`.
+    #[allow(clippy::should_implement_trait)]
+    pub fn sub<R>(self, sub: impl FnOnce(Self) -> R) -> R {
+        sub(self)
     }
 }
