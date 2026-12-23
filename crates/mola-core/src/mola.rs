@@ -2053,8 +2053,8 @@ impl<'a> Marks<'a> {
     }
 
     /// The key of the flow up to the layer of this label, for the tap with this bit:
-    /// those of the layers on the way of the same graph, outermost first, but for the
-    /// unkeyed ones, each with its label.
+    /// those of the layers on the way of the same graph, outermost first, each with its
+    /// label; the unkeyed ones count by being there.
     pub(crate) fn key(self, bit: u64, label: &str) -> Option<FlowKey> {
         let of = self.0?;
         let mark = self.labelled(bit, label)?;

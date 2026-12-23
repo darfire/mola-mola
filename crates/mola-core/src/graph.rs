@@ -481,9 +481,9 @@ impl NodeMut<'_> {
         self
     }
 
-    /// Leaves this node's layer out of the key of a flow, which is otherwise made of the
-    /// [keys](crate::PacketDissector::keys) of every layer on the way to the node that it
-    /// is asked for, such as MAC addresses that differ by router or capture point.
+    /// Leaves this node's [keys](crate::PacketDissector::keys) out of the key of a flow
+    /// that a label gives, such as MAC addresses that differ by router or capture point:
+    /// only that the layer is there counts, as for a protocol that has no keys.
     pub fn unkeyed(self) -> Self {
         self.graph.change(self.id, |node| node.keyed = false);
         self

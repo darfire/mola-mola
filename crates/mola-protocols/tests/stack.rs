@@ -315,8 +315,8 @@ fn packet_layers_have_the_labels_of_the_filter() {
     assert_eq!(
         mola.finish(),
         [
-            "ipv4 Some(\"ip\") [src=10.0.0.1, dst=10.0.0.2]",
-            "tcp Some(\"tcp\") [src=10.0.0.1, dst=10.0.0.2, src_port=40000, dst_port=80]",
+            "ipv4 Some(\"ip\") [ipv4 src=10.0.0.1 dst=10.0.0.2]",
+            "tcp Some(\"tcp\") [ipv4 src=10.0.0.1 dst=10.0.0.2, tcp src_port=40000 dst_port=80]",
             "dropped true"
         ]
     );
@@ -385,7 +385,7 @@ fn keys_can_leave_layers_out() {
     let seen = seen_when(|_, e| {
         let udp = layer(e, udp::UDP);
         let key = udp.key().without_protocol(udp::UDP);
-        assert_eq!(format!("{key:?}"), "[src=10.0.0.1, dst=10.0.0.2, any udp]");
+        assert_eq!(format!("{key:?}"), "[ipv4 src=10.0.0.1 dst=10.0.0.2, any]");
         assert!(udp.drop_key(key));
     });
     assert_eq!(seen, ["1", "5"]);
@@ -515,15 +515,15 @@ fn layers_of_keys_are_named_by_the_stack() {
                 // This inner flow through any tunnel; not the inner addresses instead.
                 let key = udp.key();
                 let shown = |key: FlowKey| format!("{key:?}");
-                let ports = "src_port=5000, dst_port=53]";
-                let inner = "src=10.0.0.1, dst=10.0.0.2";
+                let ports = "udp src_port=5000 dst_port=53]";
+                let inner = "ipv4 src=10.0.0.1 dst=10.0.0.2";
                 assert_eq!(
                     shown(key.without_layer(&outer)),
-                    format!("[any ipv4, {inner}, {ports}")
+                    format!("[any, {inner}, {ports}")
                 );
                 // By protocol, the innermost goes.
                 let by_protocol = shown(key.without_protocol(ipv4::IPV4));
-                assert_eq!(by_protocol, format!("[{inner}, any ipv4, {ports}"));
+                assert_eq!(by_protocol, format!("[{inner}, any, {ports}"));
                 assert!(udp.drop_key(key.without_layer(&outer)));
                 seen.1 = Some(key);
                 return;

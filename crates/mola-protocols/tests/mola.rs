@@ -1025,9 +1025,10 @@ fn keys_leave_out_labelled_layers() {
     assert_eq!(one_way, inner(0).one_way());
     assert_ne!(one_way, inner(1).one_way());
     assert_ne!(one_way, inner(0));
-    // A label of an unkeyed layer can be left out too.
+    // An unkeyed layer still counts by being there, until it is left out.
     let keys = keys_of(linked(|g| g.unkeyed()), &packets);
-    assert_eq!(keys[0].1.without_label("link"), keys[0].1);
+    assert_ne!(keys[0].1.without_label("link"), keys[0].1);
+    assert!(format!("{:?}", keys[0].1).starts_with("[ethernet, ipv4 "));
 }
 
 /// The tunnel graph, with the outer Ethernet labelled "link" and changed by `change`.

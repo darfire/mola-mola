@@ -88,9 +88,9 @@ impl<'a, T> Notice<'a, T> {
         self.marks.layer(self.bit(), label)?.lasting_value(field)
     }
 
-    /// Whose traffic this is, up to the layer with this label: the keys of the layers on
-    /// the calling tap's filter's way there, but for [unkeyed](crate::NodeMut::unkeyed)
-    /// ones. Both directions of a flow have equal keys.
+    /// Whose traffic this is, up to the layer with this label: the protocols of the layers
+    /// on the calling tap's filter's way there, and their keys, but for those of
+    /// [unkeyed](crate::NodeMut::unkeyed) ones. Both directions of a flow have equal keys.
     ///
     /// ```
     /// # use mola_core::*;

@@ -1116,7 +1116,7 @@ fn one_key_for_both_kinds_of_layers() {
         let shown = format!("{key:?}");
         let any = format!("{:?}", key.clone().without_protocol(http2::HTTP2));
         let h2 = format!("{:?}", h2_of(request).key().unwrap());
-        shown.starts_with("[src=10.0.0.1, dst=10.0.0.2, src_port=40000, dst_port=")
+        shown.starts_with("[ipv4 src=10.0.0.1 dst=10.0.0.2, tcp src_port=40000 dst_port=")
             && shown.ends_with(", http2[1]]")
             && any.ends_with(", any[*]]")
             && h2.ends_with(", http2]")

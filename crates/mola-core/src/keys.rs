@@ -580,9 +580,10 @@ impl FlowKey {
         self.shown.push((id, start..self.raw.len() as u32));
     }
 
-    /// Adds a layer that has a label but no part in the key, so that the label can still
-    /// be left out.
+    /// Adds a layer whose keys have no part in the key, such as MAC addresses that a
+    /// router on the way changes: only that it is there counts.
     pub(crate) fn push_unkeyed(&mut self, label: Option<&'static str>, protocol: ProtocolId) {
+        self.bytes.extend(protocol.number().to_le_bytes());
         self.layers.push(KeyLayer {
             protocol: Some(protocol),
             label,
@@ -663,18 +664,18 @@ impl std::fmt::Debug for FlowKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut list = f.debug_list();
         for (index, layer) in self.layers.iter().enumerate() {
-            if layer.removed {
-                match layer.protocol {
-                    Some(protocol) => list.entry(&format_args!("any {protocol}")),
-                    None => list.entry(&format_args!("any")),
-                };
-                continue;
+            let mut shown = match (layer.removed, layer.protocol) {
+                (false, Some(protocol)) => protocol.to_string(),
+                _ => "any".to_string(),
+            };
+            if !layer.removed {
+                for (id, range) in &self.shown[self.starts(index).1..layer.ends.1] {
+                    let bytes = &self.raw[range.start as usize..range.end as usize];
+                    let value = id.decoder()(bytes, 0..bytes.len());
+                    shown.push_str(&format!(" {id}={value}"));
+                }
             }
-            for (id, range) in &self.shown[self.starts(index).1..layer.ends.1] {
-                let bytes = &self.raw[range.start as usize..range.end as usize];
-                let value = id.decoder()(bytes, 0..bytes.len());
-                list.entry(&format_args!("{id}={value}"));
-            }
+            list.entry(&format_args!("{shown}"));
         }
         for step in &self.streams {
             let protocol = step.protocol.map_or("any".to_string(), |p| p.to_string());
