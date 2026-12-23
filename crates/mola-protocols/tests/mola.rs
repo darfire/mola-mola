@@ -866,7 +866,8 @@ fn labels_name_the_layers_of_the_way_taken() {
             .then(ipv4::IPV4);
         inner.label("inner").link(tcp);
     });
-    // Two ways that start alike: only the one taken counts.
+    // Two ways that start alike: the one added first takes IPv4 for good, so the other
+    // is never reached, and TCP ends the first.
     let alike = Graph::build(|g| {
         let ethernet = g.start(ethernet::ETHERNET).id();
         g.at(ethernet)
@@ -899,7 +900,7 @@ fn labels_name_the_layers_of_the_way_taken() {
         ]
     );
     // The tunnel is UDP over IPv4 too.
-    let alike_found = ["udp ip None None None", "tcp ip None None None"];
+    let alike_found = ["udp ip None None None"];
     assert_eq!(mola.state_of(alike), &alike_found);
     assert_eq!(mola.state_of(plain), &[" None None None"]);
     assert_eq!(mola.finish(), [0, 0], "no labels of its own");

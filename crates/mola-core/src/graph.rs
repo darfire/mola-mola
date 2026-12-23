@@ -18,6 +18,11 @@ use crate::{FieldId, ProtocolId, Value};
 /// to one that nothing follows; more layers may come after that, unless that node
 /// [ends](NodeMut::end) there.
 ///
+/// Each layer is taken by one node, for good: of the nodes that could take it, the one
+/// added first, so alternatives are tried in the order they were added, and a way that
+/// does not fit later layers is not tried again with another. An alternative after one
+/// that always fits first, such as a second IPv4 node after the same one, is never taken.
+///
 /// Nodes after that of a connection, such as TCP, can be of the protocols in its streams,
 /// such as TLS and HTTP/2, by protocol alone. A packet passes once it reaches one; then
 /// each event in a stream is for the tap only while the protocols of its
@@ -321,8 +326,9 @@ impl Graph {
         self.nodes.iter().map(|node| node.protocol)
     }
 
-    /// Where the graph can be after this layer.
-    /// Where the graph can be after this layer, and the nodes that took it.
+    /// Where the graph can be after this layer, and the node that took it: of those that
+    /// could, the one added first, for good. Nodes are added in the order of the
+    /// alternatives, so the first alternative that fits takes the layer.
     fn advance<'v>(
         &self,
         positions: u64,
@@ -332,15 +338,15 @@ impl Graph {
         // Only fields of the layer's own protocol are there.
         let own = |id: FieldId| id.is_of(protocol).then(|| read(id)).flatten();
         // Done, and more layers may follow: it stays done.
-        let (mut next, mut took) = (positions & DONE, 0);
-        for at in bits(positions & !(DONE | DONE_ENDED)) {
-            let node = &self.nodes[at];
-            if node.protocol == protocol && node.tests.iter().all(|t| t.holds(&own)) {
-                next |= self.after[at];
-                took |= 1 << at;
-            }
+        let done = positions & DONE;
+        let taker = bits(positions & !(DONE | DONE_ENDED)).find(|at| {
+            let node = &self.nodes[*at];
+            node.protocol == protocol && node.tests.iter().all(|t| t.holds(&own))
+        });
+        match taker {
+            Some(at) => (done | self.after[at], 1 << at),
+            None => (done, 0),
         }
-        (next, took)
     }
 
     /// Whether any node has a label.
@@ -608,8 +614,7 @@ impl Matching {
     /// The path that each graph in `range` with labels took, if it matched, innermost
     /// layer first. Only the path counts: a node that took a layer on a way that went
     /// nowhere does not. A path ends as late as it can, so that it names as many layers as
-    /// it can. If more than one way fits, such as when one VLAN tag could be either of
-    /// two optional VLAN nodes, the nodes added first take the layers.
+    /// it can. Each layer was taken by one node, the first added that fit.
     ///
     /// Graphs without labels are left out, but with `unlabelled`.
     pub(crate) fn path_in(
@@ -1086,10 +1091,11 @@ mod tests {
         let found = labels(std::slice::from_ref(&tagged), &[ETH, VLAN, VLAN, IPV4, UDP]);
         let all = [("eth", 0), ("v4", 3)];
         assert_eq!(found, all);
-        let plain = [("eth", 0), ("plain v4", 1), ("tcp", 2)];
+        // The IPv4 node past the optional VLANs was added first, so it takes IPv4 for
+        // good, and its way ends at TCP: "plain v4" is never reached.
         assert_eq!(
             labels(std::slice::from_ref(&tagged), &[ETH, IPV4, TCP, DNS]),
-            plain
+            []
         );
         // Repeated nodes may take no layer at all.
         let untagged = labels(std::slice::from_ref(&tagged), &[ETH, IPV4, UDP]);
