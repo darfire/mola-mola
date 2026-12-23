@@ -30,9 +30,16 @@ What sets it apart:
 
 ## Protocols
 
-Ethernet, VLAN, Linux cooked captures (SLL, SLL2), loopback, ARP, IPv4, IPv6 and its
-extension headers, ICMP, ICMPv6, TCP, UDP, VXLAN, DHCP, DHCPv6, DNS, TLS and X.509,
-HTTP/1.1, HTTP/2, HTTP/3, QUIC, gRPC and protobuf, WebSocket, SSH.
+| Kind | Protocols |
+|---|---|
+| Link | Ethernet, VLAN tags (802.1Q, stacked too), Linux cooked captures (SLL, SLL2), BSD and macOS loopback |
+| Network | IPv4, IPv6 and its extension headers, ARP, ICMP, ICMPv6 |
+| Transport | TCP, UDP, QUIC |
+| Tunnels | VXLAN |
+| Network services | DNS, DHCP, DHCPv6 |
+| Security | TLS and X.509 certificates, SSH |
+| Web | HTTP/1.1, HTTP/2, HTTP/3, WebSocket |
+| Messages | gRPC, with a Protocol Buffers decoder for its messages (with their definitions or without) |
 
 With the `decrypt` feature, TLS and QUIC can be read with keys from the application, and
 QUIC handshakes, which need none.
