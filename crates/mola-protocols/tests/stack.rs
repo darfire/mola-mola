@@ -158,8 +158,7 @@ fn a_stream_event_has_packet_layers_then_streams() {
         [
             "start: ipv4 > tcp*",
             "http request: ipv4 > tcp* > http | tcp > http",
-            // To packets, what streams carry is left over.
-            "undissected: ipv4 > tcp*",
+            // What the stream carries is not left over from the packet.
             "end: tcp*",
         ]
     );
@@ -248,4 +247,30 @@ fn workers_see_the_same_layers() {
         all.sort();
         assert_eq!(all, one, "{workers} workers");
     }
+}
+
+#[test]
+fn layers_say_what_they_carry() {
+    let datas = http_request();
+    let mut mola = Mola::new(mola_protocols::registry())
+        .on(PACKET, |log: &mut Vec<String>, e| {
+            for layer in e.packet_layers() {
+                log.push(format!("{} {:?}", layer.protocol, layer.payload));
+            }
+        })
+        .build(Vec::new())
+        .unwrap();
+    let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
+    let request = datas[1].len();
+    assert_eq!(
+        mola.finish(),
+        [
+            // The SYN: TCP carries nothing.
+            "ipv4 Some(20..40)".to_string(),
+            "tcp Some(40..40)".to_string(),
+            "ipv4 Some(20..".to_string() + &format!("{request})"),
+            // The request goes to TCP's stream, and the packet has no more layers.
+            "tcp Some(40..".to_string() + &format!("{request})"),
+        ]
+    );
 }

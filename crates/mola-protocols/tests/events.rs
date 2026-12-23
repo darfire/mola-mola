@@ -6,7 +6,8 @@ use mola_core::*;
 use mola_protocols::{ethernet, ipv4, registry, tcp, udp};
 
 /// A made-up protocol: each byte is a message, `H` for hello or `B` for bye,
-/// after one byte that says who is talking.
+/// after one byte that says who is talking. In a datagram, or at the start of each side
+/// of a TCP stream.
 const CHAT: ProtocolId = ProtocolId::new("chat");
 const NAME: FieldId = field!(FieldId::new(CHAT, "name", decode::unsigned).at(0..1));
 const HELLO: EventId = EventId::new(CHAT, "hello");
@@ -58,12 +59,61 @@ impl PacketDissector for Chat {
     }
 }
 
+/// The same over a TCP stream.
+struct ChatStream;
+
+impl StreamProtocol for ChatStream {
+    fn protocol(&self) -> ProtocolId {
+        CHAT
+    }
+
+    fn fields(&self) -> &'static [FieldId] {
+        &[]
+    }
+
+    fn events(&self) -> &'static [EventId] {
+        &[HELLO, BYE]
+    }
+
+    fn open(&self) -> Box<dyn StreamDissector> {
+        Box::new(ChatSides::default())
+    }
+}
+
+/// Whether each side said who it is.
+#[derive(Default)]
+struct ChatSides([bool; 2]);
+
+impl StreamDissector for ChatSides {
+    fn data(
+        &mut self,
+        data: &[u8],
+        context: &mut StreamContext<'_>,
+    ) -> Result<usize, DissectError> {
+        let named = &mut self.0[context.direction() as usize];
+        for (at, byte) in data.iter().enumerate() {
+            match byte {
+                _ if !*named => *named = true,
+                b'H' => context.event(HELLO, at..at + 1),
+                b'B' if context.wants(BYE) => context.event(BYE, at..at + 1),
+                _ => {}
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn gap(&mut self, _direction: Direction, _len: u64) -> Resync {
+        Resync::Continue
+    }
+}
+
 const PORT: u16 = 7000;
 
 fn chat<S>() -> Builder<S> {
     let mut registry = registry();
     registry
         .register(Chat)
+        .register_stream(ChatStream)
         .bind(tcp::service(PORT), CHAT)
         .bind(udp::service(PORT), CHAT);
     Mola::new(registry)
@@ -286,19 +336,25 @@ fn any_event_can_skip_its_connection() {
             "packet 1 3",
             "packet 2 3",
             "hello 3",
-            "packet 3 4",
+            "packet 3 3",
             "hello 4",
-            "packet 4 4",
-            "packet 5 4",
+            "packet 4 3",
+            "packet 5 3",
             "hello 6",
-            "packet 6 4",
+            "packet 6 3",
         ],
     );
 }
 
 #[test]
 fn skipping_does_nothing_without_tracking() {
-    let mut mola = chat()
+    // Chat in UDP alone needs no connections, unlike chat in TCP's streams.
+    let datagrams: Vec<_> = (0..2)
+        .flat_map(|_| [1, 2].map(|client| udp(client, &[1, b'H'])))
+        .collect();
+    let mut registry = registry();
+    registry.register(Chat).bind(udp::service(PORT), CHAT);
+    let mut mola = Mola::new(registry)
         .on(HELLO, |count: &mut usize, event| {
             assert_eq!(event.connection_id(), None);
             if let Some(connection) = event.connection() {
@@ -308,7 +364,7 @@ fn skipping_does_nothing_without_tracking() {
         })
         .build(0)
         .unwrap();
-    run(&mut mola, &conversations());
+    run(&mut mola, &datagrams);
     assert_eq!(mola.connection_stats(), ConnectionStats::default());
     assert_eq!(mola.finish(), 4);
 }

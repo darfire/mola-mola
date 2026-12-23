@@ -181,8 +181,29 @@ impl Registry {
             })
     }
 
+    /// A protocol that only has a packet dissector, bound to what a stream carries,
+    /// which no packet reaches.
+    pub(crate) fn packet_in_stream(&self) -> Option<ProtocolId> {
+        let mut bindings: Vec<_> = self.bindings.iter().collect();
+        // The same one each time.
+        bindings.sort_by_key(|(_, protocol)| protocol.name());
+        bindings.into_iter().find_map(|(selector, protocol)| {
+            let Selector::Protocol(carrier, _) = selector else {
+                return None;
+            };
+            let in_stream = self.packet.iter().any(|e| {
+                e.protocol == *carrier && e.connection.is_some_and(|connection| connection.streams)
+            });
+            let packet_only = self.index(*protocol).is_some()
+                && !self.streams.iter().any(|d| d.protocol() == *protocol);
+            (in_stream && packet_only).then_some(*protocol)
+        })
+    }
+
     /// Sends payloads marked with `selector` to `protocol`, replacing any
-    /// earlier binding. Has no effect while that protocol is unregistered.
+    /// earlier binding. Has no effect while that protocol is unregistered. A protocol
+    /// bound to what a stream carries, such as a TCP port, needs a
+    /// [stream protocol](StreamProtocol): building refuses one that only reads packets.
     pub fn bind(&mut self, selector: Selector, protocol: ProtocolId) -> &mut Self {
         self.bindings.insert(selector, protocol);
         self
@@ -204,6 +225,13 @@ impl Registry {
     pub fn keys(&self, protocol: ProtocolId) -> Option<&'static [FieldId]> {
         let entry = self.packet.iter().find(|e| e.protocol == protocol)?;
         Some(entry.keys)
+    }
+
+    /// How a protocol carries connections, or `None` if it does not or is not
+    /// registered.
+    pub fn connections(&self, protocol: ProtocolId) -> Option<crate::Connections> {
+        let entry = self.packet.iter().find(|e| e.protocol == protocol)?;
+        entry.connection
     }
 
     /// The registered dissector of a protocol.

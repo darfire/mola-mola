@@ -471,7 +471,8 @@ impl<'p> LayerContext<'_, 'p> {
 
     /// Says that the payload is the next piece of a stream, and where it goes,
     /// for protocols that carry connections. The engine puts the pieces back in
-    /// order and reports the stream.
+    /// order and reports the stream. The packet has no more layers: what the stream
+    /// carries is read from the stream.
     pub fn segment(&mut self, segment: crate::streams::Segment) {
         *self.segment = Some(segment);
     }

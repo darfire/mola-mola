@@ -1850,6 +1850,7 @@ impl<'r, H> Distributor<'r, H> {
                     protocol,
                     offset: range.start,
                     len: range.len(),
+                    payload: None,
                     error: result.as_ref().err().copied(),
                     source: FieldSource::Dissector {
                         dissector: &*entry.dissector,

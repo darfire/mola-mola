@@ -599,6 +599,7 @@ impl StreamContext<'_> {
             protocol: event.protocol(),
             offset: 0,
             len: bytes.len(),
+            payload: None,
             error: None,
             source: FieldSource::Message {
                 protocol: self.protocols.get(self.index),

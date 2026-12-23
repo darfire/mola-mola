@@ -184,7 +184,7 @@ fn packet_trees() {
         "\n  tcp [20..571]\n    src_port: 443 [20..22]\n",
         "\n  tls.certificate, stream bytes 71..1922 from 10.0.0.2:443 in connection 0\n    certificate_der: 30",
         "... (985 bytes) [",
-        "\n  payload, 531 bytes [40..571]\n",
+        "\n  stream, 531 bytes [40..571]\n",
     ] {
         assert!(one.contains(expected), "{expected:?} in {one}");
     }

@@ -290,6 +290,10 @@ pub struct Layer<'a> {
     pub offset: usize,
     /// Length of the layer, including everything it carries.
     pub len: usize,
+    /// What it carries, in the same bytes as [`offset`](Self::offset): its payload, or a
+    /// piece of one, also when that goes on to a stream, as TCP's does, and not to
+    /// another layer. None if it carries nothing, or if dissection failed.
+    pub payload: Option<Range<usize>>,
     /// Set if dissection failed. There can still be fields.
     pub error: Option<DissectError>,
     pub(crate) source: FieldSource<'a>,
@@ -445,6 +449,7 @@ impl<'a> Layer<'a> {
             protocol: self.protocol,
             offset: self.offset,
             len: self.len,
+            payload: self.payload,
             error: self.error,
             source: FieldSource::Owned(fields),
         }

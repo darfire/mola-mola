@@ -134,7 +134,6 @@ fn services_are_found_by_port() {
         registry
             .register(Service(LOW))
             .bind(udp::service(55), LOW)
-            .bind(tcp::service(80), LOW)
             .register(Service(HIGH))
             .bind(udp::service(5000), HIGH);
         let data = v4(protocol, payload);
@@ -161,7 +160,37 @@ fn services_are_found_by_port() {
     assert_eq!(last(17, &datagram(5000, 55, 9, b"a")), LOW);
     assert_eq!(last(17, &datagram(55, 5000, 9, b"a")), LOW);
     assert_eq!(last(17, &datagram(9, 80, 9, b"a")), udp::UDP);
-    assert_eq!(last(6, &segment(0x10, &[], b"a")), LOW);
+    // What TCP carries is its stream's, whatever the port.
+    assert_eq!(last(6, &segment(0x10, &[], b"a")), tcp::TCP);
+}
+
+#[test]
+fn packet_protocols_cannot_read_streams() {
+    struct Low;
+    impl PacketDissector for Low {
+        fn protocol(&self) -> ProtocolId {
+            ProtocolId::new("low")
+        }
+        fn fields(&self) -> &'static [FieldId] {
+            &[]
+        }
+        fn parse_frame(
+            &self,
+            _data: &[u8],
+            _context: &mut LayerContext<'_, '_>,
+        ) -> Result<Next, DissectError> {
+            Ok(Next::Done)
+        }
+    }
+    let low = ProtocolId::new("low");
+    let mut registry = mola_protocols::registry();
+    registry.register(Low).bind(tcp::service(80), low);
+    let error = Mola::new(registry).build(()).err();
+    assert_eq!(error, Some(BuildError::PacketInStream(low)));
+    assert_eq!(
+        error.unwrap().to_string(),
+        "`low` is bound to what a stream carries, but it has no stream protocol"
+    );
 }
 
 /// The usual options of a SYN, then selective acknowledgment of two blocks.
@@ -206,7 +235,9 @@ fn tcp_fields_and_payload() {
             ("sack_end", 6u8.into()),
         ]
     );
-    assert_eq!(events[2], no_dissector(80, 3));
+    // The payload is the stream's, not left over.
+    assert_eq!(events.len(), 2);
+    assert_eq!(layers(&events)[1].payload, Some(80..83));
 }
 
 #[test]

@@ -3,6 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -37,8 +38,9 @@ pub fn run(file: &Path, options: &Options) -> Result<(), Failure> {
         return run_parallel(file, options, registry, stops);
     }
     let mut reader = CaptureReader::open(file).map_err(|e| in_file(file, e))?;
+    let printer = Printer::new(registry.clone(), options, stops.clone());
     let mut mola = events(&registry, stops)
-        .build(Printer::new(registry.clone(), options))
+        .build(printer)
         .expect("only registered protocols are asked for");
     let mut out = BufWriter::new(io::stdout().lock());
     let mut last = 0;
@@ -101,7 +103,7 @@ fn run_parallel(
     stops: Vec<ProtocolId>,
 ) -> Result<(), Failure> {
     let reader = ChunkReader::open(file).map_err(|e| in_file(file, e))?;
-    let parallel = events(&registry, stops)
+    let parallel = events(&registry, stops.clone())
         .parallel(options.workers, crate::keys::distribution_keys())
         .expect("only registered protocols are asked for");
     let (send, receive) = sync_channel::<Batch>(options.workers * 4);
@@ -114,7 +116,7 @@ fn run_parallel(
     };
     let mut capture = Until::new(reader, stopped);
     let make_output = |_| Output {
-        printer: Printer::new(registry.clone(), options),
+        printer: Printer::new(registry.clone(), options, stops.clone()),
         batch: Batch::default(),
         send: send.clone(),
         pool: Arc::clone(&pool),
@@ -296,6 +298,8 @@ struct Printer {
     whole: String,
     /// The reassembled payload being printed.
     group: Option<(usize, Option<Piece>)>,
+    /// Protocols whose payload is left alone.
+    stops: Vec<ProtocolId>,
     // For JSON.
     undissected: String,
     groups: Vec<Group>,
@@ -312,9 +316,10 @@ impl Print for Printer {
 }
 
 impl Printer {
-    fn new(registry: Registry, options: &Options) -> Self {
+    fn new(registry: Registry, options: &Options, stops: Vec<ProtocolId>) -> Self {
         Self {
             registry,
+            stops,
             json: options.json,
             full: options.full,
             number: None,
@@ -370,6 +375,7 @@ impl Printer {
     }
 
     fn layer(&mut self, origin: &Origin<'_>, layer: &Layer<'_>) {
+        let stream = self.stream(layer);
         if self.json {
             let full = self.full;
             let out = match self.json_group(origin) {
@@ -379,7 +385,7 @@ impl Printer {
             if !out.is_empty() {
                 out.push(',');
             }
-            json_layer(out, layer, full);
+            json_layer(out, layer, full, stream);
             return;
         }
         self.text_group(origin);
@@ -399,9 +405,28 @@ impl Printer {
         if separator == ' ' {
             out.push(')');
         }
+        if let Some(stream) = &stream {
+            let _ = write!(out, "  +{} bytes of stream", stream.len());
+        }
         if self.full {
             describe(&mut self.details, layer);
+            if let Some(Range { start, end }) = stream {
+                let len = end - start;
+                let _ = writeln!(self.details, "  {len} bytes of stream  [{start}..{end}]");
+            }
         }
+    }
+
+    /// What the layer hands on to its connection's stream, as TCP does, unless that
+    /// is left alone or empty.
+    fn stream(&self, layer: &Layer<'_>) -> Option<Range<usize>> {
+        let connections = self.registry.connections(layer.protocol)?;
+        let payload = layer
+            .payload
+            .clone()
+            .filter(|payload| !payload.is_empty())?;
+        let wanted = connections.streams && !self.stops.contains(&layer.protocol);
+        wanted.then_some(payload)
     }
 
     fn undissected(&mut self, origin: &Origin<'_>, rest: &Undissected) {
@@ -624,15 +649,20 @@ fn json_discard(discard: &Discard) -> String {
     )
 }
 
-fn json_layer(out: &mut String, layer: &Layer<'_>, full: bool) {
+fn json_layer(out: &mut String, layer: &Layer<'_>, full: bool, stream: Option<Range<usize>>) {
     let error = layer
         .error
         .map_or("null".to_owned(), |e| json_string(&e.to_string()));
     let _ = write!(
         out,
-        "{{\"protocol\":\"{}\",\"offset\":{},\"len\":{},\"error\":{error},\"fields\":[",
+        "{{\"protocol\":\"{}\",\"offset\":{},\"len\":{},\"error\":{error},",
         layer.protocol, layer.offset, layer.len
     );
+    if let Some(Range { start, end }) = stream {
+        let len = end - start;
+        let _ = write!(out, "\"stream\":{{\"offset\":{start},\"len\":{len}}},");
+    }
+    out.push_str("\"fields\":[");
     let mut first = true;
     layer.visit_fields(|field| {
         if field.id().is_detail() && !full {

@@ -353,7 +353,11 @@ fn a_tcp_segment_is_no_message() {
     let data = segment(false, 100, 0x10, &prefixed(&query("example.org")));
     let events = run_on(LinkType::IPV4, &data);
     assert_eq!(names(&events), ["ipv4", "tcp"]);
-    assert!(matches!(events.last(), Some(EventKind::Undissected { .. })));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, EventKind::Undissected { .. }))
+    );
 }
 
 #[test]

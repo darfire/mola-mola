@@ -75,7 +75,6 @@ fn analyzer(only: Option<u64>) -> Result<Mola<Tree>, BuildError> {
         .on(UNDISSECTED, |tree: &mut Tree, rest| {
             let range = rest.offset..rest.offset + rest.len;
             let reason = match rest.reason {
-                // A stream's protocol may still read it, with what came before.
                 UndissectedReason::NoDissector => String::new(),
                 reason => format!(" ({reason})"),
             };
@@ -192,6 +191,11 @@ fn packet(tree: &mut Tree, event: &mut PacketEvent<'_>) {
         }
         out.push('\n');
         layer.visit_fields(|f| field(out, &f));
+        // What TCP hands on to its stream, which has events of its own.
+        let payload = layer.payload.clone().filter(|p| !p.is_empty());
+        if let Some(payload) = payload.filter(|_| layer.protocol == tcp::TCP) {
+            let _ = writeln!(out, "  stream, {} bytes{}", payload.len(), At(&payload));
+        }
     }
     out.push_str(&notes);
     out.push('\n');

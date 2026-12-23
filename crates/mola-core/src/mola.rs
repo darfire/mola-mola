@@ -914,6 +914,18 @@ struct Place {
     len: usize,
     /// Its protocol's index in the registry.
     entry: usize,
+    /// What it carries, in the same bytes.
+    payload: Option<(usize, usize)>,
+}
+
+/// What a layer carries, from what its dissector returned, in the bytes the layer is in.
+fn payload_of(next: &Result<Next, DissectError>, offset: usize) -> Option<(usize, usize)> {
+    match next {
+        Ok(Next::Payload(payload) | Next::Fragment(payload)) => {
+            Some((offset + payload.start, offset + payload.end))
+        }
+        Ok(Next::Done) | Err(_) => None,
+    }
 }
 
 /// Something found in a packet, noted until the filter is decided, or for
@@ -1095,6 +1107,7 @@ impl<S> Walk<'_, S> {
                 offset,
                 len: layer_data.len(),
                 entry: index,
+                payload: payload_of(&parsed.next, offset),
             };
 
             // 5. If its connection matters, say what the layer means for that: a piece of a
@@ -1137,13 +1150,14 @@ impl<S> Walk<'_, S> {
                 self.lower = Some(place);
             }
 
-            // 7. Move on to what it carries.
+            // 7. Move on to what it carries, unless that is a piece of a stream, such as
+            // TCP's: then it belongs to the stream, not to more layers of the packet.
             let (payload, fragment) = match parsed.next {
                 Ok(Next::Payload(payload)) => (payload, None),
                 Ok(Next::Fragment(payload)) => (payload, Some(parsed.fragment)),
                 Ok(Next::Done) | Err(_) => break,
             };
-            if plan.stop[index] {
+            if plan.stop[index] || parsed.segment.is_some() {
                 break;
             }
             parent = Some(index);
@@ -1661,6 +1675,7 @@ fn layer<'a>(
             protocol: entry.protocol,
             offset: place.offset,
             len: place.len,
+            payload: place.payload.map(|(start, end)| start..end),
             error,
             source: FieldSource::Dissector {
                 dissector: &*entry.dissector,
@@ -1686,6 +1701,7 @@ fn layer_of<'a>(
         protocol: entry.protocol,
         offset: place.offset,
         len: place.len,
+        payload: place.payload.map(|(start, end)| start..end),
         error,
         source: FieldSource::Dissector {
             dissector: &*entry.dissector,
@@ -2442,6 +2458,7 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                         protocol: event.protocol(),
                         offset: 0,
                         len: bytes.len(),
+                        payload: None,
                         error: None,
                         source: FieldSource::Message {
                             protocol,
@@ -2734,13 +2751,14 @@ impl<'a> PacketLayers<'a> {
                     offset,
                     len: data.len(),
                     entry: index,
+                    payload: payload_of(&parsed.next, offset),
                 };
                 let error = parsed.next.as_ref().err().copied();
                 // The rest of the payload is elsewhere.
                 *verifiable &= !matches!(parsed.next, Ok(Next::Fragment(_)));
                 let later = parsed.fragment.unwrap_or(UNPLACED).offset != 0;
                 *range = match parsed.next {
-                    _ if plan.stop[index] => 0..0,
+                    _ if plan.stop[index] || parsed.segment.is_some() => 0..0,
                     // Only a first fragment makes sense alone.
                     Ok(Next::Fragment(_)) if later => 0..0,
                     Ok(Next::Payload(p) | Next::Fragment(p)) => offset + p.start..offset + p.end,

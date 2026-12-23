@@ -39,6 +39,11 @@ pub enum BuildError {
     Cycle(ProtocolId),
     /// Two nodes of a filter's graph have this label; a label names one node.
     SameLabel(&'static str),
+    /// A protocol with only a [packet dissector](crate::PacketDissector) is
+    /// [bound](crate::Registry::bind) to what a stream carries, such as a TCP port.
+    /// What streams carry is read from the stream, so no packet reaches it: it needs a
+    /// [stream protocol](crate::StreamProtocol).
+    PacketInStream(ProtocolId),
 }
 
 impl fmt::Display for BuildError {
@@ -67,6 +72,10 @@ impl fmt::Display for BuildError {
             Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
             Self::Cycle(id) => write!(f, "a filter comes back to `{id}`"),
             Self::SameLabel(label) => write!(f, "two nodes of a filter are labelled `{label}`"),
+            Self::PacketInStream(id) => write!(
+                f,
+                "`{id}` is bound to what a stream carries, but it has no stream protocol"
+            ),
         }
     }
 }
@@ -129,6 +138,9 @@ impl Plan {
         filter: Option<&[Graph]>,
         needs: &Needs,
     ) -> Result<Self, BuildError> {
+        if let Some(protocol) = registry.packet_in_stream() {
+            return Err(BuildError::PacketInStream(protocol));
+        }
         let count = registry.entries().len();
         let mut stop = vec![false; count].into_boxed_slice();
         for protocol in &needs.stop {
