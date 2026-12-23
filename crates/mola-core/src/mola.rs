@@ -13,7 +13,8 @@ use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::drops::{At, Drops, LayersPlace, Rule, StreamsPlace};
 use crate::event::FieldSource;
 use crate::events::{
-    Asking, Asks, Callback, Callbacks, ConnectionStart, ProtocolEvent, Slot, States, bit,
+    Asking, Asks, At as WaitsAt, Callback, Callbacks, ConnectionStart, Kind, ProtocolEvent, Slot,
+    States, UNPLACED as UNPLACED_GRAPH, bit,
 };
 use crate::graph::{Matching, OnPath};
 use crate::keys::Key;
@@ -92,6 +93,51 @@ pub(crate) struct Setup<S> {
     initial: Vec<Initial>,
     filters: Filters,
     zones: Zones,
+    /// The graphs of graph taps, to tell which nodes take which layers.
+    nodes: Vec<Graph>,
+}
+
+/// Says where the callbacks on graphs wait: which of `graphs` is theirs, by owner, and
+/// that each callback on a node is for an event of the node's protocol.
+fn place_callbacks<S>(
+    callbacks: &mut Callbacks<S>,
+    (graphs, index_of): (&[Graph], &[(Option<usize>, usize)]),
+    registry: &Registry,
+) -> Result<(), BuildError> {
+    let mut failed = None;
+    let carries = |protocol: ProtocolId| {
+        let entries = registry.entries().iter();
+        entries
+            .filter(|entry| entry.protocol == protocol)
+            .any(|entry| entry.connection.is_some())
+    };
+    callbacks.visit(&mut |kind, owner, at| {
+        let graph = index_of
+            .iter()
+            .find(|(of, _)| *of == owner)
+            .map(|(_, index)| *index);
+        match (*at, graph) {
+            (WaitsAt::Graph(UNPLACED_GRAPH), Some(graph)) if !matches!(kind, Kind::Whole) => {
+                *at = WaitsAt::Graph(graph);
+            }
+            (WaitsAt::Graph(UNPLACED_GRAPH), _) => *at = WaitsAt::Anywhere,
+            (WaitsAt::Node(UNPLACED_GRAPH, node), Some(graph)) => {
+                let protocol = graphs[graph].protocol_of(node);
+                let fits = protocol.is_some_and(|protocol| match kind {
+                    Kind::Layer(of) | Kind::Stream(of) => of == protocol,
+                    Kind::Event(event) => event.protocol() == protocol,
+                    Kind::Connection => carries(protocol),
+                    Kind::Whole => false,
+                });
+                if let (false, Some(protocol)) = (fits, protocol) {
+                    failed.get_or_insert(BuildError::NotAtNode(protocol));
+                }
+                *at = WaitsAt::Node(graph, node);
+            }
+            _ => {}
+        }
+    });
+    failed.map_or(Ok(()), Err)
 }
 
 /// What tells connections apart beyond their endpoints.
@@ -133,6 +179,8 @@ pub(crate) struct Live<S> {
     matching: Matching,
     /// How far the graphs of zones got.
     zones: Matching,
+    /// How far the graphs of graph taps got.
+    nodes: Matching,
     /// For events that no packet caused, such as timeouts.
     last_packet: u64,
     packets: u64,
@@ -157,6 +205,9 @@ pub struct Builder<S> {
     connection_limits: ConnectionLimits,
     memory: Option<usize>,
     zones: Vec<(Graph, Vec<&'static str>)>,
+    /// The graph of the application's own callbacks, and those of taps.
+    graph: Option<Graph>,
+    tap_graphs: Vec<Option<Graph>>,
 }
 
 impl<S> Mola<S> {
@@ -176,6 +227,8 @@ impl<S> Mola<S> {
             connection_limits: ConnectionLimits::default(),
             memory: None,
             zones: Vec::new(),
+            graph: None,
+            tap_graphs: Vec::new(),
         }
     }
 }
@@ -245,13 +298,29 @@ impl<S> Builder<S> {
         self
     }
 
+    /// Gives the application's own callbacks a graph, built by `build`, that says which
+    /// protocols may follow which and, node by node, the events they wait for; see
+    /// [`GraphBuilder`](crate::GraphBuilder). Replaces any [filter](Self::filter): the
+    /// application's callbacks then see every packet, and those on nodes the layers their
+    /// nodes took.
+    pub fn graph(mut self, build: impl FnOnce(&crate::GraphBuilder<S>)) -> Self {
+        let builder = crate::GraphBuilder::new();
+        build(&builder);
+        let (graph, callbacks) = builder.finish();
+        self.callbacks.append(callbacks);
+        self.graph = Some(graph);
+        self.filter = None;
+        self
+    }
+
     /// Adds a tap: another analysis of the same packets, with a state of its
     /// own. The handle gives that state back, from the engine that this builds.
     pub fn tap<C: Clone + Send + 'static>(mut self, tap: Tap<C>) -> (Self, TapHandle<C>) {
         let index = self.taps.len();
-        let (initial, filter, callbacks) = tap.into_parts();
+        let (initial, (filter, graph), callbacks) = tap.into_parts();
         self.taps.push(initial);
         self.tap_filters.push(filter);
+        self.tap_graphs.push(graph);
         self.callbacks.add(callbacks, index);
         (self, TapHandle::new(index))
     }
@@ -420,6 +489,23 @@ impl<S> Builder<S> {
                 return Err(BuildError::NoSuchLabel(label));
             }
         }
+        let owners = std::iter::once((None, self.graph));
+        let owners = owners.chain(
+            self.tap_graphs
+                .into_iter()
+                .enumerate()
+                .map(|(i, g)| (Some(i), g)),
+        );
+        let mut nodes = Vec::new();
+        let mut index_of = Vec::new();
+        for (owner, graph) in owners {
+            if let Some(graph) = graph {
+                crate::plan::check(&graph, &self.registry)?;
+                index_of.push((owner, nodes.len()));
+                nodes.push(graph);
+            }
+        }
+        place_callbacks(&mut callbacks, (&nodes, &index_of), &self.registry)?;
         let (zone_graphs, zone_labels) = self.zones.into_iter().unzip();
         let zones = Zones {
             graphs: zone_graphs,
@@ -488,6 +574,7 @@ impl<S> Builder<S> {
             connection_limits: self.connection_limits,
             memory: self.memory,
             zones,
+            nodes,
             initial: self.taps,
             filters,
         })
@@ -763,6 +850,7 @@ impl<S> Live<S> {
             keys: Vec::new(),
             matching: Matching::default(),
             zones: Matching::default(),
+            nodes: Matching::default(),
             last_packet: 0,
             packets: 0,
             bytes: 0,
@@ -800,6 +888,7 @@ impl<S> Live<S> {
                     choice: None,
                     marks: Marks::NONE,
                     steps: Steps::NONE,
+                    nodes: Nodes::NONE,
                 };
                 callback.call(&mut self.state, &mut notice);
             }
@@ -856,6 +945,7 @@ impl<S> Live<S> {
         let mut keys = Keys(recycle(walk.live.keys.pop().unwrap_or_default()));
         walk.live.matching.start(setup.plan.graphs());
         walk.live.zones.start(&setup.zones.graphs);
+        walk.live.nodes.start(&setup.nodes);
         walk.live.selectors.clear();
         let start = Selector::LinkType(packet.link_type);
         walk.live.selectors.push(start);
@@ -892,6 +982,7 @@ impl<S> Live<S> {
                 streams: InStreams::of(setup, None),
                 marks: Marks::NONE,
                 steps: Steps::NONE,
+                nodes: Nodes::of(setup, None),
             };
             live.tracker
                 .expire(now, &mut |out| end_connection(callbacks, state, &at, out));
@@ -940,6 +1031,7 @@ impl<S> Live<S> {
             streams: InStreams::of(setup, None),
             marks: Marks::NONE,
             steps: Steps::NONE,
+            nodes: Nodes::of(setup, None),
             packet: live.last_packet,
             timestamp: None,
             pieces: None,
@@ -1163,6 +1255,12 @@ impl<S> Walk<'_, S> {
                 let read = |id: FieldId| layer_value(id, layer_data, own);
                 let (graphs, tag) = (&self.setup.zones.graphs, Some(live.steps.len()));
                 live.zones.advance(graphs, protocol, &read, tag);
+            }
+            if !self.setup.nodes.is_empty() {
+                let own = &keys.0[own_keys..];
+                let read = |id: FieldId| layer_value(id, layer_data, own);
+                let tag = Some(live.steps.len());
+                live.nodes.advance(&self.setup.nodes, protocol, &read, tag);
             }
             // Now the filter can test the layer's fields.
             if !self.matched {
@@ -1561,6 +1659,7 @@ impl<S> Walk<'_, S> {
                 choice: None,
                 marks: Marks(marks.as_ref()),
                 steps: Steps(Some(&steps)),
+                nodes: Nodes::NONE,
             };
             for callback in callbacks {
                 callback.call(&mut live.state, &mut notice);
@@ -1593,6 +1692,7 @@ impl<S> Walk<'_, S> {
             notice.marks = Marks(marks.as_ref());
             let steps = steps.asking(&live.tracker);
             notice.steps = Steps(Some(&steps));
+            notice.nodes = Nodes::of(setup, Some((&live.nodes, index)));
             // Its own connection, if it is to have one, is not known yet.
             if track.is_none() {
                 notice.connection = Link::within(&live.tracker, &self.within);
@@ -1627,6 +1727,7 @@ impl<S> Walk<'_, S> {
                 track,
                 keys,
                 (streams, Marks(marks.as_ref()), Steps(Some(&steps))),
+                Nodes::of(setup, Some((&live.nodes, index))),
             );
             if within.is_some() {
                 self.within = within;
@@ -1666,6 +1767,7 @@ impl<S> Walk<'_, S> {
                 choice: None,
                 marks: Marks(marks.as_ref()),
                 steps: Steps(Some(&steps)),
+                nodes: Nodes::of(setup, Some((&live.nodes, index))),
             };
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
                 callback.call(&mut live.state, &mut notice);
@@ -1830,6 +1932,7 @@ fn layer<'a>(
         choice: None,
         marks: Marks::NONE,
         steps: Steps::NONE,
+        nodes: Nodes::NONE,
     }
 }
 
@@ -2370,6 +2473,7 @@ fn follow<S>(
     track: &Track,
     keys: &[Key<'_>],
     (streams, marks, steps): (Option<InStreams<'_>>, Marks<'_>, Steps<'_>),
+    nodes: Nodes<'_>,
 ) -> (Option<(Id, ConnectionId)>, u64) {
     let entries = setup.registry.entries();
     let entry = &entries[place.entry];
@@ -2411,12 +2515,15 @@ fn follow<S>(
         streams,
         marks,
         steps,
+        nodes,
     };
     let id = (entry.protocol, key);
     let mut within = None;
+    let mut started = false;
     let done = tracker.track(seen, segment, &mut |out| {
         if let Out::Connection(_, info, _) = &out {
             within = Some((id, info.id));
+            started = info.started;
         }
         // Others may be evicted before this one is known.
         let ours = within.is_some();
@@ -2440,11 +2547,15 @@ fn follow<S>(
                 streams,
                 marks: Marks::NONE,
                 steps: Steps::NONE,
+                nodes: at.nodes.without_packet(),
                 ..at
             };
             connection(&setup.callbacks, state, &alone, out);
         }
     });
+    if let Some(nodes) = at.nodes.at_connection().filter(|_| started) {
+        tracker.remember_nodes(&id, nodes);
+    }
     (within, done)
 }
 
@@ -2538,6 +2649,90 @@ struct Source<'a> {
     marks: Marks<'a>,
     /// The layers of that packet, up to the connection's.
     steps: Steps<'a>,
+    /// Which nodes of graph taps took its layers.
+    nodes: Nodes<'a>,
+}
+
+/// Which nodes of the graphs of graph taps took an event's layer.
+#[derive(Clone, Copy)]
+pub(crate) struct Nodes<'a>(Option<NodesOf<'a>>);
+
+impl std::fmt::Debug for Nodes<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Nodes")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NodesOf<'a> {
+    graphs: &'a [Graph],
+    /// How far they went in the packet at hand, if a packet of the event's own caused it,
+    /// and the tag of the event's own layer, or of its connection's.
+    matching: Option<(&'a Matching, usize)>,
+}
+
+impl<'a> Nodes<'a> {
+    pub(crate) const NONE: Self = Self(None);
+
+    fn of<S>(setup: &'a Setup<S>, matching: Option<(&'a Matching, usize)>) -> Self {
+        let graphs = &setup.nodes[..];
+        Self((!graphs.is_empty()).then_some(NodesOf { graphs, matching }))
+    }
+
+    /// The same, for events that no packet of theirs caused.
+    fn without_packet(self) -> Self {
+        Self(self.0.map(|of| NodesOf {
+            matching: None,
+            ..of
+        }))
+    }
+
+    /// For each graph, the node that took the connection's layer and where the graph was
+    /// after it, to remember for events without its packet.
+    fn at_connection(&self) -> Option<Box<[(u8, u64)]>> {
+        let of = self.0?;
+        let (matching, tag) = of.matching?;
+        let after = matching.after_tag(tag)?;
+        let each = (0..of.graphs.len()).map(|graph| {
+            let node = matching.taken(graph, tag).unwrap_or(u8::MAX);
+            (node, after.get(graph).copied().unwrap_or(0))
+        });
+        Some(each.collect())
+    }
+
+    /// The node of graph `graph` that took the layer of an event in `path`: of the packet
+    /// at hand, of its connection, or of a stream in it. Without the connection's packet,
+    /// what was `remembered` of its first one counts, or else a guess from its protocol.
+    pub(crate) fn taken(
+        &self,
+        graph: usize,
+        path: StreamStack<'_>,
+        remembered: Option<&[(u8, u64)]>,
+    ) -> Option<u8> {
+        let of = self.0?;
+        let nodes = of.graphs.get(graph)?;
+        let mut entries = path.iter();
+        let Some(connection) = entries.next() else {
+            let (matching, tag) = of.matching?;
+            return matching.taken(graph, tag);
+        };
+        let remembered = remembered.and_then(|all| all.get(graph).copied());
+        // Numbered streams are no layer of their own for nodes.
+        let mut inside = entries.filter(|entry| entry.stream.is_none()).peekable();
+        if inside.peek().is_none() {
+            return match (of.matching, remembered) {
+                (Some((matching, tag)), _) => matching.taken(graph, tag),
+                (None, Some((node, _))) => (node != u8::MAX).then_some(node),
+                (None, None) => nodes.first_of(connection.protocol),
+            };
+        }
+        let start = match (of.matching, remembered) {
+            (Some((matching, tag)), _) => *matching.after_tag(tag)?.get(graph)?,
+            (None, Some((_, after))) => after,
+            (None, None) => nodes.after_any(connection.protocol),
+        };
+        nodes.node_in_streams(start, inside.map(|entry| entry.protocol))
+    }
 }
 
 /// Where the graphs of filters were at the layer of a connection, to tell which taps
@@ -2632,6 +2827,7 @@ impl<'a> Source<'a> {
             choice: None,
             marks: self.marks,
             steps: self.steps,
+            nodes: self.nodes,
         }
     }
 }
@@ -2910,6 +3106,7 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                         choice: Some(choice),
                         marks: at.marks,
                         steps: at.steps,
+                        nodes: at.nodes,
                     },
                 );
             }
@@ -2945,6 +3142,7 @@ fn discarded<S>(
             choice: None,
             marks: Marks::NONE,
             steps: Steps::NONE,
+            nodes: Nodes::NONE,
         };
         callback.call(state, &mut notice);
     }

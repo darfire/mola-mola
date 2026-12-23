@@ -47,6 +47,8 @@ pub enum BuildError {
     /// A [zone](crate::Builder::connection_zone) names a label that its graph does not
     /// have.
     NoSuchLabel(&'static str),
+    /// A callback is on a node of this protocol, which does not make its event.
+    NotAtNode(ProtocolId),
 }
 
 impl fmt::Display for BuildError {
@@ -79,6 +81,9 @@ impl fmt::Display for BuildError {
                 f,
                 "`{id}` is bound to what a stream carries, but it has no stream protocol"
             ),
+            Self::NotAtNode(id) => {
+                write!(f, "an event is on a `{id}` node, which does not make it")
+            }
             Self::NoSuchLabel(label) => write!(
                 f,
                 "a zone names label `{label}`, which its graph does not have"

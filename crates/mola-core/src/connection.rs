@@ -33,6 +33,9 @@ pub(crate) struct Facts {
     // Most connections have none: one word for them, rather than a vector's three.
     #[allow(clippy::box_collection)]
     pub streams: Option<Box<Vec<Skipped>>>,
+    /// For each graph of graph taps, the node that took its layer in its first packet
+    /// (`u8::MAX` for none), and where the graph was after it.
+    pub nodes: Option<Box<[(u8, u64)]>>,
 }
 
 /// A stream that taps are done with, as [`StreamStack::stream_entries`] names it, and the

@@ -13,7 +13,7 @@ use crate::connections::Id;
 
 use crate::drops::Rule;
 use crate::keys::Key;
-use crate::mola::{Marks, Steps};
+use crate::mola::{Marks, Nodes, Steps};
 use crate::panics;
 use crate::stack::Stack;
 use crate::stream_stack::StreamStack;
@@ -42,6 +42,7 @@ pub struct Notice<'a, T> {
     pub(crate) choice: Option<&'a Cell<Option<ReadAs>>>,
     pub(crate) marks: Marks<'a>,
     pub(crate) steps: Steps<'a>,
+    pub(crate) nodes: Nodes<'a>,
 }
 
 impl<'a, T> Notice<'a, T> {
@@ -446,12 +447,26 @@ impl Asks {
 pub trait Asking {
     #[doc(hidden)]
     fn asks(&self) -> Option<&Asks>;
+
+    /// The node of graph `graph` that took the event's own layer, if one did.
+    #[doc(hidden)]
+    fn taken(&self, _graph: usize) -> Option<u8> {
+        None
+    }
 }
 
 impl<T> Asking for Notice<'_, T> {
     fn asks(&self) -> Option<&Asks> {
         let asks = self.connection.asks().or(self.marks.asks());
         asks.or(self.steps.asks())
+    }
+
+    fn taken(&self, graph: usize) -> Option<u8> {
+        let remembered = self
+            .connection
+            .get()
+            .and_then(|of| of.facts.nodes.as_deref());
+        self.nodes.taken(graph, self.path, remembered)
     }
 }
 
@@ -491,6 +506,20 @@ enum Of<S, E: EventType> {
     Tap(Box<OfTap<E>>),
 }
 
+/// Where in its graph a callback waits for its event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum At {
+    /// Wherever it happens.
+    Anywhere,
+    /// Where a node of this graph took the event's layer.
+    Graph(usize),
+    /// Where this node of this graph took it.
+    Node(usize, u8),
+}
+
+/// A graph whose index is not known yet.
+pub(crate) const UNPLACED: usize = usize::MAX;
+
 /// A registered callback.
 pub struct Callback<S, E: EventType> {
     function: Of<S, E>,
@@ -500,6 +529,7 @@ pub struct Callback<S, E: EventType> {
     bit: u64,
     /// Whether its panics are caught.
     catches: bool,
+    at: At,
 }
 
 impl<S, E: EventType> Callback<S, E> {
@@ -509,7 +539,14 @@ impl<S, E: EventType> Callback<S, E> {
             tap: 0,
             bit: bit(None),
             catches: false,
+            at: At::Anywhere,
         }
+    }
+
+    /// The same, waiting for its event there.
+    pub(crate) fn at(mut self, at: At) -> Self {
+        self.at = at;
+        self
     }
 
     /// A callback of a tap, with a state of type `C`.
@@ -526,7 +563,21 @@ impl<S, E: EventType> Callback<S, E> {
             tap: 0,
             bit: 0,
             catches: false,
+            at: At::Anywhere,
         }
+    }
+
+    /// The same callback of the application's state `S`, as one of a tap with that state.
+    fn into_tap(self) -> Callback<(), E>
+    where
+        S: 'static,
+    {
+        let function = match self.function {
+            Of::Main(function) => function,
+            Of::Tap(_) => unreachable!("only callbacks of the application move to a tap"),
+        };
+        let callback = Callback::<(), E>::of_tap::<S>(move |state, data| function(state, data));
+        callback.at(self.at)
     }
 
     /// The same callback, in an engine whose application state is `T`.
@@ -539,6 +590,7 @@ impl<S, E: EventType> Callback<S, E> {
             tap,
             bit: bit(Some(tap)),
             catches: self.catches,
+            at: self.at,
         }
     }
 
@@ -546,6 +598,12 @@ impl<S, E: EventType> Callback<S, E> {
     pub(crate) fn call(&self, states: &mut States<S>, data: &mut E::Data<'_>) {
         if states.active & self.bit == 0 {
             return;
+        }
+        match self.at {
+            At::Anywhere => {}
+            At::Graph(graph) if data.taken(graph).is_some() => {}
+            At::Node(graph, node) if data.taken(graph) == Some(node) => {}
+            _ => return,
         }
         if self.catches {
             self.call_caught(states, data);
@@ -629,7 +687,119 @@ impl<S> Default for Callbacks<S> {
     }
 }
 
+/// What a list of callbacks is for, to check where in a graph they can wait.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Kind {
+    /// The layers of a protocol.
+    Layer(ProtocolId),
+    /// An event that a protocol declares.
+    Event(EventId),
+    /// A connection's start, packets and end.
+    Connection,
+    /// What a protocol's streams carry, and what happens to them.
+    Stream(ProtocolId),
+    /// Something about a whole packet, or about nothing in a graph.
+    Whole,
+}
+
 impl<S> Callbacks<S> {
+    /// Calls `visit` with what each callback is for, whose it is (`None` for the
+    /// application's own), and where it waits, which it may change.
+    pub(crate) fn visit(&mut self, visit: &mut dyn FnMut(Kind, Option<usize>, &mut At)) {
+        fn all<S, E: EventType>(
+            list: &mut [Callback<S, E>],
+            kind: Kind,
+            visit: &mut dyn FnMut(Kind, Option<usize>, &mut At),
+        ) {
+            for c in list {
+                let owner = matches!(c.function, Of::Tap(_)).then_some(c.tap);
+                visit(kind, owner, &mut c.at);
+            }
+        }
+        fn keyed<S, K: Copy, E: EventType>(
+            list: &mut [(K, Callback<S, E>)],
+            kind: impl Fn(K) -> Kind,
+            visit: &mut dyn FnMut(Kind, Option<usize>, &mut At),
+        ) {
+            for (key, c) in list {
+                let owner = matches!(c.function, Of::Tap(_)).then_some(c.tap);
+                visit(kind(*key), owner, &mut c.at);
+            }
+        }
+        keyed(&mut self.layer, Kind::Layer, visit);
+        keyed(&mut self.protocol, Kind::Event, visit);
+        all(&mut self.packet, Kind::Whole, visit);
+        all(&mut self.undissected, Kind::Whole, visit);
+        all(&mut self.discarded, Kind::Whole, visit);
+        all(&mut self.connection_start, Kind::Connection, visit);
+        all(&mut self.connection_packet, Kind::Connection, visit);
+        all(&mut self.connection_end, Kind::Connection, visit);
+        keyed(&mut self.stream_data, Kind::Stream, visit);
+        keyed(&mut self.stream_gap, Kind::Stream, visit);
+        keyed(&mut self.stream_end, Kind::Stream, visit);
+        keyed(&mut self.stream_retransmission, Kind::Stream, visit);
+        keyed(&mut self.stream_out_of_order, Kind::Stream, visit);
+        keyed(&mut self.stream_conflict, Kind::Stream, visit);
+        all(&mut self.stream_unrecognized, Kind::Whole, visit);
+        all(&mut self.panicked, Kind::Whole, visit);
+    }
+
+    /// These callbacks of the application's state, as those of a tap with that state.
+    pub(crate) fn into_tap(self) -> Callbacks<()>
+    where
+        S: 'static,
+    {
+        fn all<S: 'static, E: EventType>(list: Vec<Callback<S, E>>) -> Vec<Callback<(), E>> {
+            list.into_iter().map(Callback::into_tap).collect()
+        }
+        fn keyed<S: 'static, K, E: EventType>(
+            list: Vec<(K, Callback<S, E>)>,
+        ) -> Vec<(K, Callback<(), E>)> {
+            list.into_iter().map(|(k, c)| (k, c.into_tap())).collect()
+        }
+        Callbacks {
+            packet: all(self.packet),
+            layer: keyed(self.layer),
+            protocol: keyed(self.protocol),
+            undissected: all(self.undissected),
+            discarded: all(self.discarded),
+            connection_start: all(self.connection_start),
+            connection_packet: all(self.connection_packet),
+            connection_end: all(self.connection_end),
+            stream_data: keyed(self.stream_data),
+            stream_gap: keyed(self.stream_gap),
+            stream_end: keyed(self.stream_end),
+            stream_retransmission: keyed(self.stream_retransmission),
+            stream_out_of_order: keyed(self.stream_out_of_order),
+            stream_conflict: keyed(self.stream_conflict),
+            stream_unrecognized: all(self.stream_unrecognized),
+            panicked: all(self.panicked),
+        }
+    }
+
+    /// Adds callbacks of the same state after those already there.
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.packet.append(&mut other.packet);
+        self.layer.append(&mut other.layer);
+        self.protocol.append(&mut other.protocol);
+        self.undissected.append(&mut other.undissected);
+        self.discarded.append(&mut other.discarded);
+        self.connection_start.append(&mut other.connection_start);
+        self.connection_packet.append(&mut other.connection_packet);
+        self.connection_end.append(&mut other.connection_end);
+        self.stream_data.append(&mut other.stream_data);
+        self.stream_gap.append(&mut other.stream_gap);
+        self.stream_end.append(&mut other.stream_end);
+        self.stream_retransmission
+            .append(&mut other.stream_retransmission);
+        self.stream_out_of_order
+            .append(&mut other.stream_out_of_order);
+        self.stream_conflict.append(&mut other.stream_conflict);
+        self.stream_unrecognized
+            .append(&mut other.stream_unrecognized);
+        self.panicked.append(&mut other.panicked);
+    }
+
     /// From now on, catches the panics of every callback.
     pub(crate) fn catch_panics(&mut self) {
         fn all<S, E: EventType>(list: &mut [Callback<S, E>]) {
@@ -734,6 +904,10 @@ mod sealed {
     pub trait Sealed {}
 }
 
+/// An event of the engine itself, rather than of a protocol: one that a
+/// [graph](crate::GraphBuilder::on) can wait for as a whole.
+pub trait EngineEvent: EventType {}
+
 /// A kind of event, for [`Builder::on`](crate::Builder::on).
 pub trait EventType: Copy + sealed::Sealed + 'static {
     /// What callbacks get.
@@ -836,6 +1010,8 @@ pub mod global {
             pub const $name: $type = $type;
 
             impl sealed::Sealed for $type {}
+
+            impl EngineEvent for $type {}
 
             impl EventType for $type {
                 type Data<'a> = $data;

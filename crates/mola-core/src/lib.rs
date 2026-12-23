@@ -27,6 +27,7 @@ mod drops;
 mod event;
 mod events;
 mod graph;
+mod graph_builder;
 mod hash;
 mod id;
 mod keys;
@@ -60,12 +61,13 @@ pub use event::{
     StreamRetransmission, UndissectedReason, Value,
 };
 pub use events::{
-    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, DISCARDED, EventType,
-    Notice, OnLayer, OnStreamConflict, OnStreamData, OnStreamEnd, OnStreamGap, OnStreamOutOfOrder,
-    OnStreamRetransmission, PACKET, PANICKED, ProtocolEvent, STREAM_UNRECOGNIZED, UNDISSECTED,
-    Undissected, global,
+    CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, DISCARDED, EngineEvent,
+    EventType, Notice, OnLayer, OnStreamConflict, OnStreamData, OnStreamEnd, OnStreamGap,
+    OnStreamOutOfOrder, OnStreamRetransmission, PACKET, PANICKED, ProtocolEvent,
+    STREAM_UNRECOGNIZED, UNDISSECTED, Undissected, global,
 };
 pub use graph::{Graph, NodeId, NodeMut, Test};
+pub use graph_builder::{Branch, Ends, GraphBuilder, Node};
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
 pub use keys::{FlowKey, KeyLayerOf, KeyPlace, Keys};
 pub use mola::{Builder, MAX_LAYERS, Mola, PacketEvent, PacketLayers};

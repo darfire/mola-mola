@@ -529,6 +529,14 @@ impl Tracker {
         &self.asks
     }
 
+    /// Remembers, for events without a packet, which nodes of graph taps took the layer
+    /// of a connection.
+    pub fn remember_nodes(&mut self, key: &Id, nodes: Box<[(u8, u64)]>) {
+        if let Some(flow) = self.table.get_mut(key) {
+            flow.facts.nodes = Some(nodes);
+        }
+    }
+
     pub fn get<'a>(&'a self, key: &'a Id) -> Option<Connection<'a>> {
         let facts = &self.table.get(key)?.facts;
         Some(Connection {
@@ -708,6 +716,7 @@ impl Tracker {
                     seen: 0,
                     done: 0,
                     streams: None,
+                    nodes: None,
                 },
                 serial: self.serial,
                 queued_at: None,

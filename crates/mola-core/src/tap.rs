@@ -8,6 +8,9 @@ use std::sync::{Mutex, PoisonError};
 use crate::events::{Callback, Callbacks};
 use crate::{EventType, Graph};
 
+/// A tap's filter, and its graph.
+pub(crate) type Graphs = (Option<Vec<Graph>>, Option<Graph>);
+
 /// The most taps in one engine, the application's own state included.
 pub const MAX_TAPS: usize = 64;
 
@@ -41,6 +44,7 @@ pub const MAX_TAPS: usize = 64;
 pub struct Tap<C> {
     state: C,
     filter: Option<Vec<Graph>>,
+    graph: Option<Graph>,
     callbacks: Callbacks<()>,
 }
 
@@ -51,6 +55,7 @@ impl<C: Clone + Send + 'static> Tap<C> {
         Self {
             state,
             filter: None,
+            graph: None,
             callbacks: Callbacks::default(),
         }
     }
@@ -60,6 +65,21 @@ impl<C: Clone + Send + 'static> Tap<C> {
     /// callbacks. Other taps are not affected. Replaces any earlier filter.
     pub fn filter<G: Into<Graph>>(mut self, graphs: impl IntoIterator<Item = G>) -> Self {
         self.filter = Some(graphs.into_iter().map(Into::into).collect());
+        self.graph = None;
+        self
+    }
+
+    /// Gives this tap a graph, built by `build`, that says which protocols may follow
+    /// which and, node by node, the events it waits for; see
+    /// [`GraphBuilder`](crate::GraphBuilder). Replaces any filter: the tap then sees
+    /// every packet, and its callbacks on nodes the layers their nodes took.
+    pub fn graph(mut self, build: impl FnOnce(&crate::GraphBuilder<C>)) -> Self {
+        let builder = crate::GraphBuilder::new();
+        build(&builder);
+        let (graph, callbacks) = builder.finish();
+        self.callbacks.append(callbacks.into_tap());
+        self.graph = Some(graph);
+        self.filter = None;
         self
     }
 
@@ -75,12 +95,12 @@ impl<C: Clone + Send + 'static> Tap<C> {
     }
 
     /// Its parts, as the builder keeps them.
-    pub(crate) fn into_parts(self) -> (Source, Option<Vec<Graph>>, Callbacks<()>) {
+    pub(crate) fn into_parts(self) -> (Source, Graphs, Callbacks<()>) {
         let source = Source {
             state: Mutex::new(Box::new(self.state)),
             copy: copy::<C>,
         };
-        (source, self.filter, self.callbacks)
+        (source, (self.filter, self.graph), self.callbacks)
     }
 }
 

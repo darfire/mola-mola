@@ -105,6 +105,10 @@ impl NodeId {
     pub(crate) fn bit(self) -> u64 {
         1 << self.0
     }
+
+    pub(crate) fn index(self) -> u8 {
+        self.0
+    }
 }
 
 /// How many layers a node takes.
@@ -185,7 +189,12 @@ impl Graph {
     }
 
     /// Adds a node after `parent`, or at the start.
-    fn add(&mut self, parent: Option<NodeId>, protocol: ProtocolId, count: Count) -> NodeId {
+    pub(crate) fn add(
+        &mut self,
+        parent: Option<NodeId>,
+        protocol: ProtocolId,
+        count: Count,
+    ) -> NodeId {
         assert!(self.nodes.len() < Self::MAX_NODES, "too many nodes");
         let id = NodeId(self.nodes.len() as u8);
         self.nodes.push(Node {
@@ -206,7 +215,7 @@ impl Graph {
     }
 
     /// Lets `to` also come after `from`.
-    fn link(&mut self, from: NodeId, to: NodeId) {
+    pub(crate) fn link_to(&mut self, from: NodeId, to: NodeId) {
         assert!(usize::from(to.0) < self.nodes.len(), "a node of this graph");
         self.children[usize::from(from.0)] |= to.bit();
         self.work_out();
@@ -319,6 +328,39 @@ impl Graph {
     /// Every label that the graph has.
     pub(crate) fn labels(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.nodes.iter().filter_map(|node| node.label)
+    }
+
+    /// The protocol of a node.
+    pub(crate) fn protocol_of(&self, node: u8) -> Option<ProtocolId> {
+        self.nodes.get(usize::from(node)).map(|node| node.protocol)
+    }
+
+    /// The first node of this protocol, if any.
+    pub(crate) fn first_of(&self, protocol: ProtocolId) -> Option<u8> {
+        let at = self
+            .nodes
+            .iter()
+            .position(|node| node.protocol == protocol)?;
+        Some(at as u8)
+    }
+
+    /// The node that takes the last of these protocols inside a stream, from `positions`
+    /// at the layer of its connection, if the graph goes that way.
+    pub(crate) fn node_in_streams(
+        &self,
+        mut positions: u64,
+        protocols: impl Iterator<Item = ProtocolId>,
+    ) -> Option<u8> {
+        let mut node = None;
+        for protocol in protocols {
+            let took;
+            (positions, took) = self.advance(positions, protocol, &|_| None);
+            if took == 0 {
+                return None;
+            }
+            node = Some(took.trailing_zeros() as u8);
+        }
+        node
     }
 
     /// Every protocol that the graph names.
@@ -450,7 +492,7 @@ impl NodeMut<'_> {
     ///
     /// If the node is of another graph.
     pub fn link(self, to: NodeId) -> Self {
-        self.graph.link(self.id, to);
+        self.graph.link_to(self.id, to);
         self
     }
 
@@ -602,6 +644,14 @@ impl Matching {
             }
         }
         self.tags.extend(tag);
+    }
+
+    /// The node of graph `graph` that took the layer with this tag, if one did.
+    pub(crate) fn taken(&self, graph: usize, tag: usize) -> Option<u8> {
+        let count = self.positions.len();
+        let at = self.tags.binary_search(&tag).ok()?;
+        let took = *self.trail.get(at * count + graph)?;
+        (took != 0).then(|| took.trailing_zeros() as u8)
     }
 
     /// Where each graph was after the layer with this tag, if that was noted.
