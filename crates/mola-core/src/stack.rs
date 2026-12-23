@@ -181,8 +181,16 @@ impl<'a> Stack<'a> {
         packet.map(StackLayer::Packet)
     }
 
-    /// The layer of the packet that the calling tap's filter gave this label.
+    /// The layer that the calling tap's filter gave this label: of the packet, or of a
+    /// stream, for a label of a node of a stream protocol, such as TLS after TCP.
     pub fn find_label(&self, label: &str) -> Option<StackLayer<'a>> {
+        let stream = self
+            .streams()
+            .filter(|layer| layer.label() == Some(label))
+            .last();
+        if let Some(layer) = stream {
+            return Some(StackLayer::Stream(layer));
+        }
         let packet = self
             .packet()
             .filter(|layer| layer.label() == Some(label))
@@ -359,6 +367,14 @@ impl StackLayer<'_> {
 }
 
 impl<'a> StackLayer<'a> {
+    /// The label that the calling tap's filter gave it, if any.
+    pub fn label(&self) -> Option<&'static str> {
+        match self {
+            Self::Packet(layer) => layer.label(),
+            Self::Stream(layer) => layer.label(),
+        }
+    }
+
     /// Its key: see [`PacketLayer::key`] and [`StreamLayer::key`].
     pub fn key(&self) -> Option<FlowKey> {
         match self {
@@ -438,6 +454,18 @@ impl StreamLayer<'_> {
     /// The protocol.
     pub fn protocol(&self) -> ProtocolId {
         self.protocol
+    }
+
+    /// The label that the calling tap's filter gave the node that took this protocol, if
+    /// any. None for the layer of a stream that the protocol numbers.
+    pub fn label(&self) -> Option<&'static str> {
+        if self.stream.is_some() {
+            return None;
+        }
+        let stack = &self.stack;
+        stack
+            .marks
+            .stream_label(stack.bit(), stack.streams, self.at - 1)
     }
 
     /// The stream's number, for the layer of one of the streams that the protocol

@@ -605,3 +605,43 @@ fn dropping_alone_stops_following() {
     let stats = mola.connection_stats();
     assert_eq!((stats.skipped, stats.drop_rules), (1, 1));
 }
+
+#[test]
+fn labels_of_stream_nodes_are_found() {
+    use mola_protocols::{ipv4, tcp::TCP};
+    let graph = Graph::build(|g| {
+        g.start(ipv4::IPV4)
+            .label("ip")
+            .then(TCP)
+            .label("tcp")
+            .then(tls::TLS)
+            .label("tls");
+    });
+    let mut mola = Mola::new(registry())
+        .filter([graph])
+        .on(tls::RECORD, |log: &mut Log, record| {
+            let stack = record.stack();
+            let found = |label| match stack.find_label(label) {
+                Some(StackLayer::Packet(layer)) => format!("packet {}", layer.protocol),
+                Some(StackLayer::Stream(layer)) => format!("stream {layer} {:?}", layer.label()),
+                None => "none".to_string(),
+            };
+            log.push(format!(
+                "{} / {} / {} / {}",
+                found("ip"),
+                found("tcp"),
+                found("tls"),
+                found("nowhere")
+            ));
+        })
+        .build(Log::new())
+        .unwrap();
+    talk(&mut mola, PORT, &full(), 1000);
+    let log = mola.finish();
+    assert_eq!(log.len(), 10);
+    assert!(log.iter().all(|line| *line == log[0]), "{log:?}");
+    assert_eq!(
+        log[0],
+        "packet ipv4 / packet tcp / stream tls Some(\"tls\") / none"
+    );
+}

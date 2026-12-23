@@ -2118,6 +2118,21 @@ impl<'a> Marks<'a> {
         true
     }
 
+    /// The label of the stream node of the tap with this bit that took the protocol of
+    /// `path` with this many before it after the connection's, for an event of a
+    /// connection.
+    pub(crate) fn stream_label(
+        self,
+        bit: u64,
+        path: StreamStack<'_>,
+        entry: usize,
+    ) -> Option<&'static str> {
+        let (_, Some(streams)) = self.0?.connection? else {
+            return None;
+        };
+        streams.label_at(bit, path, entry)
+    }
+
     /// The calling tap drops the flow with this key, made by [`Self::key`] for this tap
     /// and maybe shortened since. If the key is two-way and its layer is this packet's
     /// connection's or one below it, the connection is skipped too.
@@ -2380,6 +2395,19 @@ impl<'a> InStreams<'a> {
             .clone()
             .find_map(|index| self.graphs[index].label_entry(after[index], protocols(), label))?;
         Some(path.iter().skip(1).take(at + 1).collect())
+    }
+
+    /// The label of the stream node that took the protocol of `path` with this many
+    /// before it after the connection's, in a graph of the tap with this bit.
+    fn label_at(&self, bit: u64, path: StreamStack<'_>, entry: usize) -> Option<&'static str> {
+        let after = self.after?;
+        let (range, _) = self.groups.iter().find(|(_, of)| *of == bit)?;
+        let protocols = || path.iter().skip(1).map(|entry| entry.protocol);
+        range.clone().find_map(|index| {
+            let graph = &self.graphs[index];
+            let mut labels = graph.labels();
+            labels.find(|label| graph.label_entry(after[index], protocols(), label) == Some(entry))
+        })
     }
 
     /// Those of the taps `to` whose filters this path can still match. A tap whose

@@ -311,6 +311,11 @@ impl Graph {
         self.nodes.iter().any(|node| node.label == Some(label))
     }
 
+    /// Every label that the graph has.
+    pub(crate) fn labels(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.nodes.iter().filter_map(|node| node.label)
+    }
+
     /// Every protocol that the graph names.
     pub(crate) fn protocols(&self) -> impl Iterator<Item = ProtocolId> + '_ {
         self.nodes.iter().map(|node| node.protocol)
