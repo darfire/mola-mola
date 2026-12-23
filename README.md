@@ -193,6 +193,7 @@ cargo run --release --example server_names -- capture.pcap [workers]
 | `server_names` | The server names that TLS clients ask for, on any TCP port, and the version the server chose. |
 | `taps` | Two analyses of one capture, each a tap with its own state and filter. |
 | `tunnels` | The hosts that talk through VXLAN tunnels, and the tunnel ends that carry them, with labels. |
+| `flows` | Each layer of a request's stack and its flow key, through tunnels and HTTP/2 inside a CONNECT, and dropping the flow at any one of them. |
 | `dns_answers` | DNS responses matched to their queries, over UDP and TCP, with how long each took. |
 | `ca_classifier` | Which certificate authority each TLS server uses. |
 | `packet_tree` | Every layer and field of each packet, and the bytes each came from. |

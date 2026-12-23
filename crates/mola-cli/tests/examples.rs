@@ -210,3 +210,224 @@ fn mistakes_are_explained() {
         assert_eq!(status(&["/nonexistent"]), Some(1));
     }
 }
+
+/// An HTTP/2 frame.
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+    frame.extend([kind, flags]);
+    frame.extend(stream.to_be_bytes());
+    frame.extend(payload);
+    frame
+}
+
+/// HTTP/2 headers, not compressed.
+fn headers(stream: u32, fields: &[(&str, &str)]) -> Vec<u8> {
+    let mut block = Vec::new();
+    for (name, value) in fields {
+        block.extend([0x40, name.len() as u8]);
+        block.extend(name.bytes());
+        block.push(value.len() as u8);
+        block.extend(value.bytes());
+    }
+    frame(1, 4, stream, &block)
+}
+
+fn request(stream: u32, path: &str) -> Vec<u8> {
+    let fields = [
+        (":method", "GET"),
+        (":authority", "a.example"),
+        (":path", path),
+    ];
+    headers(stream, &fields)
+}
+
+/// What an HTTP/2 client starts with.
+fn opening() -> Vec<u8> {
+    let settings = frame(4, 0, 0, &[]);
+    [&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..], &settings].concat()
+}
+
+/// Ethernet, a VLAN, IPv6, UDP and VXLAN, then Ethernet, IPv6 and TCP from this port,
+/// from the client or to it.
+fn in_tunnel((vlan, port): (u8, u16), reply: bool, seq: u32, data: &[u8]) -> Vec<u8> {
+    let swap = |a: Vec<u8>, b: Vec<u8>| {
+        if reply {
+            [b, a].concat()
+        } else {
+            [a, b].concat()
+        }
+    };
+    let ipv6 = |net: u8, next: u8, payload: &[u8]| {
+        let mut packet = vec![0x60, 0, 0, 0];
+        packet.extend((payload.len() as u16).to_be_bytes());
+        packet.extend([next, 64]);
+        let address = |host| [&[0xfd, net][..], &[0; 13], &[host]].concat();
+        packet.extend(swap(address(1), address(2)));
+        packet.extend(payload);
+        packet
+    };
+    let macs = |first: u8| swap(vec![2, 0, 0, 0, 0, first + 1], vec![2, 0, 0, 0, 0, first]);
+    let mut tcp = swap(port.to_be_bytes().into(), 80u16.to_be_bytes().into());
+    tcp.extend(seq.to_be_bytes());
+    tcp.extend([0, 0, 0, 0, 0x50, 0x10, 0x20, 0, 0, 0, 0, 0]);
+    tcp.extend(data);
+    let inner = [macs(3), vec![0x86, 0xdd], ipv6(1, 6, &tcp)].concat();
+    let mut udp = swap(50000u16.to_be_bytes().into(), 4789u16.to_be_bytes().into());
+    udp.extend((16 + inner.len() as u16).to_be_bytes());
+    udp.extend([0, 0, 8, 0, 0, 0, 0, 0, 7, 0]);
+    udp.extend(inner);
+    [
+        macs(1),
+        vec![0x81, 0, 0, vlan, 0x86, 0xdd],
+        ipv6(0, 17, &udp),
+    ]
+    .concat()
+}
+
+/// A capture of HTTP/2 in a VXLAN tunnel on VLAN 10, from port 40000: requests on
+/// streams 3 and 5, and HTTP/2 through a CONNECT on stream 1, with requests on its
+/// streams 1 and 3. Then the same tunnel from port 40001, and VLAN 20 from port 40002,
+/// with a request each: the VLAN is no part of which TCP connection it is.
+fn tunneled_http2() -> String {
+    let connect = [(":method", "CONNECT"), (":authority", "b.example:443")];
+    let inner = [opening(), request(1, "/in-1"), request(3, "/in-3")].concat();
+    let main = (10, 40000);
+    let one = |at, path| [(at, false, opening()), (at, false, request(1, path))];
+    let parts = [
+        (main, false, opening()),
+        (main, true, frame(4, 0, 0, &[])),
+        (
+            main,
+            false,
+            [headers(1, &connect), request(3, "/out-3")].concat(),
+        ),
+        (main, true, headers(1, &[(":status", "200")])),
+        (main, false, frame(0, 0, 1, &inner)),
+        (main, false, request(5, "/out-5")),
+    ];
+    let others = [
+        one((10, 40001), "/port-40001"),
+        one((20, 40002), "/vlan-20"),
+    ];
+    let mut capture = Vec::new();
+    for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65535, 1] {
+        capture.extend(word.to_le_bytes());
+    }
+    let mut seqs = std::collections::HashMap::new();
+    for (time, (at, reply, data)) in parts
+        .into_iter()
+        .chain(others.into_iter().flatten())
+        .enumerate()
+    {
+        let seq = seqs.entry((at, reply)).or_insert(1u32);
+        let packet = in_tunnel(at, reply, *seq, &data);
+        *seq += data.len() as u32;
+        let len = packet.len() as u32;
+        for word in [1, time as u32, len, len] {
+            capture.extend(word.to_le_bytes());
+        }
+        capture.extend(packet);
+    }
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tunneled-http2.pcap");
+    std::fs::write(&path, capture).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+fn flows(args: &[&str]) -> String {
+    let output = Command::new(example("flows"))
+        .arg(tunneled_http2())
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The targets of the requests that it printed.
+fn targets(output: &str) -> Vec<&str> {
+    let requests = output.lines().filter(|line| line.contains(" > http  "));
+    requests
+        .filter_map(|line| line.rsplit(' ').next())
+        .collect()
+}
+
+#[test]
+fn flows_through_every_layer() {
+    let all = flows(&[]);
+    let listed: Vec<_> = all.lines().skip(1).take(12).map(str::trim).collect();
+    assert_eq!(
+        listed,
+        [
+            "ethernet   [ethernet src=02:00:00:00:00:01 dst=02:00:00:00:00:02]",
+            "vlan       + vlan id=10",
+            "ipv6       + ipv6 src=fd00::1 dst=fd00::2",
+            "udp        + udp src_port=50000 dst_port=4789",
+            "vxlan      + vxlan vni=7",
+            "ethernet:2 + ethernet src=02:00:00:00:00:03 dst=02:00:00:00:00:04",
+            "ipv6:2     + ipv6 src=fd01::1 dst=fd01::2",
+            "tcp        + tcp src_port=40000 dst_port=80",
+            "http2      + http2",
+            "http2[]    + http2[1] (instead of http2)",
+            "http       + http",
+            "innermost IPv6 source fd01::1",
+        ]
+    );
+    let requests = ["b.example:443", "/out-3", "/in-1", "/in-3", "/out-5"];
+    let others = ["/port-40001", "/vlan-20"];
+    assert_eq!(targets(&all), [&requests[..], &others].concat());
+    assert!(all.contains("http2 > http2[1] > http2 > http2[3] > http  /in-3"));
+    // The inner HTTP/2, the outer, and those from port 40001 and on VLAN 20.
+    let summary = all
+        .lines()
+        .skip_while(|line| !line.starts_with("streams by"));
+    let streams: Vec<_> = summary
+        .skip(1)
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(streams, ["1,3", "1,3,5", "1", "1"]);
+    // At the CONNECT, or at /in-1 for the inner layers. A packet layer takes what came
+    // in the same packet too.
+    for (layer, seen) in [
+        ("ethernet", &["b.example:443"][..]),
+        // Not the other VLAN.
+        ("vlan", &["b.example:443", "/vlan-20"]),
+        // The VLAN 20 copy is in the same tunnel, but its key differs before.
+        ("ipv6:2", &["b.example:443", "/vlan-20"]),
+        ("tcp", &["b.example:443", "/port-40001", "/vlan-20"]),
+        ("http2", &["b.example:443", "/port-40001", "/vlan-20"]),
+        // The CONNECT's stream, with all inside it.
+        (
+            "http2[]",
+            &[
+                "b.example:443",
+                "/out-3",
+                "/out-5",
+                "/port-40001",
+                "/vlan-20",
+            ],
+        ),
+        // The inner HTTP/2, after its first request.
+        (
+            "http2:2",
+            &[
+                "b.example:443",
+                "/out-3",
+                "/in-1",
+                "/out-5",
+                "/port-40001",
+                "/vlan-20",
+            ],
+        ),
+        // The stream of /in-1, which was already seen.
+        ("http2[]:2", &[&requests[..], &others].concat()),
+    ] {
+        let output = flows(&[layer]);
+        assert_eq!(targets(&output), seen, "{layer}");
+        assert!(
+            output.contains(&format!("dropped at {layer} (true)")),
+            "{output}"
+        );
+    }
+    // Not in the stack: nothing is dropped.
+    assert_eq!(targets(&flows(&["dns"])), targets(&all));
+}
