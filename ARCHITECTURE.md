@@ -57,7 +57,8 @@ graph LR
 |---|---|
 | `Parallel<S>` | Several engines, one per worker thread, sharing the `Setup`; each has its own `Live` and its own copy of each tap's state. |
 | `Distributor` (internal) | Reads only the layers that the key needs, and sends each packet to its worker. |
-| `DistributionKey`, `KeyBuilder`, `StackKey` | The distribution key, which keeps both sides of a conversation on one worker. |
+| `DistributionKey`, `KeyBuilder`, `StackKey` | The distribution keys, which keep both sides of a conversation on one worker; the application builds them, the first that fits a packet counts. A stack key is a chain of layers, some optional, each adding its dissector's keys unless `unkeyed()`; a walked key names fields; a custom one is a function. |
+| `Program`, `Index` (internal) | One stack of a stack key compiled to masks over the packet's first bytes: protocol bits (no match: next stack), shape bits and fragment numbers (no match: walk the packet), whichever fails first deciding; the programs by link type and first next-protocol number, so that a packet tries only those that can fit it, in order. |
 | `Capture`, `CaptureRun` | Where packets come from (a file, live), and each worker's result of a run over it. |
 
 ### Dissectors
@@ -267,6 +268,6 @@ may refer to).
 - **Explicit filters.** A filter is a list of graphs of layers, from the first one on,
   and on into the protocols of streams; no matching of a protocol anywhere in the packet.
 - **Callbacks run in the processing thread**, with the state of their tap. No async; the
-  application chooses the threads with `Parallel` and a distribution key.
+  application chooses the threads with `Parallel` and its distribution keys.
 - **Bounded memory.** Connections, buffers and fragments have limits; what goes over them
   is counted in the statistics.

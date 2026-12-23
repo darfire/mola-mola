@@ -286,7 +286,9 @@ impl<S> Builder<S> {
     ///
     /// `keys` say which packets belong together, and so go to the same worker: the
     /// first key that fits a packet counts. Packets that fit none go to any
-    /// worker. At least one key is needed.
+    /// worker. At least one key is needed; there is no default, as which layers a
+    /// capture has, and what should stay together, is the application's to say. See
+    /// [`DistributionKey`], and [stack keys](DistributionKey::stack) for the fastest.
     ///
     /// # Panics
     ///
