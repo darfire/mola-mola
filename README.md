@@ -1,8 +1,34 @@
+<p align="center">
+  <img src="assets/logo.svg" width="220" alt="Mola-mola logo: an ocean sunfish">
+</p>
+
 # Mola-mola
 
-Mola-mola is a protocol analysis library in Rust: packets in, protocol events out. Think
-of the part of Wireshark behind the window: no user interface, just dissectors,
-connections, reassembled streams and events, to embed in your own program.
+Mola-mola is a protocol analysis library in Rust: packets in, protocol events out. It is specifically designed to be performant and be easy to build applications on it.
+
+## Motivation
+
+Wireshark is a venerable and widely used network traffic analysis tool, well known to
+network engineers and systems developers. However, having been designed
+primarily as a UI analysis tool, it is difficult to programmatically use the wealth of knowledge
+it exposes, especially its 3000+ protocol dissectors. The main obstacles to embedding it:
+
+- **License.** GPLv2: linking it makes your program GPL too.
+- **No stable API.** Its library is internal and changes with every release.
+- **One global session.** Settings and state are process-wide; dissection is
+  single-threaded.
+- **Built for files.** Memory grows with the capture, a poor fit for long-running live
+  use.
+- **Trees, not events.** You get a protocol tree per packet, and walk it.
+- **Heavy to start.** GLib and other libraries; every dissector registers before the
+  first packet.
+- **C.** A long history of dissector CVEs, now inside your process.
+- **tshark instead?** Parsing its text output is slow and fragile.
+
+Mola-mola is a library first: callbacks on events, independent taps in one engine,
+threads you choose, bounded memory, and a permissive license.
+
+## The name
 
 The name is a fish first: *Mola mola*, the
 [ocean sunfish](https://en.wikipedia.org/wiki/Ocean_sunfish), one of the heaviest bony
@@ -13,7 +39,7 @@ fish in the world. The words came after, as a backronym for what the library is 
 - **M**any **O**bservers **L**istening **A**long: several analyses watch the same traffic,
   dissected once for all of them.
 
-What sets it apart:
+## What sets it apart
 
 - **Lazy.** The engine parses only as much of each packet as your filters and callbacks
   need; layers and fields are found when somebody asks for them, and events point into the
