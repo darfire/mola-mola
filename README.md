@@ -4,16 +4,14 @@ Mola-mola is a protocol analysis library in Rust: packets in, protocol events ou
 of the part of Wireshark behind the window: no user interface, just dissectors,
 connections, reassembled streams and events, to embed in your own program.
 
-The name stands for what it is about:
+The name is a fish first: *Mola mola*, the
+[ocean sunfish](https://en.wikipedia.org/wiki/Ocean_sunfish), one of the heaviest bony
+fish in the world. The words came after, as a backronym for what the library is about:
 
 - **M**inimal-**O**verhead **L**azy **A**nalysis: it does as little work as it can, and
   only when asked.
 - **M**any **O**bservers **L**istening **A**long: several analyses watch the same traffic,
   dissected once for all of them.
-
-It is also a fish: *Mola mola*, the
-[ocean sunfish](https://en.wikipedia.org/wiki/Ocean_sunfish), one of the heaviest bony
-fish in the world.
 
 What sets it apart:
 
