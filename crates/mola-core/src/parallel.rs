@@ -895,6 +895,13 @@ impl PacketBlock for Vec<Packet<'_>> {
 /// which arrived before the first piece of its payload waits for that piece.
 /// Across workers there is no order.
 ///
+/// A worker knows the time from its own packets, and from what the distributor tells
+/// all of them every second of capture time or so. So a timeout, such as fragments
+/// [discarded](crate::DISCARDED) or a connection gone idle, can come at a later packet
+/// than with one thread: the next one of that worker. Since keys are hashed with a
+/// random [seed](Self::seed), which packet that is can change from one run to the next.
+/// No timeout is lost: what is still waiting at the end is reported then.
+///
 /// The pieces of a fragmented payload go where its first piece goes, which is
 /// where the first piece's key says: the same worker as the rest of its
 /// conversation.
