@@ -3,6 +3,11 @@
 //! Each module has the protocol's identifier, its fields, its dissector, and
 //! shorthands for filters.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/favicon.png"
+)]
+
 pub mod arp;
 mod checksum;
 pub mod dhcp;

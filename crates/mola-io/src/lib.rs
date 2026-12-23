@@ -9,6 +9,11 @@
 //! The first two are a [`Capture`](mola_core::Capture), the interface that any other
 //! source can have too. `mola-afpacket` has one for live traffic on Linux. [`Background`] is for those that may have to wait.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/favicon.png"
+)]
+
 mod background;
 mod chunk;
 mod error;

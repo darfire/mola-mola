@@ -10,6 +10,10 @@
 //! This is the only crate of Mola-mola with unsafe code. On other systems, it is
 //! empty.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/favicon.png"
+)]
 #![cfg(target_os = "linux")]
 
 mod ring;

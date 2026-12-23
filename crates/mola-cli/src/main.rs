@@ -1,5 +1,10 @@
 //! `mola`: a thin demo and test tool for the Mola-mola library.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/favicon.png"
+)]
+
 mod allocations;
 mod bench;
 mod keys;

@@ -12,6 +12,11 @@
 //! that saw it is, the engine stops following it. The same goes for one
 //! [stream](Stream::skip) in a connection, such as an HTTP/2 or QUIC stream.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/favicon.png"
+)]
+
 pub mod bench;
 mod capture;
 mod connection;
