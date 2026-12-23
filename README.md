@@ -195,6 +195,21 @@ It prints one line per packet, with each layer and the fields that identify its 
 2  1700000000.001000000  254 of 254 bytes  ethernet(src=02:00:00:00:00:01 dst=02:00:00:00:00:02)  ipv4(src=10.0.0.2 dst=10.1.0.2)  tcp(src_port=40001 dst_port=443)
 ```
 
+## Roadmap
+
+- **Filters that grow while running.** A callback adds a layer to its tap's filter for one
+  flow it expects, such as an FTP data connection, RTP after SIP, or what an HTTP
+  `CONNECT` opens.
+- **Scripting and agents.** Bindings for scripting languages, and an interface that AI
+  agents can use to ask questions of a capture.
+- **More protocols.**
+- **More capture sources.** libpcap, for macOS, the BSDs, and Windows through Npcap;
+  `AF_XDP` and NFLOG on Linux; DPDK for the highest rates; and remote sources: mirrored
+  cloud traffic over VXLAN, ERSPAN, and remote pcap.
+- **Filtering in the kernel.** Classic BPF compiled from the filters, so that live capture
+  copies only what some tap may want; then, with `AF_XDP`, eBPF that spreads packets over
+  the workers' queues by the distribution keys, and drops the flows that every tap dropped.
+
 ## Building
 
 Rust 1.85 or later. From the repository root:
