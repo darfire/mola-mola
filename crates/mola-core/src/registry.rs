@@ -51,6 +51,7 @@ pub(crate) struct Entry {
     pub keys: &'static [FieldId],
     pub fragment_timeout: Option<std::time::Duration>,
     pub endpoints: &'static [(FieldId, FieldId)],
+    pub zones: &'static [FieldId],
     pub connection: Option<crate::Connections>,
     pub probes: Probes,
     pub events: &'static [EventId],
@@ -96,11 +97,19 @@ impl Registry {
                 );
             }
         }
+        let zones = dissector.zones();
+        for zone in zones {
+            assert!(
+                keys.contains(zone),
+                "zone `{zone}` is not a key of `{protocol}`"
+            );
+        }
         let events = dissector.events();
         check_events(protocol, events);
         let entry = Entry {
             protocol,
             endpoints,
+            zones,
             connection: dissector.connection(),
             probes: dissector.probes(),
             events,

@@ -151,12 +151,12 @@ pub(crate) enum Out<'a> {
     Ended(Connection<'a>, ConnectionEnd),
 }
 
-/// Both endpoints of a connection, the lower side first, as 64-bit words.
-/// Unused words stay zero, so that whole keys can be compared at once.
+/// Both endpoints of a connection, the lower side first, as 64-bit words, and its
+/// zone. Unused words stay zero, so that whole keys can be compared at once.
 #[derive(Clone, Copy)]
 pub(crate) struct ConnectionKey {
-    /// Which pairs these are, then each side's words.
-    words: [u64; 1 + 2 * ConnectionKey::SIDE],
+    /// Which pairs these are, the zone, then each side's words.
+    words: [u64; 2 + 2 * ConnectionKey::SIDE],
 }
 
 impl ConnectionKey {
@@ -165,7 +165,7 @@ impl ConnectionKey {
 
     /// The words of one side.
     pub fn side(&self, lower: bool) -> &[u64] {
-        let (low, high) = self.words[1..].split_at(Self::SIDE);
+        let (low, high) = self.words[2..].split_at(Self::SIDE);
         if lower { low } else { high }
     }
 }
@@ -226,11 +226,13 @@ fn not_greater(a: &[u64], b: &[u64]) -> bool {
 }
 
 /// Builds a connection's key from the endpoints of the layer that carries it
-/// and of the nearest one below. Returns the key, and whether the packet's
-/// sender is the lower side. `None` if an endpoint is missing or too long.
+/// and of the nearest one below, and its zone, which is 0 for none. Returns the
+/// key, and whether the packet's sender is the lower side. `None` if an endpoint
+/// is missing or too long.
 pub(crate) fn connection_key(
     lower: Option<Endpoints<'_>>,
     own: Endpoints<'_>,
+    zone: u64,
 ) -> Option<(ConnectionKey, bool)> {
     let side = ConnectionKey::SIDE;
     let (mut a, mut b) = ([0u64; ConnectionKey::SIDE], [0u64; ConnectionKey::SIDE]);
@@ -261,10 +263,11 @@ pub(crate) fn connection_key(
     }
     let sender_is_lower = not_greater(&a, &b);
     let (low, high) = if sender_is_lower { (a, b) } else { (b, a) };
-    let mut words = [0u64; 1 + 2 * ConnectionKey::SIDE];
+    let mut words = [0u64; 2 + 2 * ConnectionKey::SIDE];
     words[0] = tag;
-    words[1..=side].copy_from_slice(&low);
-    words[1 + side..].copy_from_slice(&high);
+    words[1] = zone;
+    words[2..2 + side].copy_from_slice(&low);
+    words[2 + side..].copy_from_slice(&high);
     Some((ConnectionKey { words }, sender_is_lower))
 }
 
@@ -858,12 +861,12 @@ mod tests {
     #[test]
     fn both_directions_share_a_key() {
         let pairs: &'static [(FieldId, FieldId)] = &[(SRC, DST)];
-        let (forward, lower) = connection_key(None, (&[1, 1, 2, 2], pairs)).unwrap();
-        let (backward, other) = connection_key(None, (&[2, 2, 1, 1], pairs)).unwrap();
+        let (forward, lower) = connection_key(None, (&[1, 1, 2, 2], pairs), 0).unwrap();
+        let (backward, other) = connection_key(None, (&[2, 2, 1, 1], pairs), 0).unwrap();
         assert!(forward == backward);
         assert_ne!(lower, other);
         assert!(
-            connection_key(None, (&[1, 1, 2], pairs)).is_none(),
+            connection_key(None, (&[1, 1, 2], pairs), 0).is_none(),
             "too short"
         );
     }

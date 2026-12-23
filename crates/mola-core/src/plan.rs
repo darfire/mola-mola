@@ -44,6 +44,9 @@ pub enum BuildError {
     /// What streams carry is read from the stream, so no packet reaches it: it needs a
     /// [stream protocol](crate::StreamProtocol).
     PacketInStream(ProtocolId),
+    /// A [zone](crate::Builder::connection_zone) names a label that its graph does not
+    /// have.
+    NoSuchLabel(&'static str),
 }
 
 impl fmt::Display for BuildError {
@@ -75,6 +78,10 @@ impl fmt::Display for BuildError {
             Self::PacketInStream(id) => write!(
                 f,
                 "`{id}` is bound to what a stream carries, but it has no stream protocol"
+            ),
+            Self::NoSuchLabel(label) => write!(
+                f,
+                "a zone names label `{label}`, which its graph does not have"
             ),
         }
     }

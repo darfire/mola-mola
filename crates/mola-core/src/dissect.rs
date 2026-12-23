@@ -224,6 +224,17 @@ pub trait PacketDissector: Send + Sync {
         &[]
     }
 
+    /// The [keys](Self::keys) that name the network or the tunnel that what the layer
+    /// carries is in, such as a VLAN's ID or a VXLAN's VNI. Connections inside are also
+    /// told apart by them, so that the same addresses in two of them are two
+    /// connections; see [`Builder::connection_zone`](crate::Builder::connection_zone).
+    ///
+    /// List only keys that are the same in both directions and on any path: not
+    /// addresses, nor numbers that each side picks, such as an IPsec SPI.
+    fn zones(&self) -> &'static [FieldId] {
+        &[]
+    }
+
     /// The events that the protocol declares, such as a query in DNS. Report them
     /// from [`parse_frame`](Self::parse_frame), with [`LayerContext::event`].
     fn events(&self) -> &'static [EventId] {

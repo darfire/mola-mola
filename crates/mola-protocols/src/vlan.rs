@@ -55,6 +55,10 @@ impl PacketDissector for Vlan {
         &[ID]
     }
 
+    fn zones(&self) -> &'static [FieldId] {
+        &[ID]
+    }
+
     fn layout(&self) -> Option<Layout> {
         // Its type is an Ethernet type.
         Some(Layout {

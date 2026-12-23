@@ -49,6 +49,10 @@ impl PacketDissector for Vxlan {
         &[VNI]
     }
 
+    fn zones(&self) -> &'static [FieldId] {
+        &[VNI]
+    }
+
     fn parse_frame(
         &self,
         data: &[u8],

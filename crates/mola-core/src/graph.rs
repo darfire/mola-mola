@@ -610,15 +610,18 @@ impl Matching {
     /// nowhere does not. A path ends as late as it can, so that it names as many layers as
     /// it can. If more than one way fits, such as when one VLAN tag could be either of
     /// two optional VLAN nodes, the nodes added first take the layers.
+    ///
+    /// Graphs without labels are left out, but with `unlabelled`.
     pub(crate) fn path_in(
         &self,
         graphs: &[Graph],
         range: Range<usize>,
+        unlabelled: bool,
         mut found: impl FnMut(OnPath),
     ) {
         let (count, layers) = (graphs.len(), self.tags.len());
         for (index, graph) in graphs.iter().enumerate().take(range.end).skip(range.start) {
-            if graph.labelled == 0 {
+            if graph.labelled == 0 && !unlabelled {
                 continue;
             }
             let took = |layer: usize| self.trail[layer * count + index];
@@ -1060,7 +1063,7 @@ mod tests {
             matching.advance(graphs, *protocol, &|_| None, Some(at));
         }
         let mut found = Vec::new();
-        matching.path_in(graphs, 0..graphs.len(), |at| {
+        matching.path_in(graphs, 0..graphs.len(), false, |at| {
             found.extend(at.label.map(|label| (label, at.tag)));
         });
         found.reverse();
@@ -1144,7 +1147,9 @@ mod tests {
             matching.advance(graphs, protocol, &|_| None, Some(at + 10));
         }
         let mut path = Vec::new();
-        matching.path_in(graphs, 0..1, |at| path.push((at.tag, at.keyed, at.label)));
+        matching.path_in(graphs, 0..1, false, |at| {
+            path.push((at.tag, at.keyed, at.label))
+        });
         path.reverse();
         // The unkeyed IPv4 node was not on the way.
         let way = [

@@ -87,6 +87,7 @@ graph LR
 | Structure | In a phrase |
 |---|---|
 | `Tracker` (internal) | The connection table, from a key to a `Flow`: timeouts, eviction, skips. Owns the `Asks` cell. |
+| Connection zones | A connection is told apart by its own endpoints (ports), those of the nearest layer below (addresses), and its zone: by default the `zones()` keys of the layers below, which protocols declare (VLAN ID, VXLAN VNI), so the same addresses in two networks are two connections. `Builder::connection_zone(graph, labels)` chooses instead, on that graph's paths, the layers whose whole keys count, such as outer tunnel addresses (pairs in one order), or none. Hashed into one word of the key. |
 | `Flow` (internal) | One connection: its `Facts`, its two reassembled byte streams, and the `Follower` of what they carry. |
 | `Facts` (internal) | What is known of a connection: number, endpoints, counts, times, and which taps saw it or are done with it or with streams in it. |
 | `Follower`, `Conversation` (internal) | For a connection, and for each inner stream (`Inner`) its protocols open: chooses the protocol of its bytes once they come, then runs that protocol's stream dissector on them, until nothing more is wanted. |

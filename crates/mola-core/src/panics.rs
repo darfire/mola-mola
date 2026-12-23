@@ -140,6 +140,10 @@ impl PacketDissector for CaughtPacket {
         self.0.endpoints()
     }
 
+    fn zones(&self) -> &'static [FieldId] {
+        self.0.zones()
+    }
+
     fn connection(&self) -> Option<Connections> {
         self.0.connection()
     }

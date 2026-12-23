@@ -286,8 +286,8 @@ fn in_tunnel((vlan, port): (u8, u16), reply: bool, seq: u32, data: &[u8]) -> Vec
 
 /// A capture of HTTP/2 in a VXLAN tunnel on VLAN 10, from port 40000: requests on
 /// streams 3 and 5, and HTTP/2 through a CONNECT on stream 1, with requests on its
-/// streams 1 and 3. Then the same tunnel from port 40001, and VLAN 20 from port 40002,
-/// with a request each: the VLAN is no part of which TCP connection it is.
+/// streams 1 and 3. Then the same tunnel from port 40001, and VLAN 20 from the same
+/// port: another connection, as its VLAN tells it apart.
 fn tunneled_http2() -> String {
     let connect = [(":method", "CONNECT"), (":authority", "b.example:443")];
     let inner = [opening(), request(1, "/in-1"), request(3, "/in-3")].concat();
@@ -307,7 +307,7 @@ fn tunneled_http2() -> String {
     ];
     let others = [
         one((10, 40001), "/port-40001"),
-        one((20, 40002), "/vlan-20"),
+        one((20, 40000), "/vlan-20"),
     ];
     let mut capture = Vec::new();
     for word in [0xa1b2_c3d4u32, 0x0004_0002, 0, 0, 65535, 1] {
