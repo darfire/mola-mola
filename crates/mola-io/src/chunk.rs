@@ -22,7 +22,7 @@ pub const CHUNK_SIZE: usize = 4 << 20;
 ///
 /// Unlike [`CaptureReader`](crate::CaptureReader), packets point into chunks
 /// that can be kept and passed to other threads, for example with
-/// [`Parallel::run_capture`](mola_core::Parallel::run_capture). Only packets that
+/// [`Parallel::run`](mola_core::Parallel::run). Only packets that
 /// straddle two reads are moved. A chunk's memory is reused once it is dropped.
 ///
 /// Packets that arrive slowly, such as from a running `tcpdump -w -`, do not wait for

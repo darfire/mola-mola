@@ -19,7 +19,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use mola_core::{BuildError, Graph, Mola, PACKET, PacketEvent, Value};
-use mola_io::CaptureReader;
+use mola_io::ChunkReader;
 use mola_protocols::{ethernet, ipv4, ipv6, registry, udp, vxlan};
 
 /// Packets by the inner addresses and the outer ones, both as `source > destination`.
@@ -105,11 +105,8 @@ fn counter() -> Result<Mola<Pairs>, BuildError> {
 }
 
 fn list(file: &Path) -> Result<(), Box<dyn Error>> {
-    let mut reader = CaptureReader::open(file)?;
     let mut mola = counter()?;
-    while let Some(packet) = reader.next_packet()? {
-        mola.process(&packet);
-    }
+    mola.run(&mut ChunkReader::open(file)?)?;
     let mut pairs: Vec<_> = mola.finish().into_iter().collect();
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut out = String::new();

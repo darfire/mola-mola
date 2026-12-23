@@ -88,7 +88,7 @@ Count the server names that TLS clients ask for:
 use std::collections::HashMap;
 
 use mola_core::Mola;
-use mola_io::CaptureReader;
+use mola_io::ChunkReader;
 use mola_protocols::{registry, tls};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -100,10 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .build(HashMap::new())?;
 
-    let mut reader = CaptureReader::open("capture.pcap")?;
-    while let Some(packet) = reader.next_packet()? {
-        mola.process(&packet);
-    }
+    mola.run(&mut ChunkReader::open("capture.pcap")?)?;
     for (name, count) in mola.finish() {
         println!("{count:>6}  {name}");
     }
@@ -179,7 +176,7 @@ let parallel = Mola::new(registry())
     .parallel(4, keys)?;
 
 let mut capture = ChunkReader::open("capture.pcap")?;
-let run = parallel.run_capture(&mut capture, |_worker| 0)?;
+let run = parallel.run(&mut capture, |_worker| 0)?;
 println!("{} client hellos", run.states.iter().sum::<u64>());
 ```
 

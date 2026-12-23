@@ -463,7 +463,10 @@ fn several_workers_find_the_same() {
     let gather = |workers| {
         let keys = common::distribution_keys();
         let logs = notes().parallel(workers, keys).unwrap();
-        let logs = logs.run(packets(&datas), |_| Log::new()).unwrap();
+        let logs = logs
+            .run(&mut MemoryCapture::new(packets(&datas)), |_| Log::new())
+            .unwrap()
+            .states;
         let mut all: Log = logs.into_iter().flatten().collect();
         all.sort();
         all

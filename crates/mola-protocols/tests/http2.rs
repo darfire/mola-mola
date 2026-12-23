@@ -891,7 +891,11 @@ fn workers_skip_streams_as_one_engine_does() {
     expected.sort();
     let parallel = skipping().parallel(3, common::distribution_keys()).unwrap();
     let packets = segments.iter().map(|data| packet(data));
-    let mut all = parallel.run(packets, |_| Log::new()).unwrap().concat();
+    let mut all = parallel
+        .run(&mut MemoryCapture::new(packets), |_| Log::new())
+        .unwrap()
+        .states
+        .concat();
     all.sort();
     assert_eq!(all, expected);
     assert!(!all.iter().any(|line| line.contains("1 data")));

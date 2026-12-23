@@ -340,7 +340,10 @@ fn workers_agree() {
         })
         .parallel(3, distribution_keys())
         .unwrap();
-    let states = mola.run(packets, |_| Vec::new()).unwrap();
+    let states = mola
+        .run(&mut MemoryCapture::new(packets), |_| Vec::new())
+        .unwrap()
+        .states;
     let mut found: Vec<u64> = states.into_iter().flatten().collect();
     found.sort_unstable();
     assert_eq!(found, (1..=60).step_by(3).collect::<Vec<_>>());
@@ -535,8 +538,9 @@ fn forged_fragments_change_nothing() {
             .seed(1);
         let metrics = parallel.metrics();
         let found: u64 = parallel
-            .run(packets.iter().copied(), |_| 0)
+            .run(&mut MemoryCapture::new(packets.iter().copied()), |_| 0)
             .unwrap()
+            .states
             .iter()
             .sum();
         (found, metrics.read().total().bad_checksums)

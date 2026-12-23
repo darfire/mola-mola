@@ -283,8 +283,11 @@ fn several_workers_give_the_same_streams() {
         let states = Streams::builder()
             .parallel(workers, common::distribution_keys())
             .unwrap()
-            .run(packets.iter().copied(), |_| Streams::default())
-            .unwrap();
+            .run(&mut MemoryCapture::new(packets.iter().copied()), |_| {
+                Streams::default()
+            })
+            .unwrap()
+            .states;
         // How often each text was seen on each side.
         let mut all = BTreeMap::new();
         for ((_, side), text) in states.into_iter().flat_map(|streams| streams.text) {

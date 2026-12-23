@@ -261,7 +261,7 @@ fn workers_follow_connections_until_stopped() {
             .on(CONNECTION_END, |found, end| found.1.push(end.reason))
             .parallel(workers, distribution_keys())
             .unwrap()
-            .run_capture(&mut capture, |_| Default::default())
+            .run(&mut capture, |_| Default::default())
             .unwrap();
         let stopped = traffic.join().unwrap().elapsed();
         assert!(stopped < Duration::from_secs(1), "{stopped:?}");

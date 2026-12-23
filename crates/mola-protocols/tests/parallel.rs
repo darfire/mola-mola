@@ -118,8 +118,11 @@ fn by(
 /// Each worker's events.
 fn events(parallel: Parallel<Vec<Event>>, packets: &[Packet<'_>]) -> Vec<Vec<Event>> {
     parallel
-        .run(packets.iter().copied(), |_| Vec::new())
+        .run(&mut MemoryCapture::new(packets.iter().copied()), |_| {
+            Vec::new()
+        })
         .unwrap()
+        .states
 }
 
 /// Every worker's events, in packet order, comparable between runs: workers
@@ -317,7 +320,7 @@ fn blocks_are_given_back_at_once() {
     for workers in [1, 4] {
         let mut source = Source::new(&frames, 3);
         source.single = true;
-        let run = parallel(workers).run_capture(&mut source, |_| Vec::new());
+        let run = parallel(workers).run(&mut source, |_| Vec::new());
         assert_eq!(merged(run.unwrap().states), one, "{workers} workers");
         assert_eq!(source.alive.load(Ordering::SeqCst), 0);
     }
@@ -346,7 +349,7 @@ fn timeouts_happen_on_a_quiet_link() {
             })
             .parallel(workers, common::distribution_keys())
             .unwrap()
-            .run_capture(&mut source, |_| Vec::new())
+            .run(&mut source, |_| Vec::new())
             .unwrap();
         assert_eq!(run.states.concat(), [EndReason::Timeout], "{workers}");
         // What came before the error is there all the same.
@@ -355,17 +358,27 @@ fn timeouts_happen_on_a_quiet_link() {
 }
 
 #[test]
-fn blocks_give_the_same_events_as_borrowed_packets() {
+fn every_capture_gives_the_same_events() {
     let frames = traffic();
     let packets = packets(&frames);
     let one = merged(events(parallel(1), &packets));
     for workers in [1, 4] {
-        let run = parallel(workers).run_capture(&mut Source::new(&frames, 97), |_| Vec::new());
+        let run = parallel(workers).run(&mut Source::new(&frames, 97), |_| Vec::new());
         assert_eq!(merged(run.unwrap().states), one, "{workers} workers");
-        let mut memory = Packets::new(packets.iter().copied());
-        let run = parallel(workers).run_capture(&mut memory, |_| Vec::new());
+        let mut memory = MemoryCapture::new(packets.iter().copied());
+        let run = parallel(workers).run(&mut memory, |_| Vec::new());
         assert_eq!(merged(run.unwrap().states), one, "{workers} workers");
         assert_eq!(memory.stats().received, packets.len() as u64);
+        // Blocks of any size.
+        for size in [1, 7, 100_000] {
+            let mut memory = MemoryCapture::new(packets.iter().copied()).block_size(size);
+            let run = parallel(workers).run(&mut memory, |_| Vec::new());
+            assert_eq!(
+                merged(run.unwrap().states),
+                one,
+                "{workers} workers, {size}"
+            );
+        }
     }
 }
 
@@ -409,7 +422,9 @@ fn a_panicking_worker_ends_the_run_with_an_error() {
         })
         .parallel(3, common::distribution_keys())
         .unwrap()
-        .run(packets.iter().copied(), |worker| worker);
+        .run(&mut MemoryCapture::new(packets.iter().copied()), |worker| {
+            worker
+        });
     let error = result.err().unwrap();
     assert_eq!((error.worker, error.message.as_str()), (1, "on purpose"));
 }
@@ -700,8 +715,11 @@ fn distributed(filter: &[Graph], packets: &[Packet<'_>], fast: bool) -> Vec<u64>
         .fixed_offsets(fast)
         .distribute_only(filter.to_vec())
         .unwrap()
-        .run(packets.iter().copied(), |_| Vec::new())
-        .unwrap();
+        .run(&mut MemoryCapture::new(packets.iter().copied()), |_| {
+            Vec::new()
+        })
+        .unwrap()
+        .states;
     let mut seen: Vec<u64> = states.into_iter().flatten().collect();
     seen.sort_unstable();
     seen
@@ -828,8 +846,11 @@ fn one_worker_filters_too() {
     let counts = parallel(1)
         .distribute_only([ip(&[tcp::TCP], [tcp::port(2000)])])
         .unwrap()
-        .run(packets.iter().copied(), |_| Vec::new())
-        .unwrap();
+        .run(&mut MemoryCapture::new(packets.iter().copied()), |_| {
+            Vec::new()
+        })
+        .unwrap()
+        .states;
     let mut seen: Vec<u64> = counts[0].iter().map(|e| e.packet).collect();
     seen.dedup();
     assert_eq!(seen.len(), 5, "plain, two tagged, with options, and IPv6");
@@ -885,7 +906,9 @@ fn workers_give_each_tap_what_one_engine_does() {
         let parallel = parallel
             .parallel(workers, common::distribution_keys())
             .unwrap();
-        parallel.run(packets.iter().copied(), |_| ()).unwrap();
+        parallel
+            .run(&mut MemoryCapture::new(packets.iter().copied()), |_| ())
+            .unwrap();
         let web = parallel.take(web);
         assert_eq!(web.len(), workers, "a state for each worker");
         assert_eq!((merged(web), merged(parallel.take(dns))), expected);
@@ -905,7 +928,9 @@ fn packets_that_no_tap_takes_are_not_distributed() {
         }
         let parallel = builder.parallel(2, common::distribution_keys()).unwrap();
         let metrics = parallel.metrics();
-        parallel.run(packets.iter().copied(), |_| ()).unwrap();
+        parallel
+            .run(&mut MemoryCapture::new(packets.iter().copied()), |_| ())
+            .unwrap();
         metrics.read().filtered_out
     };
     assert!(filtered_out(false) > 0);

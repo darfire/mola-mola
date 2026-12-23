@@ -148,7 +148,7 @@ fn show(name: &Name<'_>) -> String {
 
 fn classify(file: &std::path::Path, workers: usize) -> Result<(), Box<dyn Error>> {
     let mut capture = ChunkReader::open(file)?;
-    let run = classifier(workers)?.run_capture(&mut capture, |_| Found::default())?;
+    let run = classifier(workers)?.run(&mut capture, |_| Found::default())?;
 
     let mut all = Found::default();
     for found in run.states {

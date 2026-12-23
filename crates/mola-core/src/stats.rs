@@ -93,7 +93,7 @@ impl RunStats {
 ///         println!("{} connections", total.connections.open);
 ///     }
 /// });
-/// let run = parallel.run_capture(capture, |_| ());
+/// let run = parallel.run(capture, |_| ());
 /// # }
 /// ```
 ///

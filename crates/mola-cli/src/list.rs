@@ -119,7 +119,7 @@ fn run_parallel(
         send: send.clone(),
         pool: Arc::clone(&pool),
     };
-    let result = parallel.run_capture(&mut capture, make_output).map(|run| {
+    let result = parallel.run(&mut capture, make_output).map(|run| {
         run.states.into_iter().for_each(Output::close);
         run.error
     });

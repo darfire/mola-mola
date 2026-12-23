@@ -38,7 +38,7 @@ impl Default for Settings {
 }
 
 /// Captures packets from a network interface, with
-/// [`Parallel::run_capture`](mola_core::Parallel::run_capture).
+/// [`Parallel::run`](mola_core::Parallel::run).
 ///
 /// ```no_run
 /// use mola_afpacket::AfPacket;

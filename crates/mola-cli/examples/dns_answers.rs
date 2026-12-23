@@ -160,7 +160,7 @@ fn named(field: mola_core::FieldId, number: u64) -> String {
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     let mut capture = ChunkReader::open(file)?;
-    let run = matcher(workers)?.run_capture(&mut capture, |_| Found::default())?;
+    let run = matcher(workers)?.run(&mut capture, |_| Found::default())?;
 
     let unexpected: u64 = run.states.iter().map(|found| found.unexpected).sum();
     let mut lines: Vec<_> = run

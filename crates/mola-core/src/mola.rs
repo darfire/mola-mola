@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::PathEntry;
+use crate::capture::{Pulled, pull};
 use crate::connection::{Connection, Link};
 use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::drops::{Drops, Rule};
@@ -26,12 +27,12 @@ use crate::registry::Entry;
 use crate::streams::StreamOut;
 use crate::tap::Source as Initial;
 use crate::{
-    BuildError, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction, Discard,
-    DissectError, DistributionKey, EventId, EventType, FieldId, Fragment, Graph, Keys, Layer,
-    LayerContext, Next, Notice, Origin, Packet, Parallel, Path, Piece, ProbeContext, ProtocolId,
-    ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal, Stats, StreamConflict,
-    StreamData, StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Tap, TapHandle,
-    Timestamp, Undissected, UndissectedReason, Value,
+    BuildError, Capture, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction,
+    Discard, DissectError, DistributionKey, EventId, EventType, FieldId, Fragment, Graph, Keys,
+    Layer, LayerContext, Next, Notice, Origin, Packet, PacketBlock, Parallel, Path, Piece,
+    ProbeContext, ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector,
+    Signal, Stats, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
+    StreamRetransmission, Tap, TapHandle, Timestamp, Undissected, UndissectedReason, Value,
 };
 
 /// What the state accessors say when a tap's state is gone.
@@ -478,6 +479,44 @@ impl<S> Mola<S> {
     /// link. Events it causes carry the number of the last packet.
     pub fn tick(&mut self, now: Timestamp) {
         self.live.tick(&self.setup, now);
+    }
+
+    /// Analyzes the packets of `capture`, until it ends or fails: a file, a live
+    /// interface, or packets already in memory, as [`MemoryCapture`](crate::MemoryCapture).
+    /// Returns the error that ended it, if any. [`finish`](Self::finish) still ends
+    /// the run, so that more captures can come first.
+    ///
+    /// Timeouts are noticed on a quiet link too, if the capture keeps its
+    /// deadlines: time then goes on from the last packet's.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(registry: Registry, packets: Vec<Packet<'_>>) -> Result<(), BuildError> {
+    /// let mut mola = Mola::new(registry)
+    ///     .on(PACKET, |count: &mut u64, _| *count += 1)
+    ///     .build(0)?;
+    /// let Ok(()) = mola.run(&mut MemoryCapture::new(packets));
+    /// println!("{} packets", mola.finish());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn run<C: Capture>(&mut self, capture: &mut C) -> Result<(), C::Error> {
+        let error = pull(
+            capture,
+            |_| {},
+            |step| {
+                match step {
+                    Pulled::Block(block) => {
+                        for index in 0..block.len() {
+                            self.live.process(&self.setup, &block.packet(index));
+                        }
+                    }
+                    Pulled::Time(now) => self.live.tick(&self.setup, now),
+                }
+                true
+            },
+        );
+        error.map_or(Ok(()), Err)
     }
 
     /// Ends the run. Connections still open end as

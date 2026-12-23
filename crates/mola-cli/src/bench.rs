@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use mola_core::bench::Benchmark;
-use mola_core::{Builder, CONNECTION_PACKET, Layer, Mola, PACKET, Packet, Parallel};
+use mola_core::{Builder, CONNECTION_PACKET, Layer, MemoryCapture, Mola, PACKET, Packet, Parallel};
 use mola_io::CaptureSlice;
 use mola_protocols::tcp;
 
@@ -122,7 +122,8 @@ fn run_parallel(
     for (name, setup) in modes() {
         let parallel = parallel(setup);
         bench.mode(name, |packets| {
-            let _ = black_box(parallel.run(packets.iter().copied(), |_| ()));
+            let _ =
+                black_box(parallel.run(&mut MemoryCapture::new(packets.iter().copied()), |_| ()));
         })?;
     }
     Ok(())

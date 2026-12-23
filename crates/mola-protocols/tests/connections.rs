@@ -314,8 +314,11 @@ fn workers_number_connections_apart() {
         })
         .parallel(4, common::distribution_keys())
         .unwrap()
-        .run(packets.iter().copied(), |_| HashMap::new())
-        .unwrap();
+        .run(&mut MemoryCapture::new(packets.iter().copied()), |_| {
+            HashMap::new()
+        })
+        .unwrap()
+        .states;
     let connections: usize = counts.iter().map(HashMap::len).sum();
     assert_eq!(connections, 200, "one per port");
     let ids: HashSet<ConnectionId> = counts.iter().flat_map(HashMap::keys).copied().collect();

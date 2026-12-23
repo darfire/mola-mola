@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::ops::Range;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -972,8 +972,6 @@ fn fits(program: &Program, graphs: &[Graph]) -> Option<usize> {
     Some(len)
 }
 
-/// Packets handed to a worker at once.
-const BATCH: usize = 256;
 /// Messages that can wait for each worker.
 const QUEUE: usize = 8;
 /// How often idle workers are told the time, so that their timeouts fire.
@@ -1014,22 +1012,15 @@ impl fmt::Display for WorkerPanicked {
 
 impl std::error::Error for WorkerPanicked {}
 
-enum Message<'p, B> {
-    Packets(Vec<Packet<'p>>),
+enum Message<B> {
     /// Some packets of a block, by index.
     Block(Arc<B>, Vec<u32>),
     Copy(PacketCopy),
     Tick(Timestamp),
 }
 
-/// A packet the distributor holds back. One in a block is copied, so as not to keep
-/// the whole block, which its source may be waiting for.
-enum Held<'p> {
-    Packet(Packet<'p>),
-    Copy(PacketCopy),
-}
-
-/// A packet with bytes of its own.
+/// A packet with bytes of its own. The distributor holds back such copies, so as not
+/// to keep the whole block, which its source may be waiting for.
 struct PacketCopy {
     /// Without its bytes.
     packet: Packet<'static>,
@@ -1052,19 +1043,6 @@ impl PacketCopy {
             data: &self.data,
             ..self.packet
         }
-    }
-}
-
-/// The block type of runs without blocks. It has no values.
-enum NoBlock {}
-
-impl PacketBlock for NoBlock {
-    fn len(&self) -> usize {
-        match *self {}
-    }
-
-    fn packet(&self, _index: usize) -> Packet<'_> {
-        match *self {}
     }
 }
 
@@ -1229,59 +1207,19 @@ impl<S> Parallel<S> {
             .collect()
     }
 
-    /// Analyzes `packets`, calling `make_state(worker)` once in each worker for
-    /// the state that its callbacks work with. Returns the states, in worker order,
-    /// so that their results can be merged.
+    /// Analyzes the packets of `capture`, until it ends or fails: a file, a live
+    /// interface, or packets already in memory, as [`MemoryCapture`](crate::MemoryCapture).
+    /// Calls `make_state(worker)` once in each worker for the state that its
+    /// callbacks work with, and returns the states, in worker order, so that their
+    /// results can be merged, with the error that ended the capture, if any.
     ///
-    /// Packets are passed by reference: nothing is copied. With one worker and no
+    /// Workers read packets from the capture's blocks: nothing is copied but
+    /// fragments that wait for their first piece. With one worker and no
     /// [filter](Self::distribute_only), no threads are started.
-    pub fn run<'p>(
-        &self,
-        packets: impl IntoIterator<Item = Packet<'p>>,
-        make_state: impl Fn(usize) -> S + Sync,
-    ) -> Result<Vec<S>, WorkerPanicked>
-    where
-        S: Send,
-    {
-        if !self.distributes() {
-            self.board.clear();
-            let mut live = self.live(0, make_state(0));
-            let tell = |live: &Live<S>, seen| {
-                live.stats(&self.setup, &mut self.board.worker(0));
-                self.board.source().capture.received = seen;
-            };
-            let mut seen = 0;
-            for packet in packets {
-                live.process(&self.setup, &packet);
-                seen += 1;
-                if seen % BATCH as u64 == 0 {
-                    tell(&live, seen);
-                }
-            }
-            live.end(&self.setup);
-            tell(&live, seen);
-            return Ok(self.keep(vec![live.into_states()]));
-        }
-        self.spawn::<NoBlock>(make_state, |feeder| {
-            for packet in packets {
-                if feeder.packet(packet).is_err() {
-                    return;
-                }
-                if feeder.seen % BATCH as u64 == 0 {
-                    self.board.source().capture.received = feeder.seen;
-                    feeder.tell();
-                }
-            }
-            self.board.source().capture.received = feeder.seen;
-        })
-    }
-
-    /// Like [`run`](Self::run), for packets from a [`Capture`], until it ends or
-    /// fails. Workers read packets from its blocks.
     ///
     /// Timeouts are noticed on a quiet link too, if the capture keeps its
     /// deadlines: time then goes on from the last packet's.
-    pub fn run_capture<C: Capture>(
+    pub fn run<C: Capture>(
         &self,
         capture: &mut C,
         make_state: impl Fn(usize) -> S + Sync,
@@ -1362,10 +1300,10 @@ impl<S> Parallel<S> {
 
     /// Starts the workers, lets `feed` hand them packets, then collects their
     /// states.
-    fn spawn<'p, B: PacketBlock>(
+    fn spawn<B: PacketBlock>(
         &self,
         make_state: impl Fn(usize) -> S + Sync,
-        feed: impl FnOnce(&mut Feeder<'_, 'p, B>),
+        feed: impl FnOnce(&mut Feeder<'_, B>),
     ) -> Result<Vec<S>, WorkerPanicked>
     where
         S: Send,
@@ -1375,18 +1313,13 @@ impl<S> Parallel<S> {
             let mut queues = Vec::new();
             let mut handles = Vec::new();
             for worker in 0..self.workers {
-                let (send, receive) = sync_channel::<Message<'p, B>>(QUEUE);
-                let (give_back, take_back) = channel::<Vec<Packet<'p>>>();
+                let (send, receive) = sync_channel::<Message<B>>(QUEUE);
                 let make_state = &make_state;
                 handles.push(scope.spawn(move || {
                     let live = self.live(worker, make_state(worker));
-                    work(&self.setup, live, receive, give_back, &self.board, worker)
+                    work(&self.setup, live, receive, &self.board, worker)
                 }));
-                queues.push(Queue {
-                    send,
-                    take_back,
-                    batch: Vec::with_capacity(BATCH),
-                });
+                queues.push(Queue { send });
             }
             let mut feeder = Feeder {
                 distributor: self.distributor(),
@@ -1420,24 +1353,15 @@ impl<S> Parallel<S> {
 }
 
 /// One worker's share of a run. Returns its state.
-fn work<'p, S, B: PacketBlock>(
+fn work<S, B: PacketBlock>(
     setup: &Setup<S>,
     mut live: Live<S>,
-    receive: Receiver<Message<'p, B>>,
-    give_back: Sender<Vec<Packet<'p>>>,
+    receive: Receiver<Message<B>>,
     board: &Board,
     worker: usize,
 ) -> (S, Vec<Slot>) {
     for message in receive {
         match message {
-            Message::Packets(mut batch) => {
-                for packet in &batch {
-                    live.process(setup, packet);
-                }
-                batch.clear();
-                // The distributor may be gone already.
-                let _ = give_back.send(batch);
-            }
             Message::Block(block, indices) => {
                 for index in indices {
                     live.process(setup, &block.packet(index as usize));
@@ -1458,44 +1382,21 @@ fn work<'p, S, B: PacketBlock>(
 struct Gone;
 
 /// The distributor's end of one worker's queue.
-struct Queue<'p, B> {
-    send: SyncSender<Message<'p, B>>,
-    take_back: Receiver<Vec<Packet<'p>>>,
-    batch: Vec<Packet<'p>>,
+struct Queue<B> {
+    send: SyncSender<Message<B>>,
 }
 
-impl<'p, B> Queue<'p, B> {
-    fn push(&mut self, packet: Packet<'p>) -> Result<(), Gone> {
-        self.batch.push(packet);
-        if self.batch.len() == BATCH {
-            self.flush()?;
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), Gone> {
-        if self.batch.is_empty() {
-            return Ok(());
-        }
-        // Reuse a batch the worker is done with, to avoid allocating.
-        let empty = self
-            .take_back
-            .try_recv()
-            .unwrap_or_else(|_| Vec::with_capacity(BATCH));
-        let full = std::mem::replace(&mut self.batch, empty);
-        self.send(Message::Packets(full))
-    }
-
-    fn send(&self, message: Message<'p, B>) -> Result<(), Gone> {
+impl<B> Queue<B> {
+    fn send(&self, message: Message<B>) -> Result<(), Gone> {
         self.send.send(message).map_err(|_| Gone)
     }
 }
 
 /// The distributor's side of a run: decides, batches and sends.
-struct Feeder<'a, 'p, B> {
-    distributor: Distributor<'a, Held<'p>>,
-    queues: Vec<Queue<'p, B>>,
-    ready: Vec<(usize, Held<'p>)>,
+struct Feeder<'a, B> {
+    distributor: Distributor<'a, PacketCopy>,
+    queues: Vec<Queue<B>>,
+    ready: Vec<(usize, PacketCopy)>,
     board: &'a Board,
     filtered_out: u64,
     key_panics: u64,
@@ -1505,7 +1406,7 @@ struct Feeder<'a, 'p, B> {
     ticked: (u64, Option<Timestamp>),
 }
 
-impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
+impl<B: PacketBlock> Feeder<'_, B> {
     /// Counts panics in custom keys. Dissectors panic again in the worker, which
     /// reports it.
     #[cold]
@@ -1523,28 +1424,12 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
         stats.key_panics = self.key_panics;
     }
 
-    fn packet(&mut self, packet: Packet<'p>) -> Result<(), Gone> {
-        let worker = self
-            .distributor
-            .assign(&packet, || Held::Packet(packet), &mut self.ready);
-        if panics::any() {
-            self.count_panics();
-        }
-        self.send_ready()?;
-        match worker {
-            To::Worker(worker) => self.queues[worker].push(packet)?,
-            To::Wait => {}
-            To::Nowhere => self.filtered_out += 1,
-        }
-        self.count(packet.timestamp)
-    }
-
     fn block(&mut self, block: B) -> Result<(), Gone> {
         let block = Arc::new(block);
         let mut shares: Vec<Vec<u32>> = vec![Vec::new(); self.queues.len()];
         for index in 0..block.len() {
             let packet = block.packet(index);
-            let hold = || Held::Copy(PacketCopy::new(&packet));
+            let hold = || PacketCopy::new(&packet);
             let worker = self.distributor.assign(&packet, hold, &mut self.ready);
             if panics::any() {
                 self.count_panics();
@@ -1586,23 +1471,8 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
     }
 
     fn send_ready(&mut self) -> Result<(), Gone> {
-        for (worker, held) in self.ready.drain(..) {
-            match held {
-                Held::Packet(packet) => self.queues[worker].push(packet)?,
-                Held::Copy(copy) => {
-                    self.queues[worker].flush()?;
-                    self.queues[worker].send(Message::Copy(copy))?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn count(&mut self, timestamp: Option<Timestamp>) -> Result<(), Gone> {
-        self.now = timestamp.or(self.now);
-        self.seen += 1;
-        if self.seen % TICK_EVERY == 0 {
-            self.tick()?;
+        for (worker, copy) in self.ready.drain(..) {
+            self.queues[worker].send(Message::Copy(copy))?;
         }
         Ok(())
     }
@@ -1615,8 +1485,7 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
         self.tell();
         self.send_ready()?;
         if let Some(now) = self.now {
-            for queue in &mut self.queues {
-                queue.flush()?;
+            for queue in &self.queues {
                 queue.send(Message::Tick(now))?;
             }
         }
@@ -1626,11 +1495,7 @@ impl<'p, B: PacketBlock> Feeder<'_, 'p, B> {
     /// Sends whatever is left.
     fn finish(&mut self) -> Result<(), Gone> {
         self.distributor.release_all(&mut self.ready);
-        self.send_ready()?;
-        for queue in &mut self.queues {
-            queue.flush()?;
-        }
-        Ok(())
+        self.send_ready()
     }
 }
 

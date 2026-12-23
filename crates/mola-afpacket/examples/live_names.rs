@@ -84,7 +84,7 @@ mod linux {
                 report(&current);
             }
         });
-        let run = parallel.run_capture(&mut capture, |_| ())?;
+        let run = parallel.run(&mut capture, |_| ())?;
         report(&metrics);
         run.error.map_or(Ok(()), |error| Err(error.into()))
     }

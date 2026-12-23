@@ -643,7 +643,9 @@ fn each_worker_has_a_copy_of_each_tap() {
         data,
     });
     let parallel = builder.parallel(3, common::distribution_keys()).unwrap();
-    parallel.run(packets, |_| ()).unwrap();
+    parallel
+        .run(&mut MemoryCapture::new(packets), |_| ())
+        .unwrap();
     assert_eq!(seen.load(Ordering::Relaxed), 40);
 }
 

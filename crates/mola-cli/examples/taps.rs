@@ -79,7 +79,7 @@ fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     // Both sides of a connection go to the same worker.
     let parallel = builder.parallel(workers, distribution_keys())?;
     let mut capture = ChunkReader::open(file)?;
-    let run = parallel.run_capture(&mut capture, |_| ())?;
+    let run = parallel.run(&mut capture, |_| ())?;
 
     // Each worker has its own copy of each tap's state.
     show("DNS queries", parallel.take(dns));

@@ -80,7 +80,7 @@ mod linux {
         let most = settings.memory / settings.block_size / 2;
         let mut capture = Delayed::new(capture, WAIT, most);
         eprintln!("watching; stop with Ctrl-C");
-        let run = logger(keys)?.run_capture(&mut capture, |_| Log::default())?;
+        let run = logger(keys)?.run(&mut capture, |_| Log::default())?;
         run.error.map_or(Ok(()), |error| Err(error.into()))
     }
 

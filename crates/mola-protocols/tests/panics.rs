@@ -405,8 +405,8 @@ fn workers_and_the_distributor_go_on() {
     for keys in [distribution_keys().into_iter().collect(), vec![custom]] {
         for workers in [1, 3] {
             let parallel = builder().parallel(workers, keys.clone()).unwrap();
-            let run = parallel.run(packets(&datas), |_| Log::new());
-            let mut all = run.unwrap().concat();
+            let run = parallel.run(&mut MemoryCapture::new(packets(&datas)), |_| Log::new());
+            let mut all = run.unwrap().states.concat();
             all.sort();
             assert_eq!(all, one, "{workers} workers");
         }

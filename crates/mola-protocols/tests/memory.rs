@@ -369,7 +369,7 @@ fn the_limit_holds() {
                 sent: 0,
                 count,
             };
-            parallel.run_capture(&mut source, |_| ()).unwrap();
+            parallel.run(&mut source, |_| ()).unwrap();
         });
         // Threads, and packets on their way.
         let rest = 3 * MB;

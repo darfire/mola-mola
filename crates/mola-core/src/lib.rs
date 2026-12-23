@@ -44,7 +44,7 @@ mod stats;
 mod streams;
 mod tap;
 
-pub use capture::{Capture, CaptureRun, CaptureStats, Captured, Packets, Until};
+pub use capture::{Capture, CaptureRun, CaptureStats, Captured, MemoryCapture, Until};
 pub use connection::{Connection, Endpoint, Stream};
 pub use connections::{ConnectionLimits, ConnectionStats};
 pub use dissect::{

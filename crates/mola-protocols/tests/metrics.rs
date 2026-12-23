@@ -117,7 +117,8 @@ fn sorted(mut stats: Stats) -> Stats {
 fn workers_add_up_to_one() {
     let datas = traffic();
     let one = builder().parallel(1, distribution_keys()).unwrap();
-    one.run(packets(&datas), |_| 0).unwrap();
+    one.run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
+        .unwrap();
     let one = sorted(one.metrics().read().total());
     assert_eq!((one.packets, one.connections.open), (700, 0));
     for workers in [1, 3] {
@@ -126,15 +127,17 @@ fn workers_add_up_to_one() {
         assert_eq!(metrics.read().total(), Stats::default());
         // Each run starts over.
         for _ in 0..2 {
-            parallel.run(packets(&datas), |_| 0).unwrap();
+            parallel
+                .run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
+                .unwrap();
             let now = metrics.read();
             assert_eq!(now.workers.len(), workers);
             assert_eq!(sorted(now.total()), one);
             assert_eq!(now.capture.received, 700);
             assert_eq!((now.filtered_out, now.fragments_waiting), (0, 0));
         }
-        let mut memory = Packets::new(packets(&datas));
-        parallel.run_capture(&mut memory, |_| 0).unwrap();
+        let mut memory = MemoryCapture::new(packets(&datas));
+        parallel.run(&mut memory, |_| 0).unwrap();
         let now = metrics.read();
         assert_eq!(sorted(now.total()), one);
         assert_eq!(now.capture, memory.stats());
@@ -150,11 +153,13 @@ fn the_distributor_counts_too() {
     let parallel = builder().parallel(2, distribution_keys()).unwrap();
     let parallel = parallel.seed(1).distribute_only(only_tcp).unwrap();
     let metrics = parallel.metrics();
-    parallel.run(packets(&datas), |_| 0).unwrap();
+    parallel
+        .run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
+        .unwrap();
     let now = metrics.read();
     assert_eq!((now.filtered_out, now.total().packets), (200, 500));
     parallel
-        .run_capture(&mut Packets::new(packets(&datas)), |_| 0)
+        .run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
         .unwrap();
     assert_eq!(metrics.read(), now);
 
@@ -169,7 +174,9 @@ fn the_distributor_counts_too() {
         .on(PANICKED, |_, _| {})
         .parallel(2, [key])
         .unwrap();
-    parallel.run(packets(&datas), |_| 0).unwrap();
+    parallel
+        .run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
+        .unwrap();
     let now = parallel.metrics().read();
     assert_eq!((now.key_panics, now.total().panics), (100, 10));
 }
@@ -232,7 +239,7 @@ fn metrics_are_live() {
             datas: datas.collect(),
             sent: 0,
         };
-        let run = parallel.run_capture(&mut capture, |_| 0).unwrap();
+        let run = parallel.run(&mut capture, |_| 0).unwrap();
         assert_eq!(run.states.iter().sum::<u64>(), 5);
         assert_eq!(parallel.metrics().read().total().connections.open, 0);
     }

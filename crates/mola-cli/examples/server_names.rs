@@ -91,7 +91,7 @@ fn harvester(workers: usize) -> Result<Parallel<Found>, BuildError> {
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     let mut capture = ChunkReader::open(file)?;
-    let run = harvester(workers)?.run_capture(&mut capture, |_| Found::default())?;
+    let run = harvester(workers)?.run(&mut capture, |_| Found::default())?;
 
     let mut all: BTreeMap<(String, Option<u16>), u64> = BTreeMap::new();
     for (key, count) in run.states.into_iter().flat_map(|found| found.names) {

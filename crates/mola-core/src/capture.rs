@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use crate::{Packet, PacketBlock, Timestamp};
 
 /// A source of packets, such as a capture file or a network interface. Implement it
-/// to add one, and pass it to [`Parallel::run_capture`](crate::Parallel::run_capture).
+/// to add one, and pass it to [`Mola::run`](crate::Mola::run) or
+/// [`Parallel::run`](crate::Parallel::run).
 ///
 /// Packets come in blocks, which workers read in place: nothing is copied. A block
 /// is dropped once every worker is done with it, on any thread, and that is when its
@@ -53,7 +54,7 @@ pub struct CaptureStats {
     pub dropped: u64,
 }
 
-/// What came of [`Parallel::run_capture`](crate::Parallel::run_capture).
+/// What came of [`Parallel::run`](crate::Parallel::run).
 #[derive(Debug)]
 pub struct CaptureRun<S, E> {
     /// Each worker's state, in worker order.
@@ -66,33 +67,51 @@ pub struct CaptureRun<S, E> {
 /// Packets already in memory, as a [`Capture`]. Made from anything that iterates over
 /// them.
 ///
-/// [`Parallel::run`](crate::Parallel::run) takes such packets directly. This is for
-/// code that works with any capture.
+/// They are lent, not copied.
+///
+/// ```
+/// # use mola_core::*;
+/// # fn example(parallel: Parallel<u64>, packets: Vec<Packet<'_>>) -> Result<(), WorkerPanicked> {
+/// let run = parallel.run(&mut MemoryCapture::new(packets), |_worker| 0)?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
-pub struct Packets<I> {
+pub struct MemoryCapture<I> {
     packets: I,
+    block_size: usize,
     received: u64,
 }
 
-/// Packets per block of [`Packets`].
-const BLOCK: usize = 256;
+/// Packets per block of [`MemoryCapture`], unless it is told otherwise. Workers
+/// get their share of each block at once, so blocks much smaller make for more
+/// messages between threads, and much larger for workers waiting longer.
+const BLOCK_SIZE: usize = 4096;
 
-impl<I> Packets<I> {
-    /// Hands out these packets.
+impl<I> MemoryCapture<I> {
+    /// Hands out these packets, 4096 at a time.
     pub fn new(packets: impl IntoIterator<IntoIter = I>) -> Self {
         Self {
             packets: packets.into_iter(),
+            block_size: BLOCK_SIZE,
             received: 0,
         }
     }
+
+    /// Hands them out this many at a time instead, at least one. Each worker of a
+    /// [`Parallel`](crate::Parallel) run gets its share of a block at once.
+    pub fn block_size(mut self, packets: usize) -> Self {
+        self.block_size = packets.max(1);
+        self
+    }
 }
 
-impl<'p, I: Iterator<Item = Packet<'p>>> Capture for Packets<I> {
+impl<'p, I: Iterator<Item = Packet<'p>>> Capture for MemoryCapture<I> {
     type Block = Vec<Packet<'p>>;
     type Error = Infallible;
 
     fn next(&mut self, _deadline: Instant) -> Result<Captured<Self::Block>, Infallible> {
-        let block: Vec<_> = self.packets.by_ref().take(BLOCK).collect();
+        let block: Vec<_> = self.packets.by_ref().take(self.block_size).collect();
         self.received += block.len() as u64;
         Ok(match block.is_empty() {
             true => Captured::End,
@@ -116,10 +135,10 @@ impl<'p, I: Iterator<Item = Packet<'p>>> Capture for Packets<I> {
 /// use std::sync::atomic::{AtomicBool, Ordering};
 /// use std::time::Instant;
 ///
-/// use mola_core::{Capture, Captured, Packets, Until};
+/// use mola_core::{Capture, Captured, MemoryCapture, Until};
 ///
 /// let stop = Arc::new(AtomicBool::new(false));
-/// let mut capture = Until::new(Packets::new([]), Arc::clone(&stop));
+/// let mut capture = Until::new(MemoryCapture::new([]), Arc::clone(&stop));
 /// stop.store(true, Ordering::Relaxed);
 /// assert_eq!(capture.next(Instant::now()).unwrap(), Captured::End);
 /// ```
