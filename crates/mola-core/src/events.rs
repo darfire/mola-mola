@@ -69,8 +69,7 @@ impl<'a, T> Notice<'a, T> {
         self.asks().map_or(0, |asks| asks.current.get())
     }
 
-    /// The layer that matched the node with this label in the calling tap's filter; the
-    /// innermost, if several did, as repeated ones can.
+    /// The layer that matched the node with this label in the calling tap's filter.
     pub fn layer_at(&self, label: &str) -> Option<Layer<'a>> {
         self.marks.layer(self.bit(), label)
     }

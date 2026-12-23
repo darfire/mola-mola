@@ -37,7 +37,7 @@ graph LR
 | `Tap<C>`, `TapHandle<C>` | One analysis with its own state, filter and callbacks; the handle takes its state back. |
 | `Graph` (`NodeMut`, `NodeId`, `Test`) | A filter: layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional layers, and labels; no way back. A node takes one layer, and a label names one node. After a connection's layer it can go on into the protocols of its streams, such as TLS. |
 | `Plan` (internal) | What the filters and callbacks together need parsed, worked out once when building. |
-| `BuildError` | Why building failed: an unknown protocol, event or field, a filter field that cannot be tested (or is of a stream protocol), a filter that loops, too many taps. |
+| `BuildError` | Why building failed: an unknown protocol, event or field; a filter field that cannot be tested, is of another node's protocol or of a stream protocol; a filter that loops, or has a label twice; a stream event of a protocol without streams; a distribution key field that is not a key, or no distribution key; too many taps. |
 
 ### Running
 
@@ -77,7 +77,7 @@ graph LR
 | `Tracker` (internal) | The connection table, from a key to a `Flow`: timeouts, eviction, skips. Owns the `Asks` cell. |
 | `Flow` (internal) | One connection: its `Facts`, its two reassembled byte streams, and the `Follower` of what they carry. |
 | `Facts` (internal) | What is known of a connection: number, endpoints, counts, times, and which taps saw it or are done with it or with streams in it. |
-| `Follower`, `Conversation` (internal) | Runs the stream dissectors of a connection, and of each inner stream (`Inner`) they open. |
+| `Follower`, `Conversation` (internal) | For a connection, and for each inner stream (`Inner`) its protocols open: chooses the protocol of its bytes once they come, then runs that protocol's stream dissector on them, until nothing more is wanted. |
 | `Connection<'a>` | What callbacks see of a connection: endpoints, counts, and `skip()`. |
 | `Stream<'a>` | What callbacks see of a stream in a connection, such as an HTTP/2 stream: its number, and `skip()`. |
 | `Asks` (internal) | Which tap's callback runs now, and the skips that callbacks asked for, applied after them. |
@@ -121,7 +121,8 @@ graph LR
         States
         Tracker
         Reassembler
-        stats[Stats]
+        Drops
+        stats[statistics]
     end
     Parallel -->|shares| Setup
     Parallel -->|one per worker| Live
@@ -174,7 +175,8 @@ graph TD
     T -->|"every tap that saw it is done"| X[stop following the connection]
 ```
 
-In a parallel run the distributor uses the union of the taps' filters, and each worker
+In a parallel run the distributor uses the union of the taps' filters, or one of its own
+given with `Parallel::filter`, and each worker
 has its own copy of each tap's state; `Parallel::take` gives them all back.
 
 ### Labels and stream nodes
@@ -223,8 +225,8 @@ A key can be made shorter before it is dropped, by whole labelled layers:
 through any tunnel, over IPv4 or IPv6; a label that names no layer of the packet changes
 nothing in its key, but still in those of the packets that a rule made from it is
 checked against. `one_way()` makes the key, and a rule, of the packet's direction alone;
-a one-way drop does not skip the connection. `notice.drop(key)` makes the rule;
-`drop_at(label)` is `drop(key_at(label))`.
+a one-way drop does not skip the connection. `notice.drop(key)` makes the rule; at a
+packet layer, `drop_at(label)` is `drop(key_at(label))`.
 
 `FlowKey` keeps its graph, its label, and its shape: the labels it leaves out and whether
 it is one way. `Drops` counts its rules by graph, label and shape; for a packet, the

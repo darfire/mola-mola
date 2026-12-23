@@ -1654,7 +1654,7 @@ fn dropped<S>(
     now: Option<Timestamp>,
 ) -> bool {
     let marks = &live.marks[from..];
-    // Each label once, in case nodes of more than one layer have it.
+    // Each label once.
     let first = |at: usize, (graph, label): (usize, &str)| {
         !marks[..at]
             .iter()
