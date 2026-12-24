@@ -81,30 +81,30 @@ impl Streams {
     }
 
     fn builder() -> Pair<Self> {
-        pair(mola_protocols::registry(), Default::default())
-            .graph(|g| {
-                g.start(Ipv4).then(tcp::Tcp);
-            })
-            .on(tcp::STREAM_DATA, |streams: &mut Self, data| {
-                let len = data.bytes.len() as u64;
-                let text = streams.follow(data.connection, data.direction, data.offset, len);
-                text.push_str(std::str::from_utf8(&data.bytes).unwrap());
-                match data.bytes {
-                    Cow::Borrowed(_) => streams.borrowed += 1,
-                    Cow::Owned(_) => streams.owned += 1,
-                }
-            })
-            .on(tcp::STREAM_GAP, |streams, gap| {
-                let text = streams.follow(gap.connection, gap.direction, gap.offset, gap.len);
-                text.push_str(&"_".repeat(gap.len as usize));
-            })
-            .on(tcp::STREAM_END, |streams, end| {
-                let text = streams.follow(end.connection, end.direction, end.offset, 0);
-                text.push('|');
-            })
-            .on(CONNECTION_END, |streams, end| {
+        pair(mola_protocols::registry(), Default::default()).graph(|g| {
+            g.on(CONNECTION_END, |streams: &mut Self, end| {
                 streams.ended.push(end.reason);
-            })
+            });
+            g.start(Ipv4)
+                .then(tcp::Tcp)
+                .on(tcp::STREAM_DATA, |streams: &mut Self, data| {
+                    let len = data.bytes.len() as u64;
+                    let text = streams.follow(data.connection, data.direction, data.offset, len);
+                    text.push_str(std::str::from_utf8(&data.bytes).unwrap());
+                    match data.bytes {
+                        Cow::Borrowed(_) => streams.borrowed += 1,
+                        Cow::Owned(_) => streams.owned += 1,
+                    }
+                })
+                .on(tcp::STREAM_GAP, |streams, gap| {
+                    let text = streams.follow(gap.connection, gap.direction, gap.offset, gap.len);
+                    text.push_str(&"_".repeat(gap.len as usize));
+                })
+                .on(tcp::STREAM_END, |streams, end| {
+                    let text = streams.follow(end.connection, end.direction, end.offset, 0);
+                    text.push('|');
+                });
+        })
     }
 
     /// The two directions of connection 0, initiator first.

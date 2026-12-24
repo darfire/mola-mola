@@ -17,11 +17,11 @@ fields! {
 }
 
 /// A whole message.
-const NOTE: EventId = EventId::new(NOTES, "note");
+const NOTE: Event<Notes> = Event::new(NOTES, "note");
 /// The first two bytes of a message whose text nobody reads.
-const LARGE: EventId = EventId::new(NOTES, "large");
+const LARGE: Event<Notes> = Event::new(NOTES, "large");
 /// The text of several messages put together.
-const JOINED: EventId = EventId::new(NOTES, "joined");
+const JOINED: Event<Notes> = Event::new(NOTES, "joined");
 
 struct Notes;
 
@@ -36,8 +36,10 @@ impl Protocol for Notes {
 }
 
 /// Notes over TCP.
-fn graph<C>(g: &GraphBuilder<C>) {
-    g.start(Ipv4).then(tcp::Tcp).then(Notes);
+/// Gives the nodes of TCP and of notes.
+fn graph<C>(g: &GraphBuilder<C>) -> (Node<'_, C, tcp::Tcp>, Node<'_, C, Notes>) {
+    let tcp = g.start(Ipv4).then(tcp::Tcp);
+    (tcp, tcp.then(Notes))
 }
 
 impl StreamProtocol for Notes {
@@ -50,7 +52,7 @@ impl StreamProtocol for Notes {
     }
 
     fn events(&self) -> &'static [EventId] {
-        &[NOTE, LARGE, JOINED]
+        events![NOTE, LARGE, JOINED]
     }
 
     fn probe(&self, data: &[u8]) -> Probe {
@@ -195,16 +197,21 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     ));
 }
 
-fn notes() -> Pair<Log> {
+/// Logs the notes, and what `tcp` adds to the node of TCP.
+fn notes_with(tcp: impl for<'g> FnOnce(Node<'g, Log, tcp::Tcp>)) -> Pair<Log> {
     let mut registry = registry();
     registry
         .register_stream(Notes)
         .bind(tcp::service(PORT), NOTES);
-    pair(registry, Default::default())
-        .graph(graph)
-        .on(NOTE, log)
-        .on(LARGE, log)
-        .on(JOINED, log)
+    pair(registry, Default::default()).graph(|g| {
+        let (tcp_node, notes) = graph(g);
+        notes.on(NOTE, log).on(LARGE, log).on(JOINED, log);
+        tcp(tcp_node);
+    })
+}
+
+fn notes() -> Pair<Log> {
+    notes_with(|_| {})
 }
 
 fn run(datas: &[Vec<u8>]) -> Log {
@@ -263,9 +270,8 @@ fn fields_are_found_when_asked_for() {
     registry.register_stream(Notes);
     let mut mola = one(
         Mola::new(registry),
-        Tap::new(Log::new())
-            .graph(graph)
-            .on(NOTE, |log: &mut Log, note| {
+        Tap::new(Log::new()).graph(|g| {
+            graph(g).1.on(NOTE, |log: &mut Log, note| {
                 assert_eq!(note.value(LENGTH), Some(2u8.into()));
                 assert_eq!(note.value(tcp::SRC_PORT), None);
                 let text = note.field(TEXT).unwrap();
@@ -274,7 +280,8 @@ fn fields_are_found_when_asked_for() {
                 let owned = note.layer.clone().into_owned();
                 assert_eq!(owned.fields().len(), 2);
                 assert_eq!(owned, note.layer);
-            }),
+            });
+        }),
     )
     .unwrap();
     // Nothing is bound to the port: the bytes tell.
@@ -371,7 +378,11 @@ fn a_connection_is_left_alone_once_nothing_more_comes() {
         let bytes = |log: &mut Log, data: &mut Notice<'_, StreamData<'_>>| {
             log.push(format!("{} bytes", data.bytes.len()));
         };
-        let mut mola = notes().on(tcp::STREAM_DATA, bytes).build().unwrap();
+        let mut mola = notes_with(|n| {
+            n.on(tcp::STREAM_DATA, bytes);
+        })
+        .build()
+        .unwrap();
         packets(&datas).iter().for_each(|p| mola.process(p));
         assert_eq!(
             mola.state()[..],
@@ -408,9 +419,9 @@ fn only_wanted_protocols_are_followed() {
         .register_stream(Notes)
         .bind(tcp::service(PORT), NOTES);
     let udp = Tap::new(()).graph(|g| {
-        g.start(Ipv4).then(udp::Udp);
+        g.start(Ipv4).then(udp::Udp).on(udp::LAYER, |(), _| {});
     });
-    let mut mola = one(Mola::new(registry), udp.on(udp::LAYER, |(), _| {})).unwrap();
+    let mut mola = one(Mola::new(registry), udp).unwrap();
     let datas = [ask(0, b"\x02nhi")];
     packets(&datas).iter().for_each(|p| mola.process(p));
     assert_eq!(mola.connection_stats(), ConnectionStats::default());

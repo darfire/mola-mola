@@ -305,9 +305,7 @@ fn with_secrets(mut registry: mola_core::Registry) -> Pair<()> {
         keys.add(line);
     }
     registry.register_stream(tls::Tls::with_keys(keys));
-    pair(registry, ()).on(tls::DECRYPTED, |(), _| {
-        DECRYPTED.fetch_add(1, Ordering::Relaxed);
-    })
+    pair(registry, ())
 }
 
 /// How many connections were.
@@ -324,19 +322,23 @@ fn builder(limit: usize) -> Pair<()> {
         .graph(|g| {
             let ip = g.start(ipv4::IPV4);
             ip.branch().then(udp::UDP);
-            let tcp = ip.branch().then(tcp::TCP);
+            g.on(CONNECTION_PACKET, |(), _| {});
+            let tcp = ip.branch().then(tcp::TCP).on(tcp::STREAM_DATA, |_, _| {});
             tcp.branch().then(http::HTTP);
             tcp.branch().then(veil::VEIL).then(http::HTTP);
-            tcp.branch().then(tls::TLS).then(http::HTTP);
+            let tls = tcp.branch().then(tls::TLS);
+            #[cfg(feature = "decrypt")]
+            tls.on(tls::DECRYPTED, |(), _| {
+                DECRYPTED.fetch_add(1, Ordering::Relaxed);
+            });
+            tls.then(http::HTTP);
             tcp.branch()
                 .then(http2::Http2::new().open_streams())
+                .on(http2::REQUEST, |_, _| {
+                    HTTP2.fetch_add(1, Ordering::Relaxed);
+                })
                 .then(Raw::new())
                 .then(http::HTTP);
-        })
-        .on(CONNECTION_PACKET, |(), _| {})
-        .on(tcp::STREAM_DATA, |_, _| {})
-        .on(http2::REQUEST, |_, _| {
-            HTTP2.fetch_add(1, Ordering::Relaxed);
         })
         .defragment()
         .memory(limit)

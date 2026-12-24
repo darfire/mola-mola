@@ -64,6 +64,16 @@ pub fn keep_layers(registry: Registry) -> Pair<Vec<Event>> {
     })
 }
 
+/// Keeps what happens to the connections of the graph's nodes.
+pub fn connection_events(g: &GraphBuilder<Vec<Event>>) {
+    g.on(CONNECTION_PACKET, |events, e| {
+        keep(events, e, EventKind::Connection(e.what));
+    });
+    g.on(CONNECTION_END, |events, e| {
+        keep(events, e, EventKind::ConnectionEnded(e.what));
+    });
+}
+
 /// Keeps what happens to connections.
 pub fn keep_connections(tap: Pair<Vec<Event>>) -> Pair<Vec<Event>> {
     tap.on(CONNECTION_PACKET, |events, e| {

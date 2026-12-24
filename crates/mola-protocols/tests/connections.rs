@@ -6,7 +6,7 @@ use common::{One, one, pair};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use common::{Event, EventKind, keep_connections};
+use common::{Event, EventKind, connection_events};
 use mola_core::*;
 use mola_protocols::icmp::Icmp;
 use mola_protocols::{ipv4::Ipv4, ipv6, ipv6::Ipv6, tcp, tcp::Tcp, udp, udp::Udp};
@@ -87,13 +87,15 @@ fn packets(datas: &[(i64, Vec<u8>)]) -> Vec<Packet<'_>> {
 }
 
 /// TCP, UDP and ICMP over IPv4, UDP in IPv4 in IPv4, and UDP over IPv6.
-fn graph<C>(g: &GraphBuilder<C>) {
+/// Gives the node of TCP.
+fn graph<C>(g: &GraphBuilder<C>) -> Node<'_, C, Tcp> {
     let v4 = g.start(Ipv4);
-    v4.branch().then(Tcp);
+    let tcp = v4.branch().then(Tcp);
     v4.branch().then(Udp);
     v4.branch().then(Icmp);
     v4.branch().then(Ipv4).then(Udp);
     g.start(Ipv6).then(Udp);
+    tcp
 }
 
 fn engine() -> One<Vec<Event>> {
@@ -101,8 +103,10 @@ fn engine() -> One<Vec<Event>> {
 }
 
 fn limited(limits: ConnectionLimits) -> One<Vec<Event>> {
-    let builder = pair(mola_protocols::registry(), Default::default()).graph(graph);
-    let builder = keep_connections(builder);
+    let builder = pair(mola_protocols::registry(), Default::default()).graph(|g| {
+        graph(g);
+        connection_events(g);
+    });
     builder.connection_limits(limits).build().unwrap()
 }
 
@@ -324,9 +328,11 @@ fn workers_number_connections_apart() {
         .collect();
     let packets = packets(&datas);
     let counts = pair(mola_protocols::registry(), Default::default())
-        .graph(graph)
-        .on(CONNECTION_PACKET, |counts: &mut HashMap<_, _>, info| {
-            *counts.entry(info.id).or_insert(0) += 1;
+        .graph(|g| {
+            let _ = graph(g);
+            g.on(CONNECTION_PACKET, |counts: &mut HashMap<_, _>, info| {
+                *counts.entry(info.id).or_insert(0) += 1;
+            });
         })
         .parallel(4, common::distribution_keys())
         .unwrap()
@@ -376,35 +382,36 @@ fn describe(connection: Option<Connection<'_>>) -> String {
 fn events_know_their_connection() {
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
-        Tap::new(Log::new())
-            .graph(graph)
-            .on(CONNECTION_START, |log: &mut Log, start| {
+        Tap::new(Log::new()).graph(|g| {
+            let tcp = graph(g);
+            g.on(CONNECTION_START, |log: &mut Log, start| {
                 let connection = start.connection().unwrap();
                 assert_eq!(Some(connection.id()), start.connection_id());
                 assert_eq!(connection.first_seen(), start.timestamp);
                 log.push(format!("start {}", describe(Some(connection))));
-            })
-            .on(tcp::STREAM_DATA, |log, data| {
-                let sender = data.connection().unwrap().side(data.direction);
-                log.push(format!("{} bytes from {sender}", data.bytes.len()));
-            })
-            .on(tcp::LAYER, |_, layer| {
-                assert!(layer.connection().is_none(), "not known yet");
-            })
-            .on(PACKET, |log, packet| {
+            });
+            g.on(PACKET, |log, packet| {
                 let inner = packet.packet_layers().last().unwrap();
                 let inner = describe(inner.connection());
                 let own = describe(packet.connection());
                 assert_eq!(own, inner);
                 log.push(format!("packet {own}"));
-            })
-            .on(CONNECTION_END, |log, end| {
+            });
+            g.on(CONNECTION_END, |log, end| {
                 let connection = end.connection().unwrap();
                 assert_eq!(connection.packets(), end.packets);
                 assert_eq!(connection.bytes(), end.bytes);
                 assert_eq!(connection.last_seen(), end.last_seen);
                 log.push(format!("end {}", describe(Some(connection))));
-            }),
+            });
+            tcp.on(tcp::STREAM_DATA, |log, data| {
+                let sender = data.connection().unwrap().side(data.direction);
+                log.push(format!("{} bytes from {sender}", data.bytes.len()));
+            })
+            .on(tcp::LAYER, |_, layer| {
+                assert!(layer.connection().is_none(), "not known yet");
+            });
+        }),
     )
     .unwrap();
     let datas = [
@@ -439,11 +446,12 @@ fn a_connection_that_makes_room_is_told_apart_from_the_new_one() {
     };
     let mut mola = one(
         Mola::new(mola_protocols::registry()).connection_limits(limits),
-        Tap::new(Log::new())
-            .graph(graph)
-            .on(CONNECTION_END, |log: &mut Log, end| {
+        Tap::new(Log::new()).graph(|g| {
+            let _ = graph(g);
+            g.on(CONNECTION_END, |log: &mut Log, end| {
                 log.push(describe(end.connection()));
-            }),
+            });
+        }),
     )
     .unwrap();
     let other = ipv4(A, B, 17, 0, &datagram(5001, 53, b"other"));
@@ -466,9 +474,9 @@ fn endpoints_of_either_family() {
     data.extend(datagram(5000, 53, b"what"));
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
-        Tap::new(0)
-            .graph(graph)
-            .on(CONNECTION_START, |count: &mut usize, start| {
+        Tap::new(0).graph(|g| {
+            let _ = graph(g);
+            g.on(CONNECTION_START, |count: &mut usize, start| {
                 let connection = start.connection().unwrap();
                 let (from, to) = (connection.initiator(), connection.responder());
                 assert_eq!(from.to_string(), "[2001:db8::1]:5000");
@@ -481,7 +489,8 @@ fn endpoints_of_either_family() {
                 assert_eq!(to.value(tcp::SRC_PORT), None);
                 assert_eq!(to.value(udp::LENGTH), None);
                 *count += 1;
-            }),
+            });
+        }),
     )
     .unwrap();
     mola.process(&Packet {

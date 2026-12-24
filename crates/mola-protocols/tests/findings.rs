@@ -53,15 +53,18 @@ fn at<T>(notice: &Notice<'_, T>, direction: Direction) -> String {
     format!("{} {sender}", notice.packet)
 }
 
-/// TCP over IPv4.
-fn graph<C>(g: &GraphBuilder<C>) {
-    g.start(Ipv4).then(tcp::Tcp);
+/// TCP over IPv4, its node set up by `setup`.
+fn graph<C: 'static>(
+    setup: impl for<'g> FnOnce(Node<'g, C, tcp::Tcp>) -> Node<'g, C, tcp::Tcp>,
+) -> impl FnOnce(&GraphBuilder<C>) {
+    move |g| {
+        g.start(Ipv4).then_with(tcp::Tcp, setup);
+    }
 }
 
 fn everything() -> Pair<Log> {
-    pair(registry(), Default::default())
-        .graph(graph)
-        .on(tcp::STREAM_RETRANSMISSION, |log: &mut Log, e| {
+    pair(registry(), Default::default()).graph(graph(|n| {
+        n.on(tcp::STREAM_RETRANSMISSION, |log: &mut Log, e| {
             log.push(format!(
                 "{}: {} again at {}",
                 at(e, e.direction),
@@ -91,6 +94,7 @@ fn everything() -> Pair<Log> {
             let source = e.value(tcp::SRC_PORT).unwrap();
             log.push(format!("{} from {source}: zero window", e.packet));
         })
+    }))
 }
 
 fn conversation() -> Vec<Vec<u8>> {
@@ -135,21 +139,28 @@ fn one_finding_alone_is_enough_to_follow_streams() {
         packets(&datas).iter().for_each(|p| mola.process(p));
         (mola.connection_stats().started, mola.finish())
     };
-    let mola = || pair(registry(), Default::default()).graph(graph);
+    fn mola(
+        setup: impl for<'g> FnOnce(Node<'g, usize, tcp::Tcp>) -> Node<'g, usize, tcp::Tcp>,
+    ) -> Pair<usize> {
+        pair(registry(), Default::default()).graph(graph(setup))
+    }
     assert_eq!(
-        count(mola().on(tcp::STREAM_RETRANSMISSION, |n, _| *n += 1)),
+        count(mola(|n| n.on(tcp::STREAM_RETRANSMISSION, |n, _| *n += 1))),
         (1, 2)
     );
     assert_eq!(
-        count(mola().on(tcp::STREAM_OUT_OF_ORDER, |n, _| *n += 1)),
+        count(mola(|n| n.on(tcp::STREAM_OUT_OF_ORDER, |n, _| *n += 1))),
         (1, 2)
     );
     assert_eq!(
-        count(mola().on(tcp::STREAM_CONFLICT, |n, _| *n += 1)),
+        count(mola(|n| n.on(tcp::STREAM_CONFLICT, |n, _| *n += 1))),
         (1, 1)
     );
     // This one is about a packet, and follows nothing.
-    assert_eq!(count(mola().on(tcp::ZERO_WINDOW, |n, _| *n += 1)), (0, 1));
+    assert_eq!(
+        count(mola(|n| n.on(tcp::ZERO_WINDOW, |n, _| *n += 1))),
+        (0, 1)
+    );
 }
 
 #[test]

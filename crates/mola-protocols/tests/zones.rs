@@ -85,25 +85,30 @@ fn packets(link_type: LinkType, datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
 }
 
 /// How many connections these packets make.
-fn connections(builder: Pair<usize>, link_type: LinkType, datas: &[Vec<u8>]) -> usize {
-    counted(builder, link_type, datas, |_| true)
+fn connections(
+    graph: impl FnOnce(&GraphBuilder<usize>),
+    link_type: LinkType,
+    datas: &[Vec<u8>],
+) -> usize {
+    counted(graph, link_type, datas, |_| true)
 }
 
 /// How many connections these packets make whose stack `counts`.
 fn counted(
-    builder: Pair<usize>,
+    graph: impl FnOnce(&GraphBuilder<usize>),
     link_type: LinkType,
     datas: &[Vec<u8>],
     counts: fn(&Stack<'_>) -> bool,
 ) -> usize {
-    let mut mola = builder
-        .on(CONNECTION_START, move |count: &mut usize, start| {
+    let builder = engine().graph(|g| {
+        g.on(CONNECTION_START, move |count, start| {
             if counts(&start.stack()) {
                 *count += 1;
             }
-        })
-        .build()
-        .unwrap();
+        });
+        graph(g);
+    });
+    let mut mola = builder.build().unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(link_type, datas)));
     mola.finish()
 }
@@ -121,10 +126,10 @@ fn vlans_tell_connections_apart() {
         // The reply, in the same VLAN.
         frame(true, Some(10), &datagram(true)),
     ];
-    let builder = engine().graph(|g| {
+    let graph = |g: &GraphBuilder<usize>| {
         g.start(Ethernet).maybe(vlan::Vlan).then(Ipv4).then(Udp);
-    });
-    assert_eq!(connections(builder, LinkType::ETHERNET, &datas), 3);
+    };
+    assert_eq!(connections(graph, LinkType::ETHERNET, &datas), 3);
 }
 
 #[test]
@@ -133,11 +138,11 @@ fn vxlan_networks_tell_connections_apart() {
     // The reply, from another outer port and the other end, is the same. Each
     // direction of the outer UDP is a connection of its own, which does not count here.
     let inside = |stack: &Stack<'_>| stack.contains(vxlan::VXLAN);
-    let builder = engine().graph(|g| {
+    let graph = |g: &GraphBuilder<usize>| {
         let outer = g.start(Ethernet).then(Ipv4).then(Udp);
         outer.then(vxlan::Vxlan).then(Ethernet).then(Ipv4).then(Udp);
-    });
-    assert_eq!(counted(builder, LinkType::ETHERNET, &datas, inside), 2);
+    };
+    assert_eq!(counted(graph, LinkType::ETHERNET, &datas, inside), 2);
 }
 
 #[test]
@@ -147,17 +152,17 @@ fn a_node_can_leave_its_layer_out() {
         frame(true, Some(20), &datagram(true)),
     ];
     // Each direction in its own VLAN, as on a capture of several links.
-    let builder = engine().graph(|g| {
+    let graph = |g: &GraphBuilder<usize>| {
         g.start(Ethernet).then(vlan::Vlan).then(Ipv4).then(Udp);
-    });
-    assert_eq!(connections(builder, LinkType::ETHERNET, &datas), 2);
-    let builder = engine().graph(|g| {
+    };
+    assert_eq!(connections(graph, LinkType::ETHERNET, &datas), 2);
+    let graph = |g: &GraphBuilder<usize>| {
         g.start(ethernet::ETHERNET)
             .then_with(vlan::VLAN, |n| n.adds_connection(false))
             .then(ipv4::IPV4)
             .then(udp::UDP);
-    });
-    assert_eq!(connections(builder, LinkType::ETHERNET, &datas), 1);
+    };
+    assert_eq!(connections(graph, LinkType::ETHERNET, &datas), 1);
 }
 
 #[test]
@@ -170,34 +175,31 @@ fn outer_addresses_count() {
         tunnel((B, C), true),
     ];
     // Each tunnel is told apart by its ends.
-    let builder = engine().graph(|g| {
+    let graph = |g: &GraphBuilder<usize>| {
         g.start(Ipv4).then(Ipv4).then(Udp);
-    });
-    assert_eq!(connections(builder, LinkType::IPV4, &datas), 2);
+    };
+    assert_eq!(connections(graph, LinkType::IPV4, &datas), 2);
     // Unless the outer layer adds nothing, as for tunnels whose ends differ by path.
-    let builder = engine().graph(|g| {
+    let graph = |g: &GraphBuilder<usize>| {
         g.start(ipv4::IPV4)
             .adds_connection(false)
             .then(ipv4::IPV4)
             .then(udp::UDP);
-    });
-    assert_eq!(connections(builder, LinkType::IPV4, &datas), 1);
+    };
+    assert_eq!(connections(graph, LinkType::IPV4, &datas), 1);
 }
 
 /// A tap that notes the connections it sees start.
 fn starts(outer: Option<bool>) -> Tap<Vec<ConnectionId>> {
-    Tap::new(Vec::new())
-        .graph(move |g| {
-            let ip = g.start(ipv4::IPV4);
-            let ip = match outer {
-                Some(adds) => ip.adds_connection(adds),
-                None => ip,
-            };
-            ip.then(ipv4::IPV4).then(udp::UDP);
-        })
-        .on(CONNECTION_START, |ids: &mut Vec<ConnectionId>, start| {
-            ids.push(start.connection.id);
-        })
+    Tap::new(Vec::new()).graph(move |g| {
+        let ip = g.start(ipv4::IPV4);
+        let ip = match outer {
+            Some(adds) => ip.adds_connection(adds),
+            None => ip,
+        };
+        ip.then(ipv4::IPV4).then(udp::UDP);
+        g.on(CONNECTION_START, |ids, start| ids.push(start.connection.id));
+    })
 }
 
 #[test]

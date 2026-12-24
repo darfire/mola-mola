@@ -92,35 +92,63 @@ fn packet(number: u64, data: &[u8], checksums: Checksums) -> Packet<'_> {
 
 /// TCP, UDP, maybe with DNS or VXLAN, and ICMP, over IPv4 and IPv6 with routing and
 /// destination options.
-fn graph<C>(g: &GraphBuilder<C>) {
+/// The nodes of each protocol whose events the tests wait for.
+struct Nodes<'g, C> {
+    ipv4: [Node<'g, C, ipv4::Ipv4>; 2],
+    tcp: [Node<'g, C, tcp::Tcp>; 3],
+    udp: [Node<'g, C, udp::Udp>; 3],
+    dns: [Node<'g, C, dns::Dns>; 2],
+    icmp: [Node<'g, C, icmp::Icmp>; 1],
+    icmpv6: [Node<'g, C, icmpv6::Icmpv6>; 1],
+}
+
+fn graph<C>(g: &GraphBuilder<C>) -> Nodes<'_, C> {
     let v4 = g.start(ipv4::Ipv4);
-    v4.branch().then(tcp::Tcp);
-    let udp = v4.branch().then(udp::Udp);
-    udp.branch().maybe(dns::Dns);
-    let inner = udp.branch().then(Vxlan).then(Ethernet).then(ipv4::Ipv4);
-    inner.then(udp::Udp).then(dns::Dns);
-    v4.branch().then(icmp::Icmp);
+    let tcp4 = v4.branch().then(tcp::Tcp);
+    let udp4 = v4.branch().then(udp::Udp);
+    let dns4 = udp4.branch().maybe(dns::Dns);
+    let inner = udp4.branch().then(Vxlan).then(Ethernet).then(ipv4::Ipv4);
+    let inner_tcp = inner.branch().then(tcp::Tcp);
+    let inner_udp = inner.branch().then(udp::Udp);
+    let inner_dns = inner_udp.then(dns::Dns);
+    let icmp = v4.branch().then(icmp::Icmp);
     let v6 = g.start(Ipv6).maybe(Ipv6Routing).maybe(Ipv6Options);
-    v6.branch().then(tcp::Tcp);
-    v6.branch().then(udp::Udp);
-    v6.branch().then(icmpv6::Icmpv6);
+    let tcp6 = v6.branch().then(tcp::Tcp);
+    let udp6 = v6.branch().then(udp::Udp);
+    let icmpv6 = v6.branch().then(icmpv6::Icmpv6);
+    Nodes {
+        ipv4: [v4, inner],
+        tcp: [tcp4, inner_tcp, tcp6],
+        udp: [udp4, inner_udp, udp6],
+        dns: [dns4, inner_dns],
+        icmp: [icmp],
+        icmpv6: [icmpv6],
+    }
 }
 
 fn builder() -> Pair<Vec<String>> {
-    let mut builder = pair(registry(), Vec::new()).graph(graph);
-    for id in [
-        ipv4::BAD_CHECKSUM.id(),
-        tcp::BAD_CHECKSUM.id(),
-        udp::BAD_CHECKSUM.id(),
-        icmp::BAD_CHECKSUM.id(),
-        icmpv6::BAD_CHECKSUM.id(),
-    ] {
-        builder = builder.on(id, |log: &mut Vec<String>, event| {
-            assert_eq!(event.bytes.len(), 2);
-            log.push(event.id.to_string());
-        });
+    fn bad(log: &mut Vec<String>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+        assert_eq!(event.bytes.len(), 2);
+        log.push(event.id.to_string());
     }
-    builder
+    pair(registry(), Vec::new()).graph(|g| {
+        let nodes = graph(g);
+        for node in nodes.ipv4 {
+            node.on(ipv4::BAD_CHECKSUM, bad);
+        }
+        for node in nodes.tcp {
+            node.on(tcp::BAD_CHECKSUM, bad);
+        }
+        for node in nodes.udp {
+            node.on(udp::BAD_CHECKSUM, bad);
+        }
+        for node in nodes.icmp {
+            node.on(icmp::BAD_CHECKSUM, bad);
+        }
+        for node in nodes.icmpv6 {
+            node.on(icmpv6::BAD_CHECKSUM, bad);
+        }
+    })
 }
 
 fn run(packets: &[Packet<'_>], builder: Pair<Vec<String>>) -> Vec<String> {
@@ -354,9 +382,13 @@ fn workers_agree() {
         .map(|(number, data)| packet(number, data, Checksums::Unknown))
         .collect();
     let mola = pair(registry(), Default::default())
-        .graph(graph)
-        .on(tcp::BAD_CHECKSUM, |log: &mut Vec<u64>, event| {
-            log.push(event.packet);
+        .graph(|g| {
+            let nodes = graph(g);
+            for node in nodes.tcp {
+                node.on(tcp::BAD_CHECKSUM, |log: &mut Vec<u64>, event| {
+                    log.push(event.packet);
+                });
+            }
         })
         .parallel(3, distribution_keys())
         .unwrap();
@@ -405,19 +437,22 @@ fn forged_segments_stay_out_of_the_stream() {
         (false, ["bad 2", "GET /harmless", "bad 4", "Reset"]),
         (true, ["bad 2", "bad 4", "GET /secret", " HTTP"]),
     ] {
-        let builder = pair(registry(), Default::default())
-            .graph(graph)
-            .on(tcp::STREAM_DATA, |log: &mut Vec<String>, data| {
-                log.push(String::from_utf8_lossy(&data.bytes).into_owned());
-            })
-            .on(tcp::BAD_CHECKSUM, |log, e| {
-                log.push(format!("bad {}", e.packet))
-            })
-            .on(CONNECTION_END, |log, end| {
+        let builder = pair(registry(), Default::default()).graph(|g| {
+            let nodes = graph(g);
+            for node in nodes.tcp {
+                node.on(tcp::STREAM_DATA, |log: &mut Vec<String>, data| {
+                    log.push(String::from_utf8_lossy(&data.bytes).into_owned());
+                })
+                .on(tcp::BAD_CHECKSUM, |log, e| {
+                    log.push(format!("bad {}", e.packet))
+                });
+            }
+            g.on(CONNECTION_END, |log, end| {
                 if end.reason == EndReason::Reset {
                     log.push("Reset".into());
                 }
             });
+        });
         let mut mola = verifying(verify, builder).build().unwrap();
         packets.iter().for_each(|packet| mola.process(packet));
         let stats = mola.stats();
@@ -445,12 +480,15 @@ fn nothing_inside_is_looked_at() {
     let vxlan = [&[8, 0, 0, 0, 0, 0, 1, 0][..], &[2; 12], &[8, 0], &good].concat();
     let tunnel = v4(17, &udp_to(&V4, 4789, &vxlan));
     let run = |data: &[u8], verify| {
-        let builder = pair(registry(), Default::default())
-            .graph(graph)
-            .on(dns::QUERY, |log: &mut Vec<String>, _| {
-                log.push("query".into())
-            })
-            .on(CONNECTION_START, |log, _| log.push("connection".into()));
+        let builder = pair(registry(), Default::default()).graph(|g| {
+            let nodes = graph(g);
+            for node in nodes.dns {
+                node.on(dns::QUERY, |log: &mut Vec<String>, _| {
+                    log.push("query".into())
+                });
+            }
+            g.on(CONNECTION_START, |log, _| log.push("connection".into()));
+        });
         let packets = [packet(1, data, Checksums::Unknown)];
         self::run(&packets, verifying(verify, builder))
     };
@@ -492,22 +530,27 @@ fn layers_found_on_demand_agree() {
         (whole(&first), "ipv4 tcp"),
         (cut, "ipv4 tcp"),
     ] {
-        let builder = || {
-            pair(registry(), Default::default()).verify_checksums().on(
-                PACKET,
-                |log: &mut Vec<String>, packet| {
-                    let names = packet.packet_layers().map(|layer| {
-                        let wrong = layer.error == Some(DissectError::BadChecksum);
-                        format!("{}{}", layer.protocol, if wrong { "!" } else { "" })
+        let builder = |layers: bool| {
+            pair(registry(), Default::default())
+                .verify_checksums()
+                .inspect(move |i| {
+                    let i = i.packets(|log: &mut Vec<String>, packet| {
+                        let names = packet.packet_layers().map(|layer| {
+                            let wrong = layer.error == Some(DissectError::BadChecksum);
+                            format!("{}{}", layer.protocol, if wrong { "!" } else { "" })
+                        });
+                        let names: Vec<_> = names.collect();
+                        log.push(names.join(" "));
                     });
-                    let names: Vec<_> = names.collect();
-                    log.push(names.join(" "));
-                },
-            )
+                    match layers {
+                        true => i.layers(|_, _| {}),
+                        false => i,
+                    }
+                })
         };
-        assert_eq!(run(&[packet], builder()), [expected]);
-        // Found before the callback asks. Only then do fragments wait for the rest.
-        let before = run(&[packet], builder().on(tcp::LAYER, |_, _| {}).defragment());
+        assert_eq!(run(&[packet], builder(false)), [expected]);
+        // Found before a callback asks. Only then do fragments wait for the rest.
+        let before = run(&[packet], builder(true).defragment());
         if packet.data != first {
             assert_eq!(before, [expected]);
         }
@@ -543,14 +586,16 @@ fn forged_fragments_change_nothing() {
         .map(|(number, data)| packet(number, data, Checksums::Unknown))
         .collect();
     let count = |workers, verify: bool| {
-        let builder = pair(registry(), Default::default()).graph(graph).on(
-            udp::LAYER,
-            |found: &mut u64, layer| {
-                *found += u64::from(layer.error.is_none() && layer.len == 108);
-            },
-        );
-        // Some are complete, but with what was forged.
-        let builder = builder.on(udp::BAD_CHECKSUM, |found, _| *found -= 1);
+        let builder = pair(registry(), Default::default()).graph(|g| {
+            let nodes = graph(g);
+            for node in nodes.udp {
+                node.on(udp::LAYER, |found: &mut u64, layer| {
+                    *found += u64::from(layer.error.is_none() && layer.len == 108);
+                })
+                // Some are complete, but with what was forged.
+                .on(udp::BAD_CHECKSUM, |found, _| *found -= 1);
+            }
+        });
         let builder = match verify {
             true => builder.verify_checksums(),
             false => builder,
@@ -581,9 +626,13 @@ fn what_cannot_be_checked_is_let_through() {
     let mut data = segment(1, ACK, b"hello", false);
     let count = |data: &[u8], checksums| {
         let builder = pair(registry(), Default::default())
-            .graph(graph)
-            .on(tcp::STREAM_DATA, |log: &mut Vec<String>, _| {
-                log.push("data".into());
+            .graph(|g| {
+                let nodes = graph(g);
+                for node in nodes.tcp {
+                    node.on(tcp::STREAM_DATA, |log: &mut Vec<String>, _| {
+                        log.push("data".into());
+                    });
+                }
             })
             .verify_checksums();
         run(&[packet(1, data, checksums)], builder).len()

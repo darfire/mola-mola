@@ -13,8 +13,8 @@ use mola_protocols::{ethernet, ipv4, registry, tcp, udp};
 /// of a TCP stream.
 const CHAT: ProtocolId = ProtocolId::new("chat");
 const NAME: FieldId = field!(FieldId::new(CHAT, "name", decode::unsigned).at(0..1));
-const HELLO: EventId = EventId::new(CHAT, "hello");
-const BYE: EventId = EventId::new(CHAT, "bye");
+const HELLO: mola_core::Event<Chat> = mola_core::Event::new(CHAT, "hello");
+const BYE: mola_core::Event<Chat> = mola_core::Event::new(CHAT, "bye");
 
 thread_local! {
     /// How often the dissector did work that only serves `BYE`. Other tests run at the
@@ -42,7 +42,7 @@ impl PacketDissector for Chat {
     }
 
     fn events(&self) -> &'static [EventId] {
-        &[HELLO, BYE]
+        mola_core::events![HELLO, BYE]
     }
 
     fn carries(&self) -> Option<&'static [Carries]> {
@@ -74,7 +74,7 @@ impl PacketDissector for Chat {
 struct ChatStream;
 
 impl Protocol for ChatStream {
-    type Kind = Self;
+    type Kind = Chat;
 
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
@@ -91,7 +91,7 @@ impl StreamProtocol for ChatStream {
     }
 
     fn events(&self) -> &'static [EventId] {
-        &[HELLO, BYE]
+        mola_core::events![HELLO, BYE]
     }
 
     fn open(&self) -> Box<dyn StreamDissector> {
@@ -182,17 +182,17 @@ type Log = Vec<String>;
 fn protocols_report_their_own_events() {
     let mut mola = chat()
         .graph(|g| {
+            fn hello(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+                let name = event.value(NAME).unwrap();
+                let bytes = std::str::from_utf8(event.bytes).unwrap();
+                log.push(format!(
+                    "{} {} {name} {bytes} {:?}",
+                    event.packet, event.id, event.range
+                ));
+            }
             let ip = g.start(ethernet::Ethernet).then(ipv4::Ipv4);
-            ip.branch().then(udp::Udp).then(Chat);
-            ip.branch().then(tcp::Tcp).then(ChatStream);
-        })
-        .on(HELLO, |log: &mut Log, event| {
-            let name = event.value(NAME).unwrap();
-            let bytes = std::str::from_utf8(event.bytes).unwrap();
-            log.push(format!(
-                "{} {} {name} {bytes} {:?}",
-                event.packet, event.id, event.range
-            ));
+            ip.branch().then(udp::Udp).then(Chat).on(HELLO, hello);
+            ip.branch().then(tcp::Tcp).then(ChatStream).on(HELLO, hello);
         })
         .build()
         .unwrap();
@@ -211,21 +211,18 @@ fn protocol_events_respect_the_filter() {
     let datas = [udp(1, &[1, b'H']), tcp(1, 0, 0x10, &[2, b'H', b'B'])];
     let mut mola = chat()
         .graph(|g| {
-            g.include(Graph::build(|g| {
-                g.start(ethernet::ETHERNET)
-                    .then(ipv4::IPV4)
-                    .then(tcp::TCP)
-                    .test(tcp::port(PORT));
-            }))
-        })
-        .on(BYE, |log: &mut Log, event| {
-            log.push(format!("bye {}", event.packet));
-        })
-        .on(ethernet::LAYER, |log, layer| {
-            log.push(format!("ethernet {}", layer.packet));
-        })
-        .on(HELLO, |log, event| {
-            log.push(format!("hello {}", event.packet));
+            g.start(ethernet::Ethernet)
+                .on(ethernet::LAYER, |log: &mut Log, layer| {
+                    log.push(format!("ethernet {}", layer.packet));
+                })
+                .then(ipv4::Ipv4)
+                .then(tcp::Tcp)
+                .test(tcp::port(PORT))
+                .then(ChatStream)
+                .on(BYE, |log, event| log.push(format!("bye {}", event.packet)))
+                .on(HELLO, |log, event| {
+                    log.push(format!("hello {}", event.packet))
+                });
         })
         .build()
         .unwrap();
@@ -240,7 +237,7 @@ fn unknown_events_are_refused() {
         Tap::new(()).on(HELLO, |_: &mut (), _| {}),
     )
     .err();
-    assert_eq!(error, Some(BuildError::UnknownEvent(HELLO)));
+    assert_eq!(error, Some(BuildError::UnknownEvent(HELLO.id())));
     assert_eq!(
         error.unwrap().to_string(),
         "no registered protocol has event `chat.hello`"

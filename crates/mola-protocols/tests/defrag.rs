@@ -374,12 +374,16 @@ fn fragments_cut_short_by_the_capture_are_left_apart() {
 fn reassembly_allocates_nothing_once_warmed_up() {
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
-        Tap::new(0)
-            .graph(|g| {
-                g.start(ipv4::Ipv4).then(udp::Udp);
-                g.start(Ipv6).maybe(Ipv6Fragment).then(udp::Udp);
-            })
-            .on(udp::LAYER, |count, _| *count += 1),
+        Tap::new(0).graph(|g| {
+            fn count(count: &mut i32, _: &mut Notice<'_, Layer<'_>>) {
+                *count += 1;
+            }
+            g.start(ipv4::Ipv4).then(udp::Udp).on(udp::LAYER, count);
+            g.start(Ipv6)
+                .maybe(Ipv6Fragment)
+                .then(udp::Udp)
+                .on(udp::LAYER, count);
+        }),
     )
     .unwrap();
     let mut sets = Vec::new();

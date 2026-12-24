@@ -73,21 +73,29 @@ fn packets(datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
     (1..).zip(datas).map(|(n, data)| packet(n, data)).collect()
 }
 
-/// TLS over TCP, and DNS over UDP.
-fn graph<C>(g: &GraphBuilder<C>) {
-    let ip = g.start(ipv4::Ipv4);
-    ip.branch().then(tcp::Tcp).maybe(tls::Tls::new());
-    ip.branch().then(udp::Udp).maybe(dns::Dns);
+/// TLS over TCP, and DNS over UDP, with callbacks that need all of it, and what `more`
+/// adds.
+fn builder_with(more: impl FnOnce(&GraphBuilder<u64>)) -> Pair<u64> {
+    pair(registry(), Default::default())
+        .graph(|g| {
+            g.on(CONNECTION_END, |ends, _| *ends += 1);
+            let ip = g.start(ipv4::Ipv4);
+            ip.branch()
+                .then(tcp::Tcp)
+                .on(tcp::STREAM_DATA, |_, _| {})
+                .maybe(tls::Tls::new())
+                .on(tls::RECORD, |_, _| {});
+            ip.branch()
+                .then(udp::Udp)
+                .maybe(dns::Dns)
+                .on(dns::QUERY, |_, _| {});
+            more(g);
+        })
+        .defragment()
 }
 
 fn builder() -> Pair<u64> {
-    pair(registry(), Default::default())
-        .graph(graph)
-        .on(CONNECTION_END, |ends: &mut u64, _| *ends += 1)
-        .on(tcp::STREAM_DATA, |_, _| {})
-        .on(dns::QUERY, |_, _| {})
-        .on(tls::RECORD, |_, _| {})
-        .defragment()
+    builder_with(|_| {})
 }
 
 #[test]
@@ -177,11 +185,12 @@ fn the_distributor_counts_too() {
         assert!(layer.value(tcp::DST_PORT) != Some(443u16.into()), "key");
         Walk::Continue
     });
-    let parallel = builder()
-        .on(PACKET, |_, event| assert!(event.packet.number % 70 != 1))
-        .on(PANICKED, |_, _| {})
-        .parallel(2, [key])
-        .unwrap();
+    let parallel = builder_with(|g| {
+        g.on(PACKET, |_, event| assert!(event.packet.number % 70 != 1));
+        g.on(PANICKED, |_, _| {});
+    })
+    .parallel(2, [key])
+    .unwrap();
     parallel
         .run(&mut MemoryCapture::new(packets(&datas)))
         .unwrap();

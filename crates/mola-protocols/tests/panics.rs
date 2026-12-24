@@ -4,7 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use common::{Pair, distribution_keys, pair};
 use mola_core::*;
-use mola_protocols::{registry, tcp, udp};
+use mola_protocols::{ipv4, registry, tcp, udp};
 
 mod common;
 use common::one;
@@ -172,12 +172,20 @@ fn with_bad() -> Registry {
 
 type Log = Vec<String>;
 
-/// Logs panics.
-fn told(registry: Registry) -> Pair<Log> {
-    pair(registry, Default::default()).on(PANICKED, |log: &mut Log, panic| {
-        let by = panic.protocol.map_or("callback", |p| p.name());
-        log.push(format!("{} {by}: {}", panic.packet, panic.message));
+/// Logs panics, with the graph that `graph` builds.
+fn told(registry: Registry, graph: impl FnOnce(&GraphBuilder<Log>)) -> Pair<Log> {
+    pair(registry, Default::default()).graph(|g| {
+        g.on(PANICKED, |log: &mut Log, panic| {
+            let by = panic.protocol.map_or("callback", |p| p.name());
+            log.push(format!("{} {by}: {}", panic.packet, panic.message));
+        });
+        graph(g);
     })
+}
+
+/// UDP over IPv4.
+fn udp(g: &GraphBuilder<Log>) -> Node<'_, Log, udp::Udp> {
+    g.start(ipv4::Ipv4).then(udp::Udp)
 }
 
 fn logged(builder: Pair<Log>, datas: &[Vec<u8>]) -> Log {
@@ -203,15 +211,17 @@ fn panics_go_on_unless_wanted() {
 
 #[test]
 fn other_callbacks_still_run() {
-    let builder = told(registry())
-        .on(udp::LAYER, |log: &mut Log, layer| {
-            log.push(format!("{} before", layer.packet));
-            assert!(layer.packet != 2, "no {}", layer.packet);
-            log.push(format!("{} after", layer.packet));
-        })
-        .on(udp::LAYER, |log, layer| {
-            log.push(format!("{} other", layer.packet));
-        });
+    let builder = told(registry(), |g| {
+        udp(g)
+            .on(udp::LAYER, |log, layer| {
+                log.push(format!("{} before", layer.packet));
+                assert!(layer.packet != 2, "no {}", layer.packet);
+                log.push(format!("{} after", layer.packet));
+            })
+            .on(udp::LAYER, |log, layer| {
+                log.push(format!("{} other", layer.packet));
+            });
+    });
     let datas = [datagram(1, b"x"), datagram(1, b"x"), datagram(1, b"x")];
     let expected = [
         "1 before",
@@ -229,10 +239,12 @@ fn other_callbacks_still_run() {
 
 #[test]
 fn a_panic_when_told_of_one_is_left_alone() {
-    let builder = told(registry())
-        .on(PACKET, |_, _| std::panic::panic_any(5))
-        .on(PANICKED, |_, _| panic!("again"))
-        .on(PANICKED, |log: &mut Log, _| log.push("last".to_owned()));
+    let builder = told(registry(), |g| {
+        udp(g);
+        g.on(PACKET, |_, _| std::panic::panic_any(5));
+        g.on(PANICKED, |_, _| panic!("again"));
+        g.on(PANICKED, |log, _| log.push("last".to_owned()));
+    });
     let datas = [datagram(1, b"x"), datagram(1, b"x")];
     let expected = ["1 callback: ", "last", "2 callback: ", "last"];
     assert_eq!(logged(builder, &datas), expected);
@@ -240,10 +252,12 @@ fn a_panic_when_told_of_one_is_left_alone() {
 
 #[test]
 fn one_packet_reports_so_many() {
-    let mut builder = told(registry());
-    for _ in 0..40 {
-        builder = builder.on(PACKET, |_, _| panic!("on purpose"));
-    }
+    let builder = told(registry(), |g| {
+        udp(g);
+        for _ in 0..40 {
+            g.on(PACKET, |_, _| panic!("on purpose"));
+        }
+    });
     let datas = [datagram(1, b"x"), datagram(1, b"x")];
     assert_eq!(logged(builder, &datas).len(), 2 * 16);
 }
@@ -256,14 +270,17 @@ fn a_dissector_that_panics_loses_one_packet() {
         datagram(1, b"fields"),
         datagram(1, b"fine"),
     ];
-    let builder = told(with_bad())
-        .on(OnLayer::new(BAD), |log: &mut Log, layer| {
-            log.push(format!("{} {:?}", layer.packet, layer.error));
-        })
-        .on(MESSAGE, |log, message| {
-            let text = message.value(TEXT).unwrap();
-            log.push(format!("{} {text}", message.packet));
-        });
+    let builder = told(with_bad(), |g| {
+        udp(g)
+            .then(BAD)
+            .on(OnLayer::new(BAD), |log, layer| {
+                log.push(format!("{} {:?}", layer.packet, layer.error));
+            })
+            .on(MESSAGE, |log, message| {
+                let text = message.value(TEXT).unwrap();
+                log.push(format!("{} {text}", message.packet));
+            });
+    });
     let expected = [
         "1 None",
         "1 fine",
@@ -283,8 +300,11 @@ fn a_probe_that_panics_means_no() {
     // To a port that says nothing.
     let mut data = datagram(1, b"probe");
     data[22..24].copy_from_slice(&[0x1b, 0x5b]);
-    let builder = told(with_bad()).on(UNDISSECTED, |log: &mut Log, rest| {
-        log.push(format!("{:?}", rest.reason));
+    let builder = told(with_bad(), |g| {
+        udp(g).maybe(BAD);
+        g.on(UNDISSECTED, |log, rest| {
+            log.push(format!("{:?}", rest.reason))
+        });
     });
     assert_eq!(
         logged(builder, &[data]),
@@ -306,15 +326,16 @@ fn a_stream_dissector_that_panics_is_left_out_of_that_connection() {
         segment(2, 32, RST, b""),
         segment(3, 10, ACK | FIN, b"three\n"),
     ];
-    let builder = told(with_bad())
-        .on(MESSAGE, |log: &mut Log, message| {
+    let builder = told(with_bad(), |g| {
+        g.on(CONNECTION_END, |log, end| {
+            log.push(format!("{} {:?}", end.packet, end.reason));
+        });
+        (g.start(ipv4::Ipv4).then(tcp::Tcp).then(BAD)).on(MESSAGE, |log, message| {
             let text = message.value(TEXT).unwrap();
             let client = message.connection().unwrap().initiator();
             log.push(format!("{} {client} {text}", message.packet));
-        })
-        .on(CONNECTION_END, |log, end| {
-            log.push(format!("{} {:?}", end.packet, end.reason));
         });
+    });
     let expected = [
         "2 10.0.0.1:2 one",
         "3 bad: bad data",
@@ -339,16 +360,20 @@ fn nothing_is_held_for_ever() {
             stream_memory: 4000,
             ..ConnectionLimits::default()
         }),
-        Tap::new([0; 2])
-            .on(PANICKED, |panics: &mut [u64; 2], _| panics[0] += 1)
-            .on(tcp::STREAM_DATA, |_, _| panic!("data"))
-            .on(tcp::STREAM_GAP, |_, _| panic!("gap"))
-            .on(tcp::STREAM_OUT_OF_ORDER, |_, _| panic!("early"))
-            .on(CONNECTION_END, |panics, _| {
+        Tap::new([0; 2]).graph(|g| {
+            g.on(PANICKED, |panics: &mut [u64; 2], _| panics[0] += 1);
+            g.on(CONNECTION_END, |panics, _| {
                 panics[1] += 1;
                 panic!("end");
-            })
-            .on(MESSAGE, |_, _| panic!("message")),
+            });
+            g.start(ipv4::Ipv4)
+                .then(tcp::Tcp)
+                .on(tcp::STREAM_DATA, |_, _| panic!("data"))
+                .on(tcp::STREAM_GAP, |_, _| panic!("gap"))
+                .on(tcp::STREAM_OUT_OF_ORDER, |_, _| panic!("early"))
+                .then(BAD)
+                .on(MESSAGE, |_, _| panic!("message"));
+        }),
     )
     .unwrap();
     let mut datas = Vec::new();
@@ -388,9 +413,11 @@ fn workers_and_the_distributor_go_on() {
         datas.push(datagram(client, b"fine"));
     }
     let builder = || {
-        told(with_bad()).on(MESSAGE, |log: &mut Log, message| {
-            assert!(message.packet % 10 != 0, "tenth");
-            log.push(format!("{} fine", message.packet));
+        told(with_bad(), |g| {
+            udp(g).then(BAD).on(MESSAGE, |log, message| {
+                assert!(message.packet % 10 != 0, "tenth");
+                log.push(format!("{} fine", message.packet));
+            });
         })
     };
     let one = {
@@ -415,6 +442,9 @@ fn workers_and_the_distributor_go_on() {
         }
     }
     // What the distributor caught was not left for others on this thread.
-    let quiet = told(registry()).on(PACKET, |_, _| {});
+    let quiet = told(registry(), |g| {
+        udp(g);
+        g.on(PACKET, |_, _| {});
+    });
     assert_eq!(logged(quiet, &datas[..1]), Log::new());
 }
