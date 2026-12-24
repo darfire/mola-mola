@@ -423,31 +423,6 @@ fn unfinished_messages_are_limited() {
 }
 
 #[test]
-fn a_callback_can_skip_the_connection() {
-    let mut registry = registry();
-    registry
-        .register_stream(Notes)
-        .bind(tcp::service(PORT), NOTES);
-    let mut mola = one(
-        Mola::new(registry),
-        Tap::new(Log::new())
-            .on(NOTE, |log: &mut Log, note| {
-                log.push(format!("{}", note.value(TEXT).unwrap()));
-                if let Some(connection) = note.connection() {
-                    connection.skip();
-                }
-            })
-            .on(CONNECTION_END, |log, _| log.push("end".into())),
-    )
-    .unwrap();
-    let datas = [ask(0, b"\x01na\x01nb\x09n"), ask(8, b"\x01nc")];
-    packets(&datas).iter().for_each(|p| mola.process(p));
-    let stats = mola.connection_stats();
-    assert_eq!((stats.skipped, stats.buffered_bytes), (1, 0));
-    assert_eq!(mola.finish(), ["a", "end"]);
-}
-
-#[test]
 fn several_workers_find_the_same() {
     let mut datas = Vec::new();
     for client in 1000..1100u16 {

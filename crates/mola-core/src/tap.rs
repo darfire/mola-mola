@@ -38,8 +38,9 @@ pub const MAX_TAPS: usize = 63;
 /// # }
 /// ```
 ///
-/// Callbacks of all taps run in the order they were registered in. A callback that
-/// [skips](crate::Connection::skip) a connection skips it for its own tap only.
+/// Callbacks of all taps run in the order they were registered in. A tap whose graph has
+/// a node that carries connections, such as TCP, has the flows of those connections to
+/// itself.
 /// In a [parallel](crate::Parallel) run, each worker makes its own state, so taps
 /// there are made with [`per_worker`](Self::per_worker), and
 /// [`Parallel::take`](crate::Parallel::take) gives the states back.

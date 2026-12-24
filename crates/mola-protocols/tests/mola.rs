@@ -766,8 +766,7 @@ fn three_pieces() -> Vec<Vec<u8>> {
     ]
 }
 
-/// What a tap saw: stream data, and how it ended. Skips after `skip_after`
-/// bytes, if given.
+/// What a tap saw: stream data, and how it ended.
 #[derive(Clone, Default, Debug, PartialEq)]
 struct Seen {
     bytes: Vec<u8>,
@@ -775,66 +774,26 @@ struct Seen {
     packets: usize,
 }
 
-fn watcher(skip_after: Option<usize>) -> Tap<Seen> {
+fn watcher() -> Tap<Seen> {
     Tap::new(Seen::default())
         .on(tcp::STREAM_DATA, move |seen: &mut Seen, data| {
             seen.bytes.extend(&*data.bytes);
-            if skip_after.is_some_and(|after| seen.bytes.len() >= after) {
-                if let Some(connection) = data.connection() {
-                    connection.skip();
-                }
-            }
         })
         .on(CONNECTION_END, |seen, _| seen.ends += 1)
         .on(PACKET, |seen, _| seen.packets += 1)
 }
 
 #[test]
-fn a_skip_is_for_its_own_tap() {
-    // The application's own callbacks skip; a tap keeps the stream.
-    let (builder, all) = pair(registry(), Default::default())
-        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
-            bytes.extend(&*data.bytes);
-            if let Some(connection) = data.connection() {
-                connection.skip();
-            }
-        })
-        .tap(watcher(None));
-    let (builder, early) = builder.tap(watcher(Some(2)));
-    let mut mola = builder.build().unwrap();
-    run(&mut mola, &three_pieces());
-    assert_eq!(mola.connection_stats().skipped, 0, "one tap still wants it");
-    let all = mola.take(all);
-    assert_eq!((&all.bytes[..], all.packets), (&b"abcdef"[..], 4));
-    let early = mola.take(early);
-    // Packets still count, since those are about packets.
-    assert_eq!((&early.bytes[..], early.packets), (&b"ab"[..], 4));
-    assert_eq!(mola.finish(), b"ab");
-}
-
-#[test]
-fn a_connection_is_skipped_once_all_are_done() {
-    let (builder, first) = pair(registry(), ()).tap(watcher(Some(2)));
-    let (builder, second) = builder.tap(watcher(Some(4)));
-    let mut mola = builder.build().unwrap();
-    run(&mut mola, &three_pieces());
-    assert_eq!(mola.connection_stats().skipped, 1);
-    assert_eq!(mola.state_of(first).bytes, b"ab");
-    assert_eq!(mola.state_of(second).bytes, b"abcd");
-}
-
-#[test]
 fn ends_reach_the_taps_that_saw_the_connection() {
-    let (builder, skipping) = pair(registry(), ()).tap(watcher(Some(2)));
-    let (builder, elsewhere) = builder.tap(watcher(None).graph(|g| g.include(path(UDP, []))));
-    let (builder, all) = builder.tap(watcher(None));
+    let (builder, elsewhere) =
+        pair(registry(), ()).tap(watcher().graph(|g| g.include(path(UDP, []))));
+    let (builder, all) = builder.tap(watcher());
     let mut mola = builder.build().unwrap();
     run(&mut mola, &three_pieces());
     // Time passes, without packets: the connection times out.
     mola.tick(Timestamp::from_nanos(1 << 60));
     assert_eq!(mola.connection_stats().timed_out, 1);
     let ends = |seen: &Seen| (seen.ends, seen.bytes.len());
-    assert_eq!(ends(mola.state_of(skipping)), (1, 2));
     assert_eq!(ends(mola.state_of(elsewhere)), (0, 0));
     assert_eq!(ends(mola.state_of(all)), (1, 6));
 }
@@ -1074,126 +1033,4 @@ fn labels_are_unique() {
         Tap::new(()).graph(|g| g.include(twice)),
     );
     assert_eq!(built.err(), Some(BuildError::SameLabel("ip")));
-}
-
-/// The inner flow of a packet, through any router and tunnel.
-fn inner_alone(packet: &PacketEvent<'_>) -> FlowKey {
-    let key = packet.key_at("inner").unwrap();
-    key.without_label("link").without_label("outer")
-}
-
-/// A tap that notes the inner key of each packet that it gets, and then lets `act` do
-/// something with the packet, given how many it got before. The outer MACs add to keys.
-fn acting(act: fn(usize, &PacketEvent<'_>)) -> Tap<Vec<FlowKey>> {
-    Tap::new(Vec::new())
-        .graph(|g| g.include(linked(|g| g.adds_connection(true))))
-        .on(PACKET, move |seen: &mut Vec<FlowKey>, packet| {
-            seen.push(packet.key_at("inner").unwrap());
-            act(seen.len() - 1, packet);
-        })
-}
-
-#[test]
-fn taps_drop_flows_by_shorter_keys() {
-    let packets = [
-        in_tunnel(false, 7, 1),
-        in_tunnel(false, 7, 9),
-        in_tunnel(true, 7, 9),
-        in_tunnel(false, 8, 1),
-    ];
-    // Through any router, both ways; but not in another VNI.
-    let (builder, both) = pair(registry(), ()).tap(acting(|at, packet| {
-        if at == 0 {
-            assert!(packet.drop(inner_alone(packet)));
-        }
-    }));
-    // This way alone.
-    let (builder, one) = builder.tap(acting(|at, packet| {
-        if at == 0 {
-            assert!(packet.drop(inner_alone(packet).one_way()));
-        }
-    }));
-    // The same, leaving out both Ethernet layers by protocol: the innermost first.
-    let (builder, by_protocol) = builder.tap(acting(|at, packet| {
-        if at == 0 {
-            let key = packet.key_at("inner").unwrap();
-            let key = key.without_protocol(ethernet::ETHERNET);
-            let key = key
-                .without_protocol(ethernet::ETHERNET)
-                .without_label("outer");
-            assert!(packet.drop(key));
-        }
-    }));
-    // Not if the filter has no such label.
-    let (builder, typo) = builder.tap(acting(|at, packet| {
-        let key = packet.key_at("inner").unwrap();
-        assert!(!packet.drop(key.without_label("outter")), "{at}");
-    }));
-    let mut mola = builder.build().unwrap();
-    run(&mut mola, &packets);
-    assert_eq!(mola.state_of(both).len(), 2);
-    assert_eq!(mola.state_of(one).len(), 3);
-    assert_eq!(mola.state_of(by_protocol).len(), 2);
-    assert_eq!(mola.state_of(typo).len(), 4);
-    let stats = mola.connection_stats();
-    assert_eq!((stats.drop_rules, stats.dropped), (3, 2 + 1 + 2));
-}
-
-#[test]
-fn every_label_with_rules_is_looked_at() {
-    // The inner flow, then the outer one through another router: the inner rule still
-    // drops the first flow again, though the outer one has rules too.
-    let packets = [
-        in_tunnel(false, 7, 1),
-        in_tunnel(false, 7, 9),
-        in_tunnel(false, 7, 1),
-    ];
-    let (builder, tap) = pair(registry(), ()).tap(acting(|at, packet| match at {
-        0 => assert!(packet.drop_at("inner")),
-        _ => assert!(packet.drop_at("outer")),
-    }));
-    let mut mola = builder.build().unwrap();
-    run(&mut mola, &packets);
-    assert_eq!(mola.state_of(tap).len(), 2);
-}
-
-/// A tap that notes the inner key of each packet, and drops at `label` the first flow
-/// that it sees.
-fn dropping(label: &'static str) -> Tap<Vec<FlowKey>> {
-    let graph = tunnel_graph(|g| g.start(ethernet::ETHERNET).id());
-    Tap::new(Vec::new()).graph(|g| g.include(graph)).on(
-        PACKET,
-        move |seen: &mut Vec<FlowKey>, packet| {
-            seen.push(packet.key_at("inner").unwrap());
-            assert!(!packet.drop_at("nowhere"));
-            if seen.len() == 1 {
-                assert!(packet.drop_at(label));
-            }
-        },
-    )
-}
-
-#[test]
-fn taps_drop_flows_at_a_label() {
-    let packets = [
-        in_tunnel(false, 7, 1),
-        in_tunnel(true, 7, 1),
-        in_tunnel(false, 8, 1),
-        in_tunnel(false, 7, 1),
-    ];
-    let (builder, inner) = pair(registry(), ()).tap(dropping("inner"));
-    let (builder, outer) = builder.tap(dropping("outer"));
-    let counting = Tap::new(0).graph(|g| g.include(path(IP, [])));
-    let (builder, all) = builder.tap(counting.on(PACKET, |count: &mut usize, _| *count += 1));
-    let mut mola = builder.build().unwrap();
-    run(&mut mola, &packets);
-    // The first flow both ways, but not the one in another VNI.
-    let inner = mola.state_of(inner);
-    assert_eq!(inner.len(), 2);
-    assert_ne!(inner[0], inner[1]);
-    // The outer flow is the same for both VNIs.
-    assert_eq!(mola.state_of(outer).len(), 1);
-    assert_eq!(*mola.state_of(all), 4, "other taps still get everything");
-    let stats = mola.connection_stats();
-    assert_eq!((stats.drop_rules, stats.dropped), (2, 2 + 3));
 }

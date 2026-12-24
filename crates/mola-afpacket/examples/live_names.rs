@@ -71,10 +71,6 @@ mod linux {
             })
             .on(tls::CLIENT_HELLO, |(), hello| {
                 show(hello, "tls", tls::SERVER_NAME);
-                // Nothing else about this connection matters.
-                if let Some(connection) = hello.connection() {
-                    connection.skip();
-                }
             });
         let (builder, _) = Mola::new(registry()).tap(names);
         let parallel = builder.parallel(WORKERS, distribution_keys())?;

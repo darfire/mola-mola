@@ -8,9 +8,8 @@
 //!
 //! Several analyses can share one engine, each a [`Tap`] with its own state,
 //! filter and callbacks, while packets are read and dissected once for all of them.
-//! A tap that is done with a connection [skips](Connection::skip) it; once every tap
-//! that saw it is, the engine stops following it. The same goes for one
-//! [stream](Stream::skip) in a connection, such as an HTTP/2 or QUIC stream.
+//! A tap whose graph has a node that carries connections, such as TCP, keeps the flows
+//! of those connections to itself.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/logo.svg",
@@ -23,7 +22,6 @@ mod connection;
 mod connections;
 pub mod decode;
 mod dissect;
-mod drops;
 mod event;
 mod events;
 mod graph;

@@ -13,7 +13,7 @@ use crate::stream_stack::{Before, Node};
 use crate::streams::StreamOut;
 use crate::{
     Direction, EventId, FieldId, Form, Layer, MAX_LAYERS, Probe, ProtocolId, ReadAs, Rest, Resync,
-    StackEntry, StreamContext, StreamDissector, StreamProtocol,
+    StreamContext, StreamDissector, StreamProtocol,
 };
 
 /// A stream protocol, and the events that are wanted from it.
@@ -1085,42 +1085,6 @@ impl Follower {
                 None => self.finish(room),
             }
         }
-    }
-
-    /// Wants nothing more, and gives back its memory.
-    /// Stops following the inner stream that these entries of a
-    /// [stream stack](StreamStack::stream_entries) lead to: nobody wants it. Returns whether it was
-    /// still followed.
-    pub fn release(
-        &mut self,
-        protocols: &Protocols,
-        entries: &[StackEntry],
-        room: &mut Room,
-    ) -> bool {
-        let (Self::Following(conversation), Some((first, rest))) = (self, entries.split_first())
-        else {
-            return false;
-        };
-        if protocols.get(conversation.index).protocol() != first.protocol {
-            return false;
-        }
-        let streams = &mut conversation.inner;
-        let inner = match (streams.find(first.stream), first.stream) {
-            (Ok(at), _) => &mut streams.list[at].1,
-            // Who reads all of them together has no number of its own.
-            (Err(_), None) => match &mut streams.together {
-                Some(together) => together,
-                None => return false,
-            },
-            (Err(_), Some(_)) => return false,
-        };
-        if !rest.is_empty() {
-            return inner.follower.release(protocols, rest, room);
-        }
-        let followed = inner.wanted || !matches!(inner.follower, Self::Done);
-        inner.wanted = false;
-        inner.follower.finish(room);
-        followed
     }
 
     pub fn finish(&mut self, room: &mut Room) {

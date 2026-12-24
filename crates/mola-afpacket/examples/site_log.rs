@@ -199,9 +199,6 @@ mod linux {
             .on(http::REQUEST, |_, request| {
                 if let Some(host) = http::header(request, "host") {
                     show(request, &clean(&host.to_string()), "HTTP", "not encrypted");
-                    if let Some(connection) = request.connection() {
-                        connection.skip();
-                    }
                 }
             });
         // Each line is shown as it comes, so nothing is taken back at the end.
@@ -222,10 +219,6 @@ mod linux {
         let (true, Some(site)) = (from_server, site) else {
             return;
         };
-        // Nothing else about this connection matters.
-        if let Some(connection) = event.connection() {
-            connection.skip();
-        }
         // The server's own comes first.
         let authority = match event.value(tls::CERTIFICATE_DER) {
             Some(Value::Bytes(der)) => match Certificate::parse(&der) {
@@ -245,9 +238,6 @@ mod linux {
         let Some(site) = event.connection_id().and_then(|id| log.open.remove(&id)) else {
             return;
         };
-        if let Some(connection) = event.connection() {
-            connection.skip();
-        }
         let authority = match log.authorities.get(&site.name) {
             Some(authority) => format!("{authority} (from before: {why})"),
             None => format!("unknown ({why})"),

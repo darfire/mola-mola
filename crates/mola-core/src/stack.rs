@@ -4,9 +4,8 @@ use std::fmt;
 use std::ops::Deref;
 
 use crate::connection::{Connection, Link};
-use crate::drops::Rule;
 use crate::events::Asks;
-use crate::keys::{KeyLayerOf, KeyOrigin, KeyPlace, StreamPick, StreamStep};
+use crate::keys::{KeyLayerOf, KeyPlace, StreamPick, StreamStep};
 use crate::mola::{Marks, Steps};
 use crate::stream_stack::{StackEntry, StreamStack};
 use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
@@ -161,11 +160,11 @@ impl<'a> Stack<'a> {
     /// ```
     /// # use mola_core::*;
     /// # fn example(notice: &Notice<'_, ()>, vlan: ProtocolId) -> Option<()> {
-    /// // Done with this VLAN between these MAC addresses.
+    /// // The VLAN's own layer.
     /// let StackLayer::Packet(layer) = notice.stack().find_protocol(vlan)? else {
     ///     return None;
     /// };
-    /// layer.drop();
+    /// println!("{:?}", layer.key());
     /// # Some(())
     /// # }
     /// ```
@@ -196,48 +195,6 @@ impl<'a> Stack<'a> {
             .filter(|layer| layer.label() == Some(label))
             .last();
         packet.map(StackLayer::Packet)
-    }
-
-    /// The calling tap drops the flow of this key of layers, as [`Notice::drop`] does.
-    pub(crate) fn drop_key(&self, key: FlowKey) -> bool {
-        let Some(asks) = self.asks() else {
-            return false;
-        };
-        let bit = asks.current.get();
-        if key.origin() != Some(KeyOrigin::Layers(bit)) || key.len() == 0 {
-            return false;
-        }
-        // A key of a layer of a stream: a rule for the streams of its next events.
-        if !key.streams().is_empty() {
-            let Some(rule) = Rule::of(key) else {
-                return false;
-            };
-            asks.drop_flow((bit, rule));
-            return true;
-        }
-        // Skips the connection if the key's last layer is this packet's at or below it.
-        let all = Self {
-            from_connection: false,
-            ..*self
-        };
-        let protocols = key.protocols();
-        let layers: Vec<_> = all.packet().take(protocols.len()).collect();
-        let fits = layers.len() == protocols.len()
-            && (layers.iter().zip(&protocols))
-                .all(|(layer, of)| of.is_none_or(|of| of == layer.protocol));
-        let below = all
-            .packet()
-            .skip(protocols.len() - 1)
-            .any(|layer| layer.is_connection);
-        let skip = fits && below && !key.is_one_way();
-        let Some(rule) = Rule::of(key) else {
-            return false;
-        };
-        asks.drop_flow((bit, rule));
-        if let (true, Some(connection)) = (skip, self.connection()) {
-            connection.skip();
-        }
-        true
     }
 
     /// The layers of streams on the connection, outermost first.
@@ -324,36 +281,6 @@ impl PacketLayer<'_> {
         let label = |tag| stack.marks.label_of(bit, tag);
         stack.steps.key(bit, self.tag, label).unwrap_or_default()
     }
-
-    /// The calling tap is done with the flow up to this layer: it gets no more packets
-    /// with the same [key](Self::key) here, nor their events, from this layer on, from the
-    /// next packet on, until the flow is idle for a while; see
-    /// [`ConnectionLimits::drop_idle`](crate::ConnectionLimits::drop_idle). Other taps
-    /// still get them. If this is the layer of the event's connection or one below it,
-    /// the connection is [skipped](crate::Connection::skip) too.
-    ///
-    /// Rules are kept by each worker of a [parallel](crate::Parallel) run: they drop
-    /// what the worker that made them gets.
-    pub fn drop(&self) -> bool {
-        self.stack.drop_key(self.key())
-    }
-
-    /// The calling tap is done with the flows of this key, made by [`key`](Self::key)
-    /// for this layer and maybe changed since, as [`drop`](Self::drop) is with its own.
-    /// A key that leaves out layers drops more flows, and a
-    /// [one-way](FlowKey::one_way) key drops one direction, without skipping the
-    /// connection.
-    ///
-    /// Returns false if the key is not of this layer of this packet, or of the same
-    /// protocols there, for the calling tap.
-    pub fn drop_key(&self, key: FlowKey) -> bool {
-        let protocols = key.protocols();
-        let mine = self.stack.steps.layers().take(self.position + 1);
-        let mine: Vec<_> = mine.map(|(_, layer, _)| layer.protocol).collect();
-        let fits = protocols.len() == mine.len()
-            && (protocols.iter().zip(&mine)).all(|(of, layer)| of.is_none_or(|of| of == *layer));
-        fits && self.stack.drop_key(key)
-    }
 }
 
 impl StackLayer<'_> {
@@ -380,24 +307,6 @@ impl<'a> StackLayer<'a> {
         match self {
             Self::Packet(layer) => Some(layer.key()),
             Self::Stream(layer) => layer.key(),
-        }
-    }
-
-    /// The calling tap is done with its flow: see [`PacketLayer::drop`] and
-    /// [`StreamLayer::drop`].
-    pub fn drop(&self) -> bool {
-        match self {
-            Self::Packet(layer) => layer.drop(),
-            Self::Stream(layer) => layer.drop(),
-        }
-    }
-
-    /// The same with a changed key: see [`PacketLayer::drop_key`] and
-    /// [`StreamLayer::drop_key`].
-    pub fn drop_key(&self, key: FlowKey) -> bool {
-        match self {
-            Self::Packet(layer) => layer.drop_key(key),
-            Self::Stream(layer) => layer.drop_key(key),
         }
     }
 
@@ -513,105 +422,6 @@ impl StreamLayer<'_> {
             },
         });
         Some(flow.with_streams(layers.collect()))
-    }
-
-    /// The calling tap is done with this layer and what is inside it, as with
-    /// [`skip`](Self::skip), and with those of the same [key](Self::key) on other
-    /// connections of the same flow, or that open later, until they are idle for a while;
-    /// see [`ConnectionLimits::drop_idle`](crate::ConnectionLimits::drop_idle). Each is
-    /// skipped at its next event. Returns false if the key is not known.
-    ///
-    /// Rules are kept by each worker of a [parallel](crate::Parallel) run: they drop
-    /// what the worker that made them gets.
-    pub fn drop(&self) -> bool {
-        self.key().is_some_and(|key| self.drop_key(key))
-    }
-
-    /// The same as [`drop`](Self::drop), with a key made by [`key`](Self::key) for this
-    /// layer and maybe changed since: for [any stream](FlowKey::any_stream), or without a
-    /// layer, such as TCP for any ports. Streams are skipped both ways: a
-    /// [one-way](FlowKey::one_way) key is taken for both.
-    ///
-    /// Returns false if the key is not of this layer, for the calling tap.
-    pub fn drop_key(&self, key: FlowKey) -> bool {
-        let Some(asks) = self.stack.asks() else {
-            return false;
-        };
-        let bit = asks.current.get();
-        let entries = self.entries();
-        let steps = key.streams();
-        let fits = steps.len() == entries.len()
-            && (steps.iter().zip(&entries))
-                .all(|(step, entry)| step.protocol.is_none_or(|of| of == entry.protocol))
-            && steps
-                .last()
-                .is_some_and(|step| (step.stream == StreamPick::Inside) == self.stream.is_none());
-        if !fits || key.origin() != Some(KeyOrigin::Layers(bit)) {
-            return false;
-        }
-        let Some(rule) = Rule::of(key) else {
-            return false;
-        };
-        asks.drop_flow((bit, rule));
-        self.skip()
-    }
-
-    /// For the layer of a protocol that numbers streams, such as HTTP/2: the calling tap
-    /// is done with its stream of this number, and what is inside it, as
-    /// [`skip`](Self::skip) is for one of the event's own. The stream can be open, over or
-    /// yet to come. Returns false for the layer of a stream, or if the connection is not
-    /// tracked.
-    ///
-    /// ```
-    /// # use mola_core::*;
-    /// # fn example(notice: &Notice<'_, ()>, http2: ProtocolId) -> Option<()> {
-    /// // From an event of stream 3: done with stream 2 of the same HTTP/2.
-    /// let StackLayer::Stream(h2) = notice.stack().find_protocol(http2)? else {
-    ///     return None;
-    /// };
-    /// h2.skip_stream(2);
-    /// # Some(())
-    /// # }
-    /// ```
-    pub fn skip_stream(&self, stream: u64) -> bool {
-        let (None, Some(connection)) = (self.stream, self.stack.connection()) else {
-            return false;
-        };
-        let mut entries = self.entries();
-        if let Some(last) = entries.last_mut() {
-            last.stream = Some(stream);
-        }
-        connection.skip_within(entries.into());
-        true
-    }
-
-    /// The calling tap is done with this layer and what is inside it, as with
-    /// [`Stream::skip`](crate::Stream::skip): for a stream, with that stream; for a
-    /// protocol, with the stream that it is in, or else with the whole
-    /// [connection](Connection::skip). Other streams and taps go on. Returns false if
-    /// the connection is not tracked.
-    pub fn skip(&self) -> bool {
-        let Some(connection) = self.stack.connection() else {
-            return false;
-        };
-        // The protocols of streams up to this one, after the connection's.
-        let entries: Vec<_> = self.stack.streams.iter().skip(1).take(self.at).collect();
-        let within = match self.stream {
-            Some(_) => Some(entries.len()),
-            // The innermost stream before this protocol.
-            None => {
-                let before = &entries[..entries.len().saturating_sub(1)];
-                before
-                    .iter()
-                    .rposition(|entry| entry.stream.is_some())
-                    .map(|at| at + 1)
-            }
-        };
-        match within {
-            Some(len) => connection.skip_within(entries[..len].into()),
-            None => connection.skip(),
-        }
-        true
     }
 }
 

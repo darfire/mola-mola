@@ -55,11 +55,6 @@ pub enum BuildError {
     /// Nodes brought dissectors of different kinds for this protocol. An engine parses
     /// each protocol with one kind, for now.
     TwoDissectors(ProtocolId),
-    /// A tap's nodes say otherwise than their protocols whether their layers add to
-    /// connections, while other taps have callbacks too, or more taps do. Taps that
-    /// tell connections apart differently need connections of their own, which are to
-    /// come.
-    ConnectionsDiffer,
 }
 
 impl fmt::Display for BuildError {
@@ -90,10 +85,6 @@ impl fmt::Display for BuildError {
             Self::UnlikeDissector(id) => write!(
                 f,
                 "a node's `{id}` dissector declares other fields, events or keys than the registered one"
-            ),
-            Self::ConnectionsDiffer => write!(
-                f,
-                "taps tell connections apart differently, which needs connections of their own"
             ),
             Self::TwoDissectors(id) => {
                 write!(f, "nodes bring dissectors of different kinds for `{id}`")

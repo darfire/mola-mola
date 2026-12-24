@@ -10,8 +10,7 @@ use std::sync::Arc;
 use crate::StackEntry;
 use crate::capture::{Pulled, pull};
 use crate::connection::{Connection, Link};
-use crate::connections::{Id, Out, Seen, Tracker, connection_key};
-use crate::drops::{At, Drops, LayersPlace, Rule, StreamsPlace};
+use crate::connections::{FlowTable, Flows, Id, Ids, Out, Seen, connection_key};
 use crate::event::FieldSource;
 use crate::events::{
     Asking, Asks, At as WaitsAt, Callbacks, ConnectionStart, Kind, ProtocolEvent, Slot, States,
@@ -21,7 +20,6 @@ use crate::graph::{Matching, OnPath};
 use crate::graph_builder::NodeDissector;
 use crate::keys::Key;
 use crate::keys::{FlowKey, KeyOrigin};
-use crate::keys::{StreamPick, StreamStep};
 use crate::memory::{Memory, Shares};
 use crate::messages::{Message, Protocols, Told, Wanted};
 use crate::panics;
@@ -96,9 +94,8 @@ pub(crate) struct Setup<S> {
     /// What each tap starts with, for workers.
     initial: Vec<Initial>,
     filters: Filters,
-    /// The node graph of the one tap whose nodes say otherwise than their protocols
-    /// whether layers add to connections, if there is one.
-    adjusting: Option<usize>,
+    /// The flow tables: one for each way of telling connections apart.
+    tables: Vec<Table>,
     /// The graphs of graph taps, to tell which nodes take which layers.
     nodes: Vec<Graph>,
     /// The events that open what follows a layer that nodes follow.
@@ -161,13 +158,22 @@ struct Filters {
     groups: Box<[(Range<usize>, u64)]>,
 }
 
+/// A way of telling connections apart, as the nodes of some taps say, and those taps.
+struct Table {
+    /// Their bits.
+    taps: u64,
+    /// The node graph whose nodes say otherwise than their protocols whether layers add
+    /// to connections; none for what the protocols say.
+    graph: Option<usize>,
+}
+
 /// What changes with each packet. Each worker has its own.
 pub(crate) struct Live<S> {
     state: States<S>,
     reassembler: Reassembler,
-    tracker: Tracker,
-    /// Flows that taps dropped.
-    drops: Drops,
+    flows: Flows,
+    /// The connection of the packet so far, in each flow table.
+    within: Vec<Option<(Id, ConnectionId)>>,
     /// Scratch space, kept to avoid allocating per packet.
     steps: Vec<Step>,
     /// The layers that the labels of each tap's filter name in this packet.
@@ -477,23 +483,38 @@ impl<T> Builder<T> {
         let filter = (filtered != 0).then_some(&graphs[..]);
         let plan = Plan::new(&self.registry, filter, &needs)?;
         place_callbacks(&mut callbacks, (&nodes, &index_of), &self.registry)?;
-        // A node may say otherwise than its protocol whether its layer adds to
-        // connections. With one table of connections, one tap at most can, and then it
-        // must be the only one with callbacks.
+        // The flows of connections belong to the nodes that carry them, such as TCP's:
+        // a graph with such a node has a table of its own, as does one whose nodes say
+        // otherwise than their protocols whether layers add to connections. Taps without
+        // either share one.
         let registry = &self.registry;
-        let default = |protocol| registry.index(protocol).map(|i| registry.entries()[i].adds);
-        let adjusting: Vec<usize> = (0..nodes.len())
-            .filter(|graph| {
-                let mut overrides = nodes[*graph].overrides();
-                overrides.any(|(protocol, adds)| default(protocol) != Some(adds))
+        let entry = |protocol| registry.index(protocol).map(|i| &registry.entries()[i]);
+        let own: Vec<Table> = index_of
+            .iter()
+            .filter(|(_, graph)| {
+                let graph = &nodes[*graph];
+                let stateful = |protocol| entry(protocol).is_some_and(|e| e.connection.is_some());
+                let differs = |(protocol, adds)| entry(protocol).is_none_or(|e| e.adds != adds);
+                graph.protocols().any(stateful) || graph.overrides().any(differs)
+            })
+            .map(|(owner, graph)| Table {
+                taps: crate::events::bit(*owner),
+                graph: Some(*graph),
             })
             .collect();
-        let with_callbacks = callbacks.bits().count_ones();
-        let adjusting = match adjusting[..] {
-            [] => None,
-            [graph] if with_callbacks <= 1 => Some(graph),
-            _ => return Err(BuildError::ConnectionsDiffer),
+        let claimed = own.iter().fold(0, |bits, table| bits | table.taps);
+        let everyone =
+            (0..self.taps.len()).fold(1, |bits, tap| bits | crate::events::bit(Some(tap)));
+        let rest = Table {
+            taps: !claimed,
+            graph: None,
         };
+        // The protocols' own way, if any tap goes by it.
+        let tables: Vec<Table> = (everyone & !claimed != 0)
+            .then_some(rest)
+            .into_iter()
+            .chain(own)
+            .collect();
         let filters = Filters {
             open,
             filtered,
@@ -556,7 +577,7 @@ impl<T> Builder<T> {
             fragment_limits: self.fragment_limits,
             connection_limits: self.connection_limits,
             memory: self.memory,
-            adjusting,
+            tables,
             nodes,
             openers,
             stream_ids,
@@ -760,7 +781,7 @@ impl<S> Setup<S> {
     pub fn shares(&self, workers: usize) -> Option<Shares> {
         let mut entries = 0..self.registry.entries().len();
         let tracks = entries.any(|i| self.plan.track[i]);
-        let cost: Option<fn(usize) -> usize> = tracks.then_some(Tracker::cost);
+        let cost: Option<fn(usize) -> usize> = tracks.then_some(FlowTable::cost);
         Some(Shares::new(self.memory?, workers, cost))
     }
 }
@@ -782,25 +803,6 @@ impl<S> Live<S> {
     /// The state, and those of the taps.
     pub fn into_states(self) -> (S, Vec<Slot>) {
         (self.state.main, self.state.taps)
-    }
-
-    /// Applies what taps said about connections they are done with. Returns
-    /// the taps that are done with `within`.
-    #[cold]
-    fn apply_skips(&mut self, within: Option<Id>) -> u64 {
-        let mut done = 0;
-        for asked in self.tracker.asks().take() {
-            match asked.stream {
-                None => {
-                    self.tracker.skip(&asked.key, asked.bit);
-                    if within == Some(asked.key) {
-                        done |= asked.bit;
-                    }
-                }
-                Some(stream) => self.tracker.skip_stream(&asked.key, stream, asked.bit),
-            }
-        }
-        done
     }
 
     /// For one of `workers`, which get equal shares of the limits and never give
@@ -826,12 +828,23 @@ impl<S> Live<S> {
             connections: most.unwrap_or(share(connections.connections)),
             ..connections
         };
-        let drops = Drops::new(share(limits.drop_rules), limits.drop_idle);
-        let mut tracker = Tracker::new(limits, streams, setup.stream_protocols.clone());
-        if most.is_some() {
-            tracker.reserve();
-        }
-        tracker.number_from(worker as u64, workers as u64);
+        // Each table gets its share of the connections; they share the memory.
+        let count = setup.tables.len().max(1);
+        let limits = ConnectionLimits {
+            connections: (limits.connections / count).max(limits.connections.min(1)),
+            ..limits
+        };
+        let tables = (0..setup.tables.len()).map(|_| {
+            let protocols = setup.stream_protocols.clone();
+            let mut table = FlowTable::new(limits, streams.clone(), protocols);
+            if most.is_some() {
+                table.reserve();
+            }
+            table
+        });
+        let taps = setup.tables.iter().map(|table| table.taps).collect();
+        let ids = Ids::new(worker as u64, workers as u64);
+        let flows = Flows::new(tables.collect(), taps, ids);
         Self {
             state,
             reassembler: Reassembler::new(
@@ -841,8 +854,8 @@ impl<S> Live<S> {
                 },
                 held,
             ),
-            tracker,
-            drops,
+            within: vec![None; setup.tables.len()],
+            flows,
             steps: Vec::new(),
             marks: Vec::new(),
             events: Vec::new(),
@@ -912,6 +925,7 @@ impl<S> Live<S> {
         self.steps.clear();
         self.marks.clear();
         self.events.clear();
+        self.within.fill(None);
         // Made anew for each packet, but cheap: references, numbers and flags on the stack.
         // Only `setup` stays the same for the whole run. Whatever takes memory is in `Live`
         // and used again, so most packets allocate nothing.
@@ -925,9 +939,6 @@ impl<S> Live<S> {
             pending,
             reported: 0,
             all: setup.plan.all,
-            lower: None,
-            within: None,
-            skipped: 0,
             deciding: None,
         };
         let whole = Buffer {
@@ -967,10 +978,7 @@ impl<S> Live<S> {
                 discarded(callbacks, state, packet, Some(now), discard);
             });
         }
-        if !live.drops.is_empty() {
-            live.drops.expire(now);
-        }
-        if !live.tracker.is_idle() {
+        if !live.flows.is_idle() {
             let at = Source {
                 packet,
                 timestamp: Some(now),
@@ -982,21 +990,17 @@ impl<S> Live<S> {
                 steps: Steps::NONE,
                 nodes: Nodes::of(setup, None),
             };
-            live.tracker
-                .expire(now, &mut |out| end_connection(callbacks, state, &at, out));
+            let flows = &mut live.flows;
+            for table in &mut flows.tables {
+                let out = &mut |out: Out<'_>| end_connection(callbacks, state, &at, out);
+                table.expire(&flows.asks, now, out);
+            }
         }
     }
 
-    /// What connection tracking and drops have done so far.
+    /// What connection tracking has done so far.
     fn connection_stats(&self) -> ConnectionStats {
-        let counts = self.drops.stats;
-        ConnectionStats {
-            drop_rules: self.drops.len(),
-            drops_expired: counts.expired,
-            drops_evicted: counts.evicted,
-            dropped: counts.dropped,
-            ..self.tracker.stats()
-        }
+        self.flows.stats()
     }
 
     /// What it has done so far, written over `stats`.
@@ -1012,8 +1016,8 @@ impl<S> Live<S> {
             stats.add_errors(entry.protocol, *count);
         }
         let streams = setup.registry.streams().iter();
-        for (protocol, count) in streams.zip(self.tracker.stream_errors()) {
-            stats.add_errors(protocol.protocol(), *count);
+        for (protocol, count) in streams.zip(self.flows.stream_errors()) {
+            stats.add_errors(protocol.protocol(), count);
         }
     }
 
@@ -1032,8 +1036,11 @@ impl<S> Live<S> {
             taps: None,
         };
         let state = &mut live.state;
-        live.tracker
-            .finish(&mut |out| end_connection(&setup.callbacks, state, &at, out));
+        let flows = &mut live.flows;
+        for table in &mut flows.tables {
+            let out = &mut |out: Out<'_>| end_connection(&setup.callbacks, state, &at, out);
+            table.finish(&flows.asks, out);
+        }
         if setup.catches {
             live.report_panics(setup, None);
         }
@@ -1091,8 +1098,9 @@ fn payload_of(next: &Result<Next, DissectError>, offset: usize) -> Option<(usize
 enum Step {
     Layer {
         place: Place,
-        /// Whether it tells apart the connections and flows above it.
-        adds: bool,
+        /// Whether it tells apart the connections and flows above it, in each flow
+        /// table, a bit each.
+        adds: u64,
         error: Option<DissectError>,
         /// Which keys are its own; those before are of the layers below.
         keys: Range<usize>,
@@ -1112,8 +1120,6 @@ struct Track {
     /// The segment, or `None` for a datagram, its payload within the layer, and how many
     /// more bytes it had.
     segment: Option<(Option<Segment>, Range<usize>, usize)>,
-    /// The nearest layer below with endpoints.
-    lower: Option<Place>,
     /// The stream protocol that its port suggests.
     hint: Option<usize>,
 }
@@ -1136,13 +1142,6 @@ struct Walk<'w, S> {
     reported: usize,
     /// Whether to go on to the end, whatever the events need.
     all: bool,
-    /// The last layer with endpoints.
-    lower: Option<Place>,
-    /// The last connection reported.
-    within: Option<(Id, ConnectionId)>,
-    /// The taps for which the rest of the packet belongs to a connection that
-    /// they are done with.
-    skipped: u64,
     /// While the filters are decided at a layer that is not noted yet: its tag, its
     /// protocol's index in the registry, and its own keys.
     deciding: Option<Deciding>,
@@ -1160,7 +1159,7 @@ struct Deciding {
 impl<S> Walk<'_, S> {
     /// Whether to stop, given whether an event may still come.
     fn enough(&self, wanted: bool) -> bool {
-        self.matched && !self.all && (self.accepted & !self.skipped == 0 || !wanted)
+        self.matched && !self.all && (self.accepted == 0 || !wanted)
     }
 
     /// Analyzes a buffer layer by layer, as far as needed, starting with the
@@ -1297,20 +1296,28 @@ impl<S> Walk<'_, S> {
                     }
                     _ => None,
                 },
-                lower: self.lower,
                 hint,
             });
 
             // 6. Note the layer. If the packet passed the filter, this also calls the
             // callbacks and follows the connection, with what is in its stream. Otherwise
             // that waits until the filter is decided.
-            // Whether it tells apart what is above it: as its node says, or its protocol.
-            let tag = self.live.steps.len();
-            let adjusted = self.setup.adjusting.and_then(|graph| {
-                let node = self.live.nodes.taken(graph, tag)?;
-                self.setup.nodes[graph].adds_of(node)
-            });
-            let adds = adjusted.unwrap_or(entry.adds);
+            // Whether it tells apart what is above it, in each flow table: as the node of
+            // the table's graph says, or its protocol.
+            let adds = match &self.setup.tables[..] {
+                [Table { graph: None, .. }] => u64::from(entry.adds),
+                tables => {
+                    let tag = self.live.steps.len();
+                    let nodes = &self.live.nodes;
+                    tables.iter().enumerate().fold(0, |bits, (at, table)| {
+                        let said = table.graph.and_then(|graph| {
+                            let node = nodes.taken(graph, tag)?;
+                            self.setup.nodes[graph].adds_of(node)
+                        });
+                        bits | u64::from(said.unwrap_or(entry.adds)) << at
+                    })
+                }
+            };
             let step = Step::Layer {
                 place,
                 adds,
@@ -1320,9 +1327,6 @@ impl<S> Walk<'_, S> {
                 events,
             };
             self.note(step, buffer, keys);
-            if !entry.endpoints.is_empty() && adds {
-                self.lower = Some(place);
-            }
 
             // 7. Move on to what it carries, unless that is a piece of a stream, such as
             // TCP's: then it belongs to the stream, not to more layers of the packet.
@@ -1458,59 +1462,9 @@ impl<S> Walk<'_, S> {
 
     /// Notes a step, and passes it on if the packet passed the filter.
     fn note(&mut self, step: Step, buffer: &Buffer<'_>, keys: &Keys<'_>) {
-        let layer = matches!(step, Step::Layer { .. });
         self.live.steps.push(step);
-        if layer && !self.live.drops.is_empty() {
-            self.check_layers(keys);
-        }
         if self.matched {
             self.report(buffer, keys);
-        }
-    }
-
-    /// The taps that dropped the flow up to the layer just noted get nothing more of the
-    /// packet, from that layer on.
-    fn check_layers(&mut self, keys: &Keys<'_>) {
-        let bits = (self.accepted | self.pending) & !self.skipped;
-        let live = &mut *self.live;
-        if !live.drops.has_layers(bits) {
-            return;
-        }
-        let entries = self.setup.registry.entries();
-        let protocols: Vec<ProtocolId> = live
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::Layer { place, .. } => Some(entries[place.entry].protocol),
-                Step::Undissected { .. } => None,
-            })
-            .collect();
-        let fits = |of: &[Option<ProtocolId>]| {
-            let mut pairs = of.iter().zip(&protocols);
-            pairs.all(|(rule, packet)| rule.is_none_or(|rule| rule == *packet))
-        };
-        let places: Vec<LayersPlace> = live
-            .drops
-            .layers_at(protocols.len(), bits)
-            .filter(|(_, of, _)| fits(of))
-            .map(|(bit, of, one_way)| (bit, of.into(), one_way))
-            .collect();
-        if places.is_empty() {
-            return;
-        }
-        let full = layers_key(&live.steps, &keys.0, entries, |_| None);
-        for (bit, of, one_way) in places {
-            if self.skipped & bit != 0 {
-                continue;
-            }
-            let key = full.shaped_as(&of, one_way);
-            let rule = Rule {
-                at: At::Layers(bit, of),
-                key,
-            };
-            if live.drops.hit(&rule, self.packet.timestamp) {
-                self.skipped |= bit;
-            }
         }
     }
 
@@ -1552,18 +1506,6 @@ impl<S> Walk<'_, S> {
                             marks.push(Mark { bit: *bit, at });
                         });
                         marks[from..].reverse();
-                        let entries = self.setup.registry.entries();
-                        if !live.drops.is_empty()
-                            && dropped(
-                                (live, entries, self.deciding),
-                                (*bit, from),
-                                (buffer, keys),
-                                self.packet.timestamp,
-                            )
-                        {
-                            self.accepted &= !bit;
-                            live.marks.truncate(from);
-                        }
                     }
                 }
             }
@@ -1600,7 +1542,7 @@ impl<S> Walk<'_, S> {
     /// Passes on the steps that callbacks have not seen yet.
     fn report(&mut self, buffer: &Buffer<'_>, keys: &Keys<'_>) {
         for index in self.reported..self.live.steps.len() {
-            let inside = self.accepted & !self.skipped;
+            let inside = self.accepted;
             if inside == 0 {
                 break;
             }
@@ -1609,25 +1551,8 @@ impl<S> Walk<'_, S> {
                 Step::Undissected { .. } => self.report_rest(index, buffer, keys),
                 Step::Layer { .. } => self.report_layer(index, buffer, keys),
             }
-            self.apply_skips();
         }
         self.reported = self.live.steps.len();
-    }
-
-    /// Applies what taps said about connections and flows they are done with.
-    fn apply_skips(&mut self) {
-        if self.live.tracker.asks().any() {
-            let within = self.within.map(|(key, _)| key);
-            self.skipped |= self.live.apply_skips(within);
-            for (bit, rule) in self.live.tracker.asks().take_drops() {
-                // Nothing more of this packet for that tap, either, unless the rule is
-                // about streams, which are skipped one by one.
-                if !matches!(rule.at, At::Streams(..)) {
-                    self.skipped |= bit;
-                }
-                self.live.drops.add(rule, self.packet.timestamp);
-            }
-        }
     }
 
     fn report_rest(&mut self, index: usize, buffer: &Buffer<'_>, keys: &Keys<'_>) {
@@ -1637,7 +1562,7 @@ impl<S> Walk<'_, S> {
             return;
         };
         if !callbacks.is_empty() {
-            let marks = (&live.marks[..], &live.steps[..], &live.tracker);
+            let marks = (&live.marks[..], &live.steps[..], &live.flows);
             let marks = MarksOf::new(marks, (buffer, keys), self.setup);
             let steps = StepsOf::new(
                 &live.steps[..index],
@@ -1645,13 +1570,13 @@ impl<S> Walk<'_, S> {
                 self.setup,
                 self.packet,
             );
-            let steps = steps.asking(&live.tracker);
+            let steps = steps.asking(&live.flows);
             let mut notice = Notice {
                 packet: self.packet.number,
                 timestamp: self.packet.timestamp,
                 origin: origin(buffer.at(*depth).pieces),
                 what: *what,
-                connection: Link::within(&live.tracker, &self.within),
+                connection: Link::within(&live.flows, &live.within),
                 path: StreamStack::NOWHERE,
                 choice: None,
                 marks: Marks(marks.as_ref()),
@@ -1681,27 +1606,26 @@ impl<S> Walk<'_, S> {
         };
         let entry = &setup.registry.entries()[place.entry];
         let wanted = &setup.layer_callbacks[place.entry];
-        // Where callbacks are told who they are is added where the tracker is not busy.
+        // Where callbacks are told who they are is added where the flows are not busy.
         let steps = StepsOf::new(&live.steps[..=index], (buffer, keys), setup, self.packet);
         if !wanted.is_empty() {
             let mut notice = layer(entry, buffer, *place, *error, self.packet);
-            let marks = (&live.marks[..], &live.steps[..], &live.tracker);
+            let marks = (&live.marks[..], &live.steps[..], &live.flows);
             let marks = MarksOf::new(marks, (buffer, keys), setup);
             notice.marks = Marks(marks.as_ref());
-            let steps = steps.asking(&live.tracker);
+            let steps = steps.asking(&live.flows);
             notice.steps = Steps(Some(&steps));
             notice.nodes = Nodes::of(setup, Some((&live.nodes, index)));
             // Its own connection, if it is to have one, is not known yet.
             if track.is_none() {
-                notice.connection = Link::within(&live.tracker, &self.within);
+                notice.connection = Link::within(&live.flows, &live.within);
             }
             for index in wanted {
                 callbacks.layer[*index].1.call(&mut live.state, &mut notice);
             }
         }
         if let Some(track) = track {
-            let (tracker, state) = (&mut live.tracker, &mut live.state);
-            let drops = &mut live.drops;
+            let (flows, state) = (&mut live.flows, &mut live.state);
             let streams = InStreams::of(setup, live.matching.after_tag(index));
             let marks = (!live.marks.is_empty()).then(|| MarksOf {
                 marks: &live.marks,
@@ -1712,35 +1636,38 @@ impl<S> Walk<'_, S> {
                 asks: None,
                 connection: Some((index, streams)),
                 deciding: None,
-                filters: (setup.plan.graphs(), &setup.filters.groups),
             });
-            let zone = zone_of(setup, &live.steps, &keys.0, (index, track.lower));
-            let keys = &keys.0[..count.end];
-            let (within, done) = follow(
-                setup,
-                (tracker, state, drops),
-                buffer,
-                self.packet,
-                (place, zone),
-                track,
-                keys,
-                (streams, Marks(marks.as_ref()), Steps(Some(&steps))),
-                Nodes::of(setup, Some((&live.nodes, index))),
-            );
-            if within.is_some() {
-                self.within = within;
+            let own = &keys.0[..count.end];
+            // In each flow table that a tap the packet is for goes by.
+            for table in 0..flows.tables.len() {
+                if state.active & flows.taps(table) == 0 {
+                    continue;
+                }
+                let identity = identity_of(setup, &live.steps, &keys.0, (index, table));
+                let within = follow(
+                    setup,
+                    (flows, table, state),
+                    buffer,
+                    self.packet,
+                    (place, identity),
+                    track,
+                    own,
+                    (streams, Marks(marks.as_ref()), Steps(Some(&steps))),
+                    Nodes::of(setup, Some((&live.nodes, index))),
+                );
+                if within.is_some() {
+                    live.within[table] = within;
+                }
             }
-            self.skipped |= done;
         }
-        let asked = asked_of(&live.tracker, &self.within);
-        let inside = self.accepted & !self.skipped & !asked;
+        let inside = self.accepted;
         if events.is_empty() || inside == 0 {
             return;
         }
         live.state.active = inside;
-        let marks = (&live.marks[..], &live.steps[..], &live.tracker);
+        let marks = (&live.marks[..], &live.steps[..], &live.flows);
         let marks = MarksOf::new(marks, (buffer, keys), setup);
-        let steps = steps.asking(&live.tracker);
+        let steps = steps.asking(&live.flows);
         for (id, range) in &live.events[events.clone()] {
             let Notice {
                 packet,
@@ -1760,7 +1687,7 @@ impl<S> Walk<'_, S> {
                     bytes: &buffer.at(place.depth).data[range],
                     layer,
                 },
-                connection: Link::within(&live.tracker, &self.within),
+                connection: Link::within(&live.flows, &live.within),
                 path: StreamStack::NOWHERE,
                 choice: None,
                 marks: Marks(marks.as_ref()),
@@ -1769,11 +1696,6 @@ impl<S> Walk<'_, S> {
             };
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| of == id) {
                 callback.call(&mut live.state, &mut notice);
-            }
-            let asked = asked_of(&live.tracker, &self.within);
-            live.state.active &= !asked;
-            if live.state.active == 0 {
-                return;
             }
         }
     }
@@ -1785,7 +1707,7 @@ impl<S> Walk<'_, S> {
             return;
         }
         let live = &mut *self.live;
-        let marks = (&live.marks[..], &live.steps[..], &live.tracker);
+        let marks = (&live.marks[..], &live.steps[..], &live.flows);
         let marks = MarksOf::new(marks, (buffer, keys), self.setup);
         let mut event = PacketEvent {
             packet: self.packet,
@@ -1794,7 +1716,7 @@ impl<S> Walk<'_, S> {
             found: complete.then_some((&live.steps, buffer)),
             selectors: &mut live.selectors,
             keys: &mut live.keys,
-            connection: Link::within(&live.tracker, &self.within),
+            connection: Link::within(&live.flows, &live.within),
             marks: Marks(marks.as_ref()),
         };
         // About the packet, so for every tap that took it.
@@ -1802,7 +1724,6 @@ impl<S> Walk<'_, S> {
         for callback in callbacks {
             callback.call(&mut live.state, &mut event);
         }
-        self.apply_skips();
     }
 }
 
@@ -1954,48 +1875,6 @@ fn layer_of<'a>(
     }
 }
 
-/// Whether the tap with this bit dropped the packet's flow at one of the labels of its
-/// marks, from `from` on.
-fn dropped<S>(
-    (live, entries, deciding): (&mut Live<S>, &[Entry], Option<Deciding>),
-    (bit, from): (u64, usize),
-    (buffer, keys): (&Buffer<'_>, &Keys<'_>),
-    now: Option<Timestamp>,
-) -> bool {
-    let marks = &live.marks[from..];
-    // Each label once.
-    let first = |at: usize, (graph, label): (usize, &str)| {
-        !marks[..at]
-            .iter()
-            .any(|mark| (mark.at.index, mark.at.label) == (graph, Some(label)))
-    };
-    let found: Vec<(usize, &'static str)> = marks
-        .iter()
-        .enumerate()
-        .filter_map(|(index, mark)| {
-            let label = (mark.at.index, mark.at.label?);
-            (first(index, label) && live.drops.has(label.0, label.1)).then_some(label)
-        })
-        .collect();
-    let of = MarksOf {
-        marks: &live.marks[from..],
-        steps: &live.steps,
-        keys: &keys.0,
-        buffer,
-        entries,
-        asks: None,
-        connection: None,
-        deciding,
-        filters: (&[], &[]),
-    };
-    let keys: Vec<_> = found
-        .into_iter()
-        .filter_map(|(graph, label)| Some(((graph, label), Marks(Some(&of)).key(bit, label)?)))
-        .collect();
-    keys.iter()
-        .any(|(at, key)| live.drops.hit_any(*at, key, now))
-}
-
 /// A layer on the path that a tap's filter took, or a label there; the step is its tag.
 #[derive(Debug, Clone, Copy)]
 struct Mark {
@@ -2020,10 +1899,21 @@ impl fmt::Debug for Steps<'_> {
 }
 
 /// The key of these steps' layers, each with the label that `label` gives its step.
+/// The flow table of the tap with this bit.
+fn table_of(tables: &[Table], bit: u64) -> usize {
+    tables
+        .iter()
+        .position(|table| table.taps & bit != 0)
+        .unwrap_or(0)
+}
+
+/// The key of the flow of these layers, for the taps of flow table `table`, with the
+/// labels that `label` gives them.
 fn layers_key(
     steps: &[Step],
     keys: &[Key<'_>],
     entries: &[Entry],
+    table: usize,
     label: impl Fn(usize) -> Option<&'static str>,
 ) -> FlowKey {
     let mut key = FlowKey::default();
@@ -2038,7 +1928,7 @@ fn layers_key(
         {
             let entry = &entries[place.entry];
             // The layer itself counts with its keys, those below if they add.
-            if at != last && !adds {
+            if at != last && adds >> table & 1 == 0 {
                 key.push_unkeyed(label(at), entry.protocol);
                 continue;
             }
@@ -2061,6 +1951,7 @@ struct StepsOf<'a> {
     keys: &'a [Key<'a>],
     entries: &'a [Entry],
     packet: &'a Packet<'a>,
+    tables: &'a [Table],
     /// Where callbacks are told who they are, unless their event has a connection,
     /// which knows.
     asks: Option<&'a Asks>,
@@ -2080,13 +1971,14 @@ impl<'a> StepsOf<'a> {
             keys: &keys.0,
             entries,
             packet,
+            tables: &setup.tables,
             asks: None,
         }
     }
 
     /// The same, with where callbacks are told who they are.
-    fn asking(self, tracker: &'a Tracker) -> Self {
-        let asks = Some(tracker.asks());
+    fn asking(self, flows: &'a Flows) -> Self {
+        let asks = Some(&flows.asks);
         Self { asks, ..self }
     }
 }
@@ -2108,7 +2000,8 @@ impl<'a> Steps<'a> {
         label: impl Fn(usize) -> Option<&'static str>,
     ) -> Option<FlowKey> {
         let of = self.0?;
-        let mut key = layers_key(of.steps.get(..=tag)?, of.keys, of.entries, label);
+        let table = table_of(of.tables, bit);
+        let mut key = layers_key(of.steps.get(..=tag)?, of.keys, of.entries, table, label);
         key.made_of(KeyOrigin::Layers(bit));
         Some(key)
     }
@@ -2158,17 +2051,12 @@ struct MarksOf<'a> {
     connection: Option<(usize, Option<InStreams<'a>>)>,
     /// The layer that the filters are decided at, if it is not a step yet.
     deciding: Option<Deciding>,
-    /// The filter's graphs, and which are of which tap.
-    filters: TapGraphs<'a>,
 }
-
-/// The filter's graphs, and which are of which tap.
-type TapGraphs<'a> = (&'a [Graph], &'a [(Range<usize>, u64)]);
 
 impl<'a> MarksOf<'a> {
     /// Kept by whoever makes the events, which point to it, so that those stay small.
     fn new<S>(
-        (marks, steps, tracker): (&'a [Mark], &'a [Step], &'a Tracker),
+        (marks, steps, flows): (&'a [Mark], &'a [Step], &'a Flows),
         (buffer, keys): (&'a Buffer<'a>, &'a Keys<'a>),
         setup: &'a Setup<S>,
     ) -> Option<Self> {
@@ -2178,10 +2066,9 @@ impl<'a> MarksOf<'a> {
             keys: &keys.0,
             buffer,
             entries: setup.registry.entries(),
-            asks: Some(tracker.asks()),
+            asks: Some(&flows.asks),
             connection: None,
             deciding: None,
-            filters: (setup.plan.graphs(), &setup.filters.groups),
         })
     }
 }
@@ -2282,32 +2169,6 @@ impl<'a> Marks<'a> {
         Some(key)
     }
 
-    /// The calling tap drops the flow at this label: one of the packet's layers, then
-    /// also the event's connection if that layer is the connection's or one below it; or
-    /// a stream node of the event's path, which is then skipped.
-    pub(crate) fn drop_at(
-        self,
-        asks: &Asks,
-        label: &str,
-        (connection, path): (Option<Connection<'_>>, StreamStack<'_>),
-    ) -> bool {
-        let Some(of) = self.0 else {
-            return false;
-        };
-        let bit = asks.current.get();
-        if let Some(key) = self.key(bit, label) {
-            return self.drop(asks, key, connection);
-        }
-        let (Some(connection), Some((_, Some(streams)))) = (connection, of.connection) else {
-            return false;
-        };
-        let Some(entries) = streams.entries_at(bit, label, path) else {
-            return false;
-        };
-        connection.skip_within(entries);
-        true
-    }
-
     /// The label of the stream node of the tap with this bit that took the protocol of
     /// `path` with this many before it after the connection's, for an event of a
     /// connection.
@@ -2321,50 +2182,6 @@ impl<'a> Marks<'a> {
             return None;
         };
         streams.label_at(bit, path, entry)
-    }
-
-    /// The calling tap drops the flow with this key, made by [`Self::key`] for this tap
-    /// and maybe shortened since. If the key is two-way and its layer is this packet's
-    /// connection's or one below it, the connection is skipped too.
-    pub(crate) fn drop(
-        self,
-        asks: &Asks,
-        key: FlowKey,
-        connection: Option<Connection<'_>>,
-    ) -> bool {
-        let Some(of) = self.0 else {
-            return false;
-        };
-        let bit = asks.current.get();
-        let Some(KeyOrigin::Label(graph, label)) = key.origin() else {
-            return false;
-        };
-        let (graphs, groups) = of.filters;
-        let of_tap = groups
-            .iter()
-            .any(|(range, of)| *of == bit && range.contains(&graph));
-        let known = |label: &str| graphs.get(graph).is_some_and(|g| g.has_label(label));
-        if !of_tap || !key.left_out().all(known) {
-            return false;
-        }
-        let step = self
-            .own(bit)
-            .find(|mark| (mark.at.index, mark.at.label) == (graph, Some(label)))
-            .map(|mark| mark.at.tag);
-        let skip = !key.is_one_way();
-        asks.drop_flow((
-            bit,
-            Rule {
-                at: At::Label(graph, label),
-                key,
-            },
-        ));
-        if let (Some(connection), Some((at, _)), Some(step)) = (connection, of.connection, step) {
-            if skip && step <= at {
-                connection.skip();
-            }
-        }
-        true
     }
 }
 
@@ -2403,53 +2220,62 @@ impl ZoneHash {
     }
 }
 
-/// What tells apart the connection whose layer is the step at `index`, beyond its own
-/// endpoints and those of `lower`, the nearest layer below that adds with endpoints:
-/// the endpoints, in one order, and the identities of the other layers below that add,
-/// such as the outer addresses of a tunnel, a VLAN's ID or a VXLAN's VNI. 0 for none.
-fn zone_of<S>(
+/// What tells apart, in flow table `table`, the connection whose layer is the step at
+/// `index`, beyond its own endpoints: the nearest layer below that adds and has
+/// endpoints, such as IP, and the zone, made of the other layers below that add: their
+/// endpoints, in one order, and identities, such as the outer addresses of a tunnel, a
+/// VLAN's ID or a VXLAN's VNI. 0 for none.
+fn identity_of<S>(
     setup: &Setup<S>,
     steps: &[Step],
     keys: &[Key<'_>],
-    (index, lower): (usize, Option<Place>),
-) -> u64 {
+    (index, table): (usize, usize),
+) -> (Option<Place>, u64) {
     let entries = setup.registry.entries();
+    let below = &steps[..index.min(steps.len())];
+    let adding = || {
+        below.iter().filter_map(move |step| match step {
+            Step::Layer {
+                place,
+                adds,
+                keys: own,
+                ..
+            } if adds >> table & 1 != 0 => Some((place, own)),
+            _ => None,
+        })
+    };
+    let ends = |place: &Place| !entries[place.entry].endpoints.is_empty();
+    let lower = adding()
+        .rev()
+        .find(|(place, _)| ends(place))
+        .map(|(place, _)| *place);
     let mut hash = ZoneHash::new();
     let mut any = false;
-    for step in &steps[..index.min(steps.len())] {
-        let Step::Layer {
-            place,
-            adds: true,
-            keys: own,
-            ..
-        } = step
-        else {
-            continue;
-        };
+    for (place, own) in adding() {
         if lower.is_some_and(|lower| lower == *place) {
             continue;
         }
         hash.add_identity(&entries[place.entry], &keys[own.clone()]);
         any = true;
     }
-    if any { hash.0 } else { 0 }
+    (lower, if any { hash.0 } else { 0 })
 }
 
-/// Records a layer in its connection, and passes on what that leads to. Returns
-/// the connection, if that was reported, and whether it is a skipped one.
+/// Records a layer in its connection in one flow table, and passes on what that leads
+/// to. Returns the connection, if that was reported.
 #[allow(clippy::too_many_arguments)] // One call, kept out of line.
 #[inline(never)]
 fn follow<S>(
     setup: &Setup<S>,
-    (tracker, state, drops): (&mut Tracker, &mut States<S>, &mut Drops),
+    (flows, table, state): (&mut Flows, usize, &mut States<S>),
     buffer: &Buffer<'_>,
     packet: &Packet<'_>,
-    (place, zone): (&Place, u64),
+    (place, (lower, zone)): (&Place, (Option<Place>, u64)),
     track: &Track,
     keys: &[Key<'_>],
     (streams, marks, steps): (Option<InStreams<'_>>, Marks<'_>, Steps<'_>),
     nodes: Nodes<'_>,
-) -> (Option<(Id, ConnectionId)>, u64) {
+) -> Option<(Id, ConnectionId)> {
     let entries = setup.registry.entries();
     let entry = &entries[place.entry];
     let bytes = |place: &Place| {
@@ -2457,13 +2283,12 @@ fn follow<S>(
         &data[place.offset..place.offset + place.len]
     };
     let own = bytes(place);
-    let lower = track.lower.as_ref();
-    let lower = lower.map(|below| (bytes(below), entries[below.entry].endpoints));
+    let lower = lower.map(|below| (bytes(&below), entries[below.entry].endpoints));
     let (Some(connections), Some((key, sender_is_lower))) = (
         entry.connection,
         connection_key(lower, (own, entry.endpoints), zone),
     ) else {
-        return (None, 0);
+        return None;
     };
     let seen = Seen {
         protocol: entry.protocol,
@@ -2476,7 +2301,7 @@ fn follow<S>(
         idle: connections.idle,
         hint: track.hint,
         form: connections.form(),
-        taps: state.active,
+        taps: state.active & flows.taps(table),
     };
     let segment = track.segment.as_ref();
     let segment =
@@ -2486,7 +2311,7 @@ fn follow<S>(
         timestamp: packet.timestamp,
         pieces: buffer.at(place.depth).pieces,
         keys,
-        taps: Some(state.active),
+        taps: Some(state.active & flows.taps(table)),
         streams,
         marks,
         steps,
@@ -2495,7 +2320,11 @@ fn follow<S>(
     let id = (entry.protocol, key);
     let mut within = None;
     let mut started = false;
-    let done = tracker.track(seen, segment, &mut |out| {
+    let Flows {
+        tables, asks, ids, ..
+    } = flows;
+    let flow_table = &mut tables[table];
+    flow_table.track((asks, ids), seen, segment, &mut |out| {
         if let Out::Connection(_, info, _) = &out {
             within = Some((id, info.id));
             started = info.started;
@@ -2503,16 +2332,6 @@ fn follow<S>(
         // Others may be evicted before this one is known.
         let ours = within.is_some();
         if ours || !matches!(out, Out::Ended(..) | Out::Stream(..) | Out::Message(..)) {
-            // Rules in streams count from the next event.
-            if let Out::Message(of, _) = &out {
-                for (_, rule) in of.asks.take_stream_drops() {
-                    drops.add(rule, at.timestamp);
-                }
-            }
-            if let (Out::Message(of, message), false) = (&out, drops.is_empty()) {
-                let bits = at.taps.unwrap_or(0);
-                check_streams(drops, (at.steps, at.timestamp), of, message.path, bits);
-            }
             connection(&setup.callbacks, state, &at, out);
         } else {
             // Where the graphs were for another connection is not known.
@@ -2529,83 +2348,9 @@ fn follow<S>(
         }
     });
     if let Some(nodes) = at.nodes.at_connection().filter(|_| started) {
-        tracker.remember_nodes(&id, nodes);
+        flow_table.remember_nodes(&id, nodes);
     }
-    (within, done)
-}
-
-/// Has the taps `bits` skip the streams of a message's path that their rules in streams
-/// match, given the layers of the connection's packet.
-fn check_streams(
-    drops: &mut Drops,
-    (steps, now): (Steps<'_>, Option<Timestamp>),
-    of: &Connection<'_>,
-    path: StreamStack<'_>,
-    bits: u64,
-) {
-    let Some(packet) = steps.0 else {
-        return;
-    };
-    let places: Vec<StreamsPlace> = drops.streams_of(bits).cloned().collect();
-    if places.is_empty() {
-        return;
-    }
-    // The steps of the packet's layers.
-    let layers: Vec<usize> = packet
-        .steps
-        .iter()
-        .enumerate()
-        .filter_map(|(tag, step)| matches!(step, Step::Layer { .. }).then_some(tag))
-        .collect();
-    let protocol = |tag: usize| match &packet.steps[tag] {
-        Step::Layer { place, .. } => Some(packet.entries[place.entry].protocol),
-        Step::Undissected { .. } => None,
-    };
-    let entries: Vec<StackEntry> = path.iter().skip(1).collect();
-    for (bit, protocols, kinds) in places {
-        let (Some(&last), true) = (
-            protocols.len().checked_sub(1).and_then(|at| layers.get(at)),
-            kinds.len() <= entries.len() && !kinds.is_empty(),
-        ) else {
-            continue;
-        };
-        let fits = (protocols.iter().zip(&layers))
-            .all(|(of, tag)| of.is_none_or(|of| Some(of) == protocol(*tag)))
-            && (kinds.iter().zip(&entries))
-                .all(|(kind, entry)| kind.protocol.is_none_or(|of| of == entry.protocol));
-        if !fits {
-            continue;
-        }
-        let steps = kinds.iter().zip(&entries).map(|(kind, entry)| StreamStep {
-            protocol: kind.protocol,
-            stream: match kind.stream {
-                StreamPick::Is(_) => StreamPick::Is(entry.stream),
-                other => other,
-            },
-        });
-        let flow = layers_key(&packet.steps[..=last], packet.keys, packet.entries, |_| {
-            None
-        });
-        let key = flow.shaped_as(&protocols, false);
-        let rule = Rule {
-            at: At::Streams(bit, protocols, steps.collect()),
-            key,
-        };
-        if !drops.hit(&rule, now) {
-            continue;
-        }
-        let len = kinds.len();
-        let within = match kinds[len - 1].stream {
-            // The protocol itself: the stream that it is in, or else the connection.
-            StreamPick::Inside => entries[..len - 1]
-                .iter()
-                .rposition(|entry| entry.stream.is_some())
-                .map(|at| at + 1),
-            _ => Some(len),
-        };
-        let stream = within.map(|len| entries[..len].into());
-        of.asks.skip_for(bit, *of.key, stream);
-    }
+    within
 }
 
 /// What an event about a connection comes from.
@@ -2779,23 +2524,6 @@ impl<'a> InStreams<'a> {
         })
     }
 
-    /// The entries of `path` after the connection's, up to the one that a stream node
-    /// with this label took, in a graph of the tap with this bit.
-    fn entries_at(
-        &self,
-        bit: u64,
-        label: &str,
-        path: StreamStack<'_>,
-    ) -> Option<Box<[StackEntry]>> {
-        let after = self.after?;
-        let (range, _) = self.groups.iter().find(|(_, of)| *of == bit)?;
-        let protocols = || path.iter().skip(1).map(|entry| entry.protocol);
-        let at = range
-            .clone()
-            .find_map(|index| self.graphs[index].label_entry(after[index], protocols(), label))?;
-        Some(path.iter().skip(1).take(at + 1).collect())
-    }
-
     /// The label of the stream node that took the protocol of `path` with this many
     /// before it after the connection's, in a graph of the tap with this bit.
     fn label_at(&self, bit: u64, path: StreamStack<'_>, entry: usize) -> Option<&'static str> {
@@ -2895,8 +2623,7 @@ fn end_connection<S>(
     connection(callbacks, state, at, out);
 }
 
-/// Passes on what happened to a connection, to the taps it is for. Once a
-/// tap is done with it, that is only its start and end.
+/// Passes on what happened to a connection, to the taps it is for.
 fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>, out: Out<'_>) {
     let (Out::Connection(of, ..) | Out::Stream(of, _) | Out::Message(of, _) | Out::Ended(of, _)) =
         &out;
@@ -2904,16 +2631,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_
     let taps = at.taps.unwrap_or(facts.seen);
     let to = match &out {
         Out::Ended(..) => facts.seen,
-        Out::Connection(_, info, _) if info.started => taps,
-        _ => taps & !facts.done & !of.asks.of(of.key),
-    };
-    // Streams in it that taps are done with.
-    let to = match &out {
-        Out::Message(_, message) if facts.streams.is_some() || of.asks.any() => {
-            let path = message.path;
-            to & !facts.stream_skips(path) & !of.asks.of_stream(of.key, path)
-        }
-        _ => to,
+        _ => taps,
     };
     // Those whose filters do not go that way.
     let to = match (&out, &at.streams) {
@@ -3180,16 +2898,6 @@ fn discarded<S>(
     }
 }
 
-/// The taps that said they are done with the packet's connection, since that
-/// was last applied.
-fn asked_of(tracker: &Tracker, within: &Option<(Id, ConnectionId)>) -> u64 {
-    let asks = tracker.asks();
-    match within {
-        Some((key, _)) if asks.any() => asks.of(key),
-        _ => 0,
-    }
-}
-
 /// A packet that passed the filter. See [`PACKET`](crate::PACKET).
 pub struct PacketEvent<'a> {
     /// The packet.
@@ -3235,23 +2943,6 @@ impl<'a> PacketEvent<'a> {
     /// Whose traffic this is, up to that layer; see [`Notice::key_at`].
     pub fn key_at(&self, label: &str) -> Option<FlowKey> {
         self.marks.key(self.bit(), label)
-    }
-
-    /// Drops the flow as far as that layer; see [`Notice::drop_at`].
-    pub fn drop_at(&self, label: &str) -> bool {
-        let Some(asks) = self.asks() else {
-            return false;
-        };
-        self.marks
-            .drop_at(asks, label, (None, StreamStack::NOWHERE))
-    }
-
-    /// Drops the flow of this key; see [`Notice::drop`].
-    pub fn drop(&self, key: FlowKey) -> bool {
-        let Some(asks) = self.asks() else {
-            return false;
-        };
-        self.marks.drop(asks, key, None)
     }
 }
 

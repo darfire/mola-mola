@@ -108,10 +108,6 @@ fn certificate(found: &mut Found, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let (Some(server), Some(id)) = (sender(event), event.connection_id()) else {
         return;
     };
-    // Nothing else about this connection matters.
-    if let Some(connection) = event.connection() {
-        connection.skip();
-    }
     let name = found.open.remove(&id).and_then(|handshake| handshake.name);
     // The server's own comes first.
     let Some(Value::Bytes(der)) = event.value(tls::CERTIFICATE_DER) else {

@@ -351,11 +351,6 @@ impl Graph {
         Ok(())
     }
 
-    /// Whether a node has this label.
-    pub(crate) fn has_label(&self, label: &str) -> bool {
-        self.nodes.iter().any(|node| node.label == Some(label))
-    }
-
     /// Every label that the graph has.
     pub(crate) fn labels(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.nodes.iter().filter_map(|node| node.label)
@@ -596,6 +591,9 @@ impl NodeMut<'_> {
     /// tunnel whose two directions take different paths, `true` for MAC addresses that
     /// matter. A layer that does not add is still part of a flow's key, as a protocol
     /// without keys would be.
+    ///
+    /// In a tap's graph, a node that says otherwise than its protocol gives the tap
+    /// connections of its own, told apart its way.
     pub fn adds_connection(self, adds: bool) -> Self {
         self.graph.change(self.id, |node| node.adds = Some(adds));
         self
@@ -980,7 +978,6 @@ mod tests {
         assert_eq!(labels, [None, None, v4, None, None, v6]);
         assert_eq!(graph_of(&[ETH, IPV4]).nodes.len(), 2);
         assert_eq!(graph.check_labels(), Ok(()));
-        assert!(graph.has_label("ip6") && !graph.has_label("ip"));
     }
 
     #[test]

@@ -168,21 +168,44 @@ fn outer_addresses_count() {
     assert_eq!(connections(builder, LinkType::IPV4, &datas), 1);
 }
 
+/// A tap that notes the connections it sees start.
+fn starts(outer: Option<bool>) -> Tap<Vec<ConnectionId>> {
+    Tap::new(Vec::new())
+        .graph(move |g| {
+            let ip = g.start(ipv4::IPV4);
+            let ip = match outer {
+                Some(adds) => ip.adds_connection(adds),
+                None => ip,
+            };
+            ip.then(ipv4::IPV4).then(udp::UDP);
+        })
+        .on(CONNECTION_START, |ids: &mut Vec<ConnectionId>, start| {
+            ids.push(start.connection.id);
+        })
+}
+
 #[test]
-fn taps_must_tell_connections_apart_alike() {
-    let (builder, _) = engine()
-        .graph(|g| {
-            g.start(ipv4::IPV4).adds_connection(false).then(ipv4::IPV4);
-        })
-        .on(PACKET, |_, _| {})
-        .tap(Tap::per_worker(|_| 0).on(PACKET, |count: &mut usize, _| *count += 1));
-    assert_eq!(builder.build().err(), Some(BuildError::ConnectionsDiffer));
-    // What the protocol says anyway is no difference.
-    let (builder, _) = engine()
-        .graph(|g| {
-            g.start(ipv4::IPV4).adds_connection(true).then(ipv4::IPV4);
-        })
-        .on(PACKET, |_, _| {})
-        .tap(Tap::per_worker(|_| 0).on(PACKET, |count: &mut usize, _| *count += 1));
-    assert!(builder.build().is_ok());
+fn taps_tell_connections_apart_their_own_way() {
+    let tunnel = |(src, dst), reply| ipv4(4, (src, dst), &datagram(reply));
+    let datas = [
+        tunnel((C, B), false),
+        tunnel((D, B), false),
+        tunnel((B, C), true),
+    ];
+    let (builder, ends) = pair(registry(), ()).tap(starts(None));
+    let (builder, inner) = builder.tap(starts(Some(false)));
+    // As the protocol says anyway: the same connections, in a table of its own.
+    let (builder, same) = builder.tap(starts(Some(true)));
+    let mut mola = builder.build().unwrap();
+    let Ok(()) = mola.run(&mut MemoryCapture::new(packets(LinkType::IPV4, &datas)));
+    let (ends, inner, same) = (
+        mola.state_of(ends),
+        mola.state_of(inner),
+        mola.state_of(same),
+    );
+    assert_eq!((ends.len(), inner.len()), (2, 1));
+    assert_eq!(same.len(), 2);
+    assert!(same.iter().all(|id| !ends.contains(id)));
+    // Connections have numbers of their own, whichever table has them.
+    assert!(inner.iter().all(|id| !ends.contains(id)));
 }

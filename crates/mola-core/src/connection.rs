@@ -3,8 +3,7 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
-use crate::StackEntry;
-use crate::connections::{Id, Tracker};
+use crate::connections::{Flows, Id};
 use crate::events::Asks;
 use crate::stream_stack::StreamStack;
 use crate::{ConnectionId, Direction, FieldId, ProtocolId, Timestamp, Value};
@@ -26,31 +25,9 @@ pub(crate) struct Facts {
     pub bytes: [u64; 2],
     /// The taps that took a packet of it, a bit each.
     pub seen: u64,
-    /// Those that are done with it.
-    pub done: u64,
-    /// Streams in it that taps are done with, as [`StreamStack::stream_entries`] names
-    /// them, with the bits of those taps.
-    // Most connections have none: one word for them, rather than a vector's three.
-    #[allow(clippy::box_collection)]
-    pub streams: Option<Box<Vec<Skipped>>>,
     /// For each graph of graph taps, the node that took its layer in its first packet
     /// (`u8::MAX` for none), and where the graph was after it.
     pub nodes: Option<Box<[(u8, u64)]>>,
-}
-
-/// A stream that taps are done with, as [`StreamStack::stream_entries`] names it, and the
-/// bits of those taps.
-pub(crate) type Skipped = (Box<[StackEntry]>, u64);
-
-impl Facts {
-    /// The taps that are done with a stream that `path` is within.
-    pub fn stream_skips(&self, path: StreamStack<'_>) -> u64 {
-        let Some(streams) = &self.streams else {
-            return 0;
-        };
-        let ours = streams.iter().filter(|(stream, _)| path.is_within(stream));
-        ours.fold(0, |bits, (_, taps)| bits | taps)
-    }
 }
 
 /// A connection as it is now: the current packet is counted, later ones are not.
@@ -68,28 +45,6 @@ impl<'a> Connection<'a> {
     /// Its number.
     pub fn id(&self) -> ConnectionId {
         self.facts.id
-    }
-
-    /// Says that the callback's [tap](crate::Tap) is done with this
-    /// connection. Once every tap that saw it is, that saves the work of
-    /// following it.
-    ///
-    /// From now on, nothing that it carries causes events for that tap: neither
-    /// its stream nor the layers inside, in this packet or later ones. Only
-    /// [`CONNECTION_END`](crate::CONNECTION_END) still happens. So do events about
-    /// the layers up to the connection's own, and [`PACKET`](crate::PACKET), since
-    /// those are about packets. Other taps go on as before.
-    ///
-    /// Takes effect once the callbacks for the current event are done: the others for
-    /// it still run.
-    pub fn skip(&self) {
-        self.asks.skip(*self.key, None);
-    }
-
-    /// The same for the stream in it that these entries of a path name, as
-    /// [`Stream::skip`] does for the innermost one.
-    pub(crate) fn skip_within(&self, entries: Box<[StackEntry]>) {
-        self.asks.skip(*self.key, Some(entries));
     }
 
     /// The protocol that carries it, such as TCP.
@@ -228,23 +183,33 @@ impl fmt::Debug for Endpoint<'_> {
 pub(crate) enum Link<'a> {
     None,
     Known(Connection<'a>),
-    /// To be looked up only if somebody asks.
-    Within(&'a Tracker, &'a (Id, ConnectionId)),
+    /// To be looked up only if somebody asks: the connection of the packet in each flow
+    /// table, of which the calling tap's counts.
+    Within(&'a Flows, &'a [Option<(Id, ConnectionId)>]),
 }
 
 impl<'a> Link<'a> {
-    pub fn within(tracker: &'a Tracker, connection: &'a Option<(Id, ConnectionId)>) -> Self {
-        match connection {
-            Some(connection) => Self::Within(tracker, connection),
-            None => Self::None,
+    pub fn within(flows: &'a Flows, within: &'a [Option<(Id, ConnectionId)>]) -> Self {
+        match within.iter().any(Option::is_some) {
+            true => Self::Within(flows, within),
+            false => Self::None,
         }
+    }
+
+    /// The table of the calling tap, and its connection there.
+    fn ours(
+        flows: &'a Flows,
+        within: &'a [Option<(Id, ConnectionId)>],
+    ) -> Option<(usize, &'a (Id, ConnectionId))> {
+        let table = flows.table_of(flows.asks.current.get());
+        Some((table, within.get(table)?.as_ref()?))
     }
 
     pub fn id(&self) -> Option<ConnectionId> {
         match self {
             Self::None => None,
             Self::Known(connection) => Some(connection.id()),
-            Self::Within(_, (_, id)) => Some(*id),
+            Self::Within(flows, within) => Self::ours(flows, within).map(|(_, (_, id))| *id),
         }
     }
 
@@ -253,7 +218,7 @@ impl<'a> Link<'a> {
         match self {
             Self::None => None,
             Self::Known(connection) => Some(connection.asks),
-            Self::Within(tracker, _) => Some(tracker.asks()),
+            Self::Within(flows, _) => Some(&flows.asks),
         }
     }
 
@@ -261,7 +226,10 @@ impl<'a> Link<'a> {
         match self {
             Self::None => None,
             Self::Known(connection) => Some(*connection),
-            Self::Within(tracker, (key, _)) => tracker.get(key),
+            Self::Within(flows, within) => {
+                let (table, (key, _)) = Self::ours(flows, within)?;
+                flows.get(table, key)
+            }
         }
     }
 }
@@ -289,23 +257,6 @@ impl<'a> Stream<'a> {
     /// The connection that it is in.
     pub fn connection(&self) -> Connection<'a> {
         self.connection
-    }
-
-    /// Says that the callback's [tap](crate::Tap) is done with this stream. The
-    /// rest of the connection goes on.
-    ///
-    /// From now on, nothing that it carries causes events for that tap: neither
-    /// those of the protocol that carries it about it, its end included, nor those
-    /// of protocols inside it. Other streams and other taps go on as before. Once
-    /// every tap that follows the connection is done with the stream, it is not
-    /// followed any more, and the protocol that carries it can leave its data alone.
-    ///
-    /// Takes effect once the callbacks for the current event are done: the others for
-    /// it still run.
-    pub fn skip(&self) {
-        let entries = self.path.stream_entries();
-        let asks = self.connection.asks;
-        asks.skip(*self.connection.key, entries);
     }
 }
 

@@ -1,4 +1,5 @@
-//! Tells which connection each packet belongs to, within fixed limits.
+//! Tells which connection each packet belongs to, within fixed limits: tables of flows,
+//! one for each way of telling connections apart that taps' graphs ask for.
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -14,7 +15,7 @@ use crate::stream_stack::StreamStack;
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Form, ProtocolId, ReadAs,
-    Signal, StackEntry, Timestamp,
+    Signal, Timestamp,
 };
 
 /// How many connections to keep track of. Workers share out the number of
@@ -43,12 +44,6 @@ pub struct ConnectionLimits {
     /// those of a protocol that carries many. 1000 by default; more are
     /// [not followed](ConnectionStats::inner_refused).
     pub inner_streams: usize,
-    /// Flows that taps [dropped](crate::Notice::drop_at), remembered at once; the one
-    /// idle longest makes room for a new one. 65536 by default.
-    pub drop_rules: usize,
-    /// How long a dropped flow is remembered after its last packet. 1 minute by
-    /// default, as long as UDP traffic counts as one connection.
-    pub drop_idle: Duration,
 }
 
 impl Default for ConnectionLimits {
@@ -60,8 +55,6 @@ impl Default for ConnectionLimits {
             stream_buffer: 64 << 10,
             stream_memory: 64 << 20,
             inner_streams: 1000,
-            drop_rules: 1 << 16,
-            drop_idle: Duration::from_secs(60),
         }
     }
 }
@@ -86,12 +79,6 @@ pub struct ConnectionStats {
     /// Stream bytes that arrived again. See
     /// [`OnStreamRetransmission`](crate::OnStreamRetransmission).
     pub retransmitted_bytes: u64,
-    /// Connections that the application chose to skip: every tap that saw
-    /// them, if there are several.
-    pub skipped: u64,
-    /// Streams in connections, such as HTTP/2 streams, that every tap that follows
-    /// the connection chose to skip, so that they were not followed any more.
-    pub streams_skipped: u64,
     /// Holes in streams that never filled.
     pub gaps: u64,
     /// Bytes in those holes.
@@ -103,14 +90,6 @@ pub struct ConnectionStats {
     pub inner_refused: u64,
     /// Early stream data and unfinished messages held now, in bytes.
     pub buffered_bytes: usize,
-    /// Flows that taps [dropped](crate::Notice::drop_at), remembered now.
-    pub drop_rules: usize,
-    /// Those forgotten after being idle.
-    pub drops_expired: u64,
-    /// Those forgotten to make room for others.
-    pub drops_evicted: u64,
-    /// Packets that a tap did not get, as it had dropped their flow.
-    pub dropped: u64,
 }
 
 impl ConnectionStats {
@@ -124,21 +103,15 @@ impl ConnectionStats {
         self.evicted += other.evicted;
         self.out_of_order += other.out_of_order;
         self.retransmitted_bytes += other.retransmitted_bytes;
-        self.skipped += other.skipped;
-        self.streams_skipped += other.streams_skipped;
         self.gaps += other.gaps;
         self.gap_bytes += other.gap_bytes;
         self.conflicts += other.conflicts;
         self.inner_refused += other.inner_refused;
         self.buffered_bytes += other.buffered_bytes;
-        self.drop_rules += other.drop_rules;
-        self.drops_expired += other.drops_expired;
-        self.drops_evicted += other.drops_evicted;
-        self.dropped += other.dropped;
     }
 }
 
-/// What the tracker reports, in the order it happens.
+/// What a flow table reports, in the order it happens.
 pub(crate) enum Out<'a> {
     /// Which connection the packet belongs to. When it starts, callbacks can leave
     /// how to read it.
@@ -282,9 +255,6 @@ struct Flow {
     queued_at: Option<Timestamp>,
     /// Which sides have closed.
     closed: [bool; 2],
-    /// Whether every tap that saw it is done with it, so that only its end
-    /// matters.
-    skipped: bool,
     /// Whether its end was reported, so that only lingering is left.
     ended: bool,
     idle: Duration,
@@ -293,17 +263,16 @@ struct Flow {
     follower: Follower,
 }
 
-/// The connections being tracked.
+/// The connections of one way of telling them apart, as some taps' graphs say: the
+/// flows of the protocols that carry connections, such as TCP and UDP, for those taps.
 #[derive(Debug)]
-pub(crate) struct Tracker {
+pub(crate) struct FlowTable {
     limits: ConnectionLimits,
     table: HashMap<Id, Flow, Seeded>,
     /// Connections in the order they were last queued, one queue per idle
     /// time. Entries whose serial number no longer matches are left over.
     queues: Vec<(Duration, VecDeque<(Id, u64)>)>,
     serial: u64,
-    next_id: u64,
-    id_step: u64,
     now: Option<Timestamp>,
     /// When to look for silent connections next, in nanoseconds.
     next_check: i64,
@@ -311,8 +280,29 @@ pub(crate) struct Tracker {
     buffers: Buffers,
     protocols: Protocols,
     room: Room,
-    /// Where callbacks say which connections they are done with.
-    asks: Asks,
+}
+
+/// Numbers for connections, shared by the tables of a worker.
+#[derive(Debug)]
+pub(crate) struct Ids {
+    next: u64,
+    step: u64,
+}
+
+impl Ids {
+    /// `first`, `first + step`, and so on, so that several workers never share a number.
+    pub fn new(first: u64, step: u64) -> Self {
+        Self {
+            next: first,
+            step: step.max(1),
+        }
+    }
+
+    fn take(&mut self) -> ConnectionId {
+        let id = ConnectionId(self.next);
+        self.next += self.step;
+        id
+    }
 }
 
 /// How often silent connections are looked for, in capture time. Timeouts are
@@ -345,7 +335,7 @@ fn index(direction: Direction) -> usize {
     }
 }
 
-impl Tracker {
+impl FlowTable {
     /// What so many connections take at most, if room for them is
     /// [reserved](Self::reserve) and their streams are followed.
     pub fn cost(connections: usize) -> usize {
@@ -373,8 +363,6 @@ impl Tracker {
             table: HashMap::with_hasher(Seeded::random()),
             queues: Vec::new(),
             serial: 0,
-            next_id: 0,
-            id_step: 1,
             now: None,
             next_check: i64::MIN,
             stats: ConnectionStats::default(),
@@ -390,15 +378,7 @@ impl Tracker {
                 inner_streams: limits.inner_streams,
                 inner_refused: 0,
             },
-            asks: Asks::default(),
         }
-    }
-
-    /// Numbers connections `first`, `first + step`, and so on, so that several
-    /// workers never share a number.
-    pub fn number_from(&mut self, first: u64, step: u64) {
-        self.next_id = first;
-        self.id_step = step.max(1);
     }
 
     pub fn is_idle(&self) -> bool {
@@ -421,15 +401,14 @@ impl Tracker {
 
     /// Records a packet, and reports to `out`, in order: connections evicted to
     /// make room, which connection the packet belongs to, what its stream
-    /// segment adds, and the connection's end if the packet ends it. Of a skipped
-    /// connection, only the end. Returns the taps that are done with it, all
-    /// of them if it is skipped.
+    /// segment adds, and the connection's end if the packet ends it.
     pub fn track(
         &mut self,
+        (asks, ids): (&Asks, &mut Ids),
         seen: Seen,
         segment: Option<(Option<Segment>, &[u8], usize)>,
         out: &mut impl FnMut(Out<'_>),
-    ) -> u64 {
+    ) {
         if let Some(time) = seen.timestamp {
             self.now = Some(self.now.map_or(time, |now| now.max(time)));
         }
@@ -446,9 +425,9 @@ impl Tracker {
                     }
                 }
                 if self.table.len() >= self.limits.connections.max(1) {
-                    self.evict_oldest(out);
+                    self.evict_oldest(asks, out);
                 }
-                self.start(id, &seen);
+                self.start(id, &seen, ids);
                 let flow = self.table.get_mut(&id).expect("just made");
                 observe(flow, &seen, true)
             }
@@ -458,20 +437,16 @@ impl Tracker {
         let connection = Connection {
             key: &id,
             facts: &flow.facts,
-            asks: &self.asks,
+            asks,
         };
-        let skipped = flow.skipped;
-        let done = if skipped { u64::MAX } else { flow.facts.done };
-        if !skipped {
-            let choice = Cell::new(None);
-            out(Out::Connection(connection, info, &choice));
-            if let Some(choice) = choice.get() {
-                flow.follower = Follower::asked(&self.protocols, choice, seen.form);
-            }
+        let choice = Cell::new(None);
+        out(Out::Connection(connection, info, &choice));
+        if let Some(choice) = choice.get() {
+            flow.follower = Follower::asked(&self.protocols, choice, seen.form);
         }
         let raw = self.protocols.raw(id.0);
         let wanted = |f: &Follower| raw || f.wants(&self.protocols, info.direction);
-        let unwanted = flow.ended || skipped || !wanted(&flow.follower);
+        let unwanted = flow.ended || !wanted(&flow.follower);
         if let (Some((None, payload, _)), false) = (segment, unwanted) {
             let out = &mut |m: Message<'_>| out(Out::Message(connection, m));
             let path = StreamStack::connection(id.0);
@@ -509,24 +484,18 @@ impl Tracker {
             }
         }
         let Some(reason) = reason else {
-            return done;
+            return;
         };
         let linger = self.limits.linger;
         let mut flow = self.table.remove(&id).expect("still there");
-        self.flush(&id, &mut flow, out);
+        self.flush(asks, &id, &mut flow, out);
         flow.ended = true;
         // Remembered a little longer, for its last packets.
         flow.idle = linger;
         self.count(reason);
-        out(end_of(&id, &flow, reason, &self.asks));
+        out(end_of(&id, &flow, reason, asks));
         self.table.insert(id, flow);
         self.queue(id);
-        done
-    }
-
-    /// Where callbacks say which connections they are done with.
-    pub fn asks(&self) -> &Asks {
-        &self.asks
     }
 
     /// Remembers, for events without a packet, which nodes of graph taps took the layer
@@ -537,13 +506,9 @@ impl Tracker {
         }
     }
 
-    pub fn get<'a>(&'a self, key: &'a Id) -> Option<Connection<'a>> {
+    pub fn get<'a>(&'a self, asks: &'a Asks, key: &'a Id) -> Option<Connection<'a>> {
         let facts = &self.table.get(key)?.facts;
-        Some(Connection {
-            key,
-            facts,
-            asks: &self.asks,
-        })
+        Some(Connection { key, facts, asks })
     }
 
     /// How many streams each stream protocol gave up on, by its place in the list.
@@ -551,47 +516,8 @@ impl Tracker {
         &self.room.errors
     }
 
-    /// Notes that these taps are done with a connection. Once all that saw it
-    /// are, stops following it, and frees what its streams hold.
-    #[cold]
-    pub fn skip(&mut self, id: &Id, taps: u64) {
-        let Some(flow) = self.table.get_mut(id).filter(|flow| !flow.skipped) else {
-            return;
-        };
-        flow.facts.done |= taps;
-        if flow.facts.seen & !flow.facts.done != 0 {
-            // Streams that only these taps still wanted are not wanted any more.
-            self.stats.streams_skipped += release_streams(flow, &self.protocols, &mut self.room);
-            return;
-        }
-        flow.skipped = true;
-        flow.follower.finish(&mut self.room);
-        self.stats.skipped += 1;
-        if let Some(mut streams) = flow.streams.take() {
-            for stream in streams.iter_mut() {
-                stream.release(&mut self.buffers);
-            }
-        }
-    }
-
-    /// Notes that these taps are done with a stream in a connection, as
-    /// [`StreamStack::stream_entries`](crate::stream_stack::StreamStack::stream_entries) names it. Once all that follow the
-    /// connection are, stops following the stream.
-    #[cold]
-    pub fn skip_stream(&mut self, id: &Id, stream: Box<[StackEntry]>, taps: u64) {
-        let Some(flow) = self.table.get_mut(id).filter(|flow| !flow.skipped) else {
-            return;
-        };
-        let streams = flow.facts.streams.get_or_insert_with(Box::default);
-        match streams.iter_mut().find(|(known, _)| *known == stream) {
-            Some((_, known)) => *known |= taps,
-            None => streams.push((stream, taps)),
-        }
-        self.stats.streams_skipped += release_streams(flow, &self.protocols, &mut self.room);
-    }
-
     /// Ends connections that were silent too long.
-    pub fn expire(&mut self, now: Timestamp, out: &mut impl FnMut(Out<'_>)) {
+    pub fn expire(&mut self, asks: &Asks, now: Timestamp, out: &mut impl FnMut(Out<'_>)) {
         let now = self.now.map_or(now, |seen| seen.max(now));
         self.now = Some(now);
         if now.as_nanos() < self.next_check {
@@ -618,7 +544,7 @@ impl Tracker {
                 if now.as_nanos().saturating_sub(last.as_nanos()) > idle {
                     self.queues[queue].1.pop_front();
                     if let Some(flow) = self.remove(&id) {
-                        self.end(&id, flow, EndReason::Timeout, out);
+                        self.end(asks, &id, flow, EndReason::Timeout, out);
                     }
                 } else if flow.queued_at != flow.facts.last_seen {
                     // Active since it was queued: to the back, in order again.
@@ -632,34 +558,41 @@ impl Tracker {
     }
 
     /// Reports every open connection as unfinished, and forgets them all.
-    pub fn finish(&mut self, out: &mut impl FnMut(Out<'_>)) {
+    pub fn finish(&mut self, asks: &Asks, out: &mut impl FnMut(Out<'_>)) {
         let mut all: Vec<_> = self.table.drain().collect();
         all.sort_by_key(|(_, flow)| flow.facts.id);
         for (id, flow) in all {
-            self.end(&id, flow, EndReason::Unfinished, out);
+            self.end(asks, &id, flow, EndReason::Unfinished, out);
         }
         self.queues.clear();
     }
 
     /// Ends a connection taken out of the table: passes on what its streams
     /// still hold, then reports its end, unless that was done already.
-    fn end(&mut self, id: &Id, mut flow: Flow, reason: EndReason, out: &mut impl FnMut(Out<'_>)) {
+    fn end(
+        &mut self,
+        asks: &Asks,
+        id: &Id,
+        mut flow: Flow,
+        reason: EndReason,
+        out: &mut impl FnMut(Out<'_>),
+    ) {
         if flow.ended {
             self.release(&mut flow);
             return;
         }
-        self.flush(id, &mut flow, out);
+        self.flush(asks, id, &mut flow, out);
         self.count(reason);
-        out(end_of(id, &flow, reason, &self.asks));
+        out(end_of(id, &flow, reason, asks));
     }
 
     /// Passes on what a connection's streams still hold, with gaps for the
     /// holes, and gives their memory back.
-    fn flush(&mut self, id: &Id, flow: &mut Flow, out: &mut impl FnMut(Out<'_>)) {
+    fn flush(&mut self, asks: &Asks, id: &Id, flow: &mut Flow, out: &mut impl FnMut(Out<'_>)) {
         let connection = Connection {
             key: id,
             facts: &flow.facts,
-            asks: &self.asks,
+            asks,
         };
         if let Some(streams) = &mut flow.streams {
             for (stream, direction) in streams
@@ -689,10 +622,9 @@ impl Tracker {
         }
     }
 
-    fn start(&mut self, id: Id, seen: &Seen) {
+    fn start(&mut self, id: Id, seen: &Seen, ids: &mut Ids) {
         self.serial += 1;
-        let connection = ConnectionId(self.next_id);
-        self.next_id += self.id_step;
+        let connection = ids.take();
         self.stats.started += 1;
         self.stats.open += 1;
         // An acceptance seen first means the opening was missed: the other side
@@ -714,14 +646,11 @@ impl Tracker {
                     packets: [0; 2],
                     bytes: [0; 2],
                     seen: 0,
-                    done: 0,
-                    streams: None,
                     nodes: None,
                 },
                 serial: self.serial,
                 queued_at: None,
                 closed: [false; 2],
-                skipped: false,
                 ended: false,
                 idle,
                 streams: None,
@@ -761,7 +690,7 @@ impl Tracker {
     }
 
     /// Makes room by ending the connection that was queued longest ago.
-    fn evict_oldest(&mut self, out: &mut impl FnMut(Out<'_>)) {
+    fn evict_oldest(&mut self, asks: &Asks, out: &mut impl FnMut(Out<'_>)) {
         let mut oldest: Option<(u64, usize)> = None;
         for (q, (_, queue)) in self.queues.iter_mut().enumerate() {
             while let Some(&(id, serial)) = queue.front() {
@@ -779,7 +708,7 @@ impl Tracker {
         };
         let (id, _) = self.queues[q].1.pop_front().expect("found above");
         if let Some(flow) = self.remove(&id) {
-            self.end(&id, flow, EndReason::Evicted, out);
+            self.end(asks, &id, flow, EndReason::Evicted, out);
         }
     }
 
@@ -801,16 +730,68 @@ impl Tracker {
     }
 }
 
-/// Stops following the streams of a connection that no tap that follows it wants.
-/// Returns how many were still followed.
-fn release_streams(flow: &mut Flow, protocols: &Protocols, room: &mut Room) -> u64 {
-    let following = flow.facts.seen & !flow.facts.done;
-    let Some(streams) = &flow.facts.streams else {
-        return 0;
-    };
-    let unwanted = streams.iter().filter(|(_, taps)| following & !taps == 0);
-    let released = unwanted.filter(|(stream, _)| flow.follower.release(protocols, stream, room));
-    released.count() as u64
+/// The flow tables of a worker, and what they share.
+#[derive(Debug)]
+pub(crate) struct Flows {
+    pub tables: Vec<FlowTable>,
+    /// The taps of each table, a bit each.
+    taps: Box<[u64]>,
+    /// Where callbacks say which connections they are done with, in any table.
+    pub asks: Asks,
+    pub ids: Ids,
+}
+
+impl Flows {
+    pub fn new(tables: Vec<FlowTable>, taps: Box<[u64]>, ids: Ids) -> Self {
+        Self {
+            tables,
+            taps,
+            asks: Asks::default(),
+            ids,
+        }
+    }
+
+    /// The table of the tap with this bit.
+    pub fn table_of(&self, bit: u64) -> usize {
+        self.taps
+            .iter()
+            .position(|taps| taps & bit != 0)
+            .unwrap_or(0)
+    }
+
+    /// The taps of a table.
+    pub fn taps(&self, table: usize) -> u64 {
+        self.taps[table]
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.tables.iter().all(FlowTable::is_idle)
+    }
+
+    pub fn stats(&self) -> ConnectionStats {
+        let mut stats = ConnectionStats::default();
+        for table in &self.tables {
+            stats.add(&table.stats());
+        }
+        stats
+    }
+
+    /// How many streams each stream protocol gave up on, by its place in the list.
+    pub fn stream_errors(&self) -> Vec<u64> {
+        let mut errors: Vec<u64> = Vec::new();
+        for table in &self.tables {
+            let theirs = table.stream_errors();
+            if errors.len() < theirs.len() {
+                errors.resize(theirs.len(), 0);
+            }
+            errors.iter_mut().zip(theirs).for_each(|(a, b)| *a += b);
+        }
+        errors
+    }
+
+    pub fn get<'a>(&'a self, table: usize, key: &'a Id) -> Option<Connection<'a>> {
+        self.tables.get(table)?.get(&self.asks, key)
+    }
 }
 
 /// Counts a packet in its connection. Returns what to report, and a reason to

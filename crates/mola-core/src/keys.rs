@@ -103,18 +103,14 @@ impl<'a> Key<'a> {
 /// layer of a stream, the protocols of the streams on the connection up to it, with the
 /// numbers of their streams, such as `tls > http2 > http2[3]`.
 ///
-/// There are two kinds, which can be dropped with [`Notice::drop`](crate::Notice::drop):
+/// There are two kinds:
 ///
 /// - Of a layer of the [stack](crate::Stack), from [`PacketLayer::key`](crate::PacketLayer::key)
 ///   or [`StreamLayer::key`](crate::StreamLayer::key): the protocols of the layers up
-///   to it, and their keys. A rule made of it for a packet layer is checked at the layer
-///   in the same place of later packets, with the same protocols before it. One for a
-///   layer of a stream skips each stream of the same key, on any connection, at its next
-///   event.
-/// - Of a label of the calling tap's filter, from
-///   [`Notice::key_at`](crate::Notice::key_at): the layers on the way of the filter to the
-///   labelled node. A rule made of it is checked where later packets reach that node,
-///   whatever way they took.
+///   to it, and their keys.
+/// - Of a label of the calling tap's graph, from
+///   [`Notice::key_at`](crate::Notice::key_at): the layers on the way of the graph to the
+///   labelled node.
 ///
 /// Both directions of a flow have equal keys: keys that swap places in replies, such as
 /// source and destination addresses, are kept in one order.
@@ -167,29 +163,6 @@ pub(crate) enum KeyOrigin {
 pub(crate) enum LeftOut {
     Label(&'static str),
     Protocol(ProtocolId),
-}
-
-/// What a key of a label leaves out, in order, and whether it is for one direction: the
-/// rules of a label are looked up by it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct Shape {
-    pub left_out: Box<[LeftOut]>,
-    pub one_way: bool,
-}
-
-impl Shape {
-    /// A full key made the same shape.
-    pub fn apply(&self, key: &FlowKey) -> FlowKey {
-        let mut key = self
-            .left_out
-            .iter()
-            .fold(key.clone(), |key, out| match *out {
-                LeftOut::Label(label) => key.without_label(label),
-                LeftOut::Protocol(protocol) => key.without_protocol(protocol),
-            });
-        key.one_way |= self.one_way;
-        key
-    }
 }
 
 /// A layer of a flow key.
@@ -400,40 +373,8 @@ impl FlowKey {
         key
     }
 
-    /// What a key of a label leaves out, to check that the filter has those labels.
-    pub(crate) fn left_out(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.left_out.iter().filter_map(|out| match out {
-            LeftOut::Label(label) => Some(*label),
-            LeftOut::Protocol(_) => None,
-        })
-    }
-
-    pub(crate) fn origin(&self) -> Option<KeyOrigin> {
-        self.origin
-    }
-
     pub(crate) fn made_of(&mut self, origin: KeyOrigin) {
         self.origin = Some(origin);
-    }
-
-    /// For a key of layers: the protocol of each layer, or `None` where it was left out.
-    pub(crate) fn protocols(&self) -> Box<[Option<ProtocolId>]> {
-        let protocols = self.layers.iter().map(|layer| match layer.removed {
-            true => None,
-            false => layer.protocol,
-        });
-        protocols.collect()
-    }
-
-    /// The same key, with the layers left out where `protocols` has `None`, as a rule
-    /// at those layers has it.
-    pub(crate) fn shaped_as(&self, protocols: &[Option<ProtocolId>], one_way: bool) -> Self {
-        let mut key = self.rebuilt(|index, _| match protocols.get(index) {
-            Some(None) => Change::Remove,
-            _ => Change::Keep,
-        });
-        key.one_way = one_way;
-        key
     }
 
     /// The same key without this layer of the stack: any keys there, for a packet layer;
@@ -453,7 +394,7 @@ impl FlowKey {
     /// let StackLayer::Packet(layer) = stack.find_protocol(udp)? else {
     ///     return None;
     /// };
-    /// layer.drop_key(layer.key().without_layer(&outer));
+    /// println!("{:?}", layer.key().without_layer(&outer));
     /// # Some(())
     /// # }
     /// ```
@@ -529,35 +470,10 @@ impl FlowKey {
         self
     }
 
-    /// Its layers of streams.
-    pub(crate) fn streams(&self) -> &[StreamStep] {
-        &self.streams
-    }
-
     /// The same, with these layers of streams.
     pub(crate) fn with_streams(mut self, streams: Vec<StreamStep>) -> Self {
         self.streams = streams;
         self
-    }
-
-    /// Its packet layers alone, for both directions.
-    pub(crate) fn packet_part(&self) -> Self {
-        let mut key = self.clone();
-        key.streams.clear();
-        key.one_way = false;
-        key
-    }
-
-    /// How many layers it was made of, including those left out.
-    pub(crate) fn len(&self) -> usize {
-        self.layers.len()
-    }
-
-    pub(crate) fn shape(&self) -> Shape {
-        Shape {
-            left_out: self.left_out.clone().into(),
-            one_way: self.one_way,
-        }
     }
 
     /// For each layer that has keys, whether its pairs were the other way around.
@@ -731,15 +647,7 @@ pub(crate) enum StreamPick {
     Inside,
 }
 
-impl StreamPick {
-    /// The same kind, without the number.
-    pub fn kind(self) -> Self {
-        match self {
-            Self::Is(_) => Self::Is(None),
-            other => other,
-        }
-    }
-}
+impl StreamPick {}
 
 #[cfg(test)]
 mod tests {

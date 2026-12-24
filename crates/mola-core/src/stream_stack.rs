@@ -121,22 +121,6 @@ impl<'a> StreamStack<'a> {
     pub(crate) fn stream(&self) -> Option<u64> {
         self.backwards().find_map(|entry| entry.stream)
     }
-
-    /// What names the innermost numbered stream within the connection: the entries
-    /// after the connection's own, up to that stream's.
-    pub(crate) fn stream_entries(&self) -> Option<Box<[StackEntry]>> {
-        let mut entries: Vec<_> = self.iter().skip(1).collect();
-        let last = entries.iter().rposition(|entry| entry.stream.is_some())?;
-        entries.truncate(last + 1);
-        Some(entries.into())
-    }
-
-    /// Whether this is within the stream that these [entries](Self::stream_entries)
-    /// name, or is that stream.
-    pub(crate) fn is_within(&self, entries: &[StackEntry]) -> bool {
-        let mut own = self.iter().skip(1);
-        entries.iter().all(|entry| own.next() == Some(*entry))
-    }
 }
 
 impl fmt::Display for StackEntry {

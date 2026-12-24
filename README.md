@@ -115,12 +115,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Only TLS client hellos are asked for, so the engine reassembles TCP streams only as far as
 the hellos need, and parses nothing else.
 
-### Graphs, labels and dropping flows
+### Graphs, labels and flows
 
 A tap's graph names the layers it wants; packets that leave it cause that tap nothing.
 Each node is a dissector, such as `Tcp::new()`, or a protocol by its id, parsed by the
 registered dissector. A label names a node, so that callbacks can ask for
-its layer, its values, or the key of the flow up to there, and drop that flow:
+its layer, its values, or the key of the flow up to there:
 
 ```rust
 use std::collections::HashMap;
@@ -143,12 +143,7 @@ let flows = Tap::new(HashMap::new())
     })
     .on(PACKET, |seen: &mut HashMap<FlowKey, u64>, packet| {
         let Some(key) = packet.key_at("inner") else { return };
-        let count = seen.entry(key).or_default();
-        *count += 1;
-        // The first ten packets of each inner flow are enough.
-        if *count == 10 {
-            packet.drop_at("inner");
-        }
+        *seen.entry(key).or_default() += 1;
     });
 let (builder, flows) = Mola::new(registry()).tap(flows);
 let mut mola = builder.build()?;
@@ -202,7 +197,7 @@ cargo run --release --example server_names -- capture.pcap [workers]
 | `server_names` | The server names that TLS clients ask for, on any TCP port, and the version the server chose. |
 | `taps` | Two analyses of one capture, each a tap with its own state and graph. |
 | `tunnels` | The hosts that talk through VXLAN tunnels, and the tunnel ends that carry them, with labels. |
-| `flows` | Each layer of a request's stack and its flow key, through tunnels and HTTP/2 inside a CONNECT, and dropping the flow at any one of them. |
+| `flows` | Each layer of a request's stack and its flow key, through tunnels and HTTP/2 inside a CONNECT. |
 | `dns_answers` | DNS responses matched to their queries, over UDP and TCP, with how long each took. |
 | `ca_classifier` | Which certificate authority each TLS server uses. |
 | `packet_tree` | Every layer and field of each packet, and the bytes each came from. |
@@ -240,7 +235,7 @@ It prints one line per packet, with each layer and the fields that identify its 
 | Writing captures | Of the packets that a graph keeps. | Planned |
 | Fuzzing support | Fuzz targets for every dissector. Already there: panics are caught and counted, and hostile traffic is tested. | Planned |
 | More capture sources | libpcap, for macOS, the BSDs, and Windows through Npcap; `AF_XDP` and NFLOG on Linux; DPDK for the highest rates; and remote sources: mirrored cloud traffic over VXLAN, ERSPAN, and remote pcap. Already there: files, packets in memory, and `AF_PACKET` on Linux. | Partial |
-| Filtering in the kernel | Classic BPF compiled from the taps' graphs, so that live capture copies only what some tap may want; then, with `AF_XDP`, eBPF that spreads packets over the workers' queues by the distribution keys, and drops the flows that every tap dropped. | Planned |
+| Filtering in the kernel | Classic BPF compiled from the taps' graphs, so that live capture copies only what some tap may want; then, with `AF_XDP`, eBPF that spreads packets over the workers' queues by the distribution keys. | Planned |
 
 ## Building
 

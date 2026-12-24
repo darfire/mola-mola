@@ -75,10 +75,6 @@ fn harvester(workers: usize) -> Result<(Parallel, TapHandle<Found>), BuildError>
             if let Some(name) = name {
                 *found.names.entry((name, version)).or_default() += 1;
             }
-            // Nothing else about this connection matters.
-            if let Some(connection) = hello.connection() {
-                connection.skip();
-            }
         })
         // For those that the server never accepted.
         .on(CONNECTION_END, |found, end| {

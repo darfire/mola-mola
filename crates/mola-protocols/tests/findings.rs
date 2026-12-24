@@ -147,19 +147,8 @@ fn one_finding_alone_is_enough_to_follow_streams() {
 }
 
 #[test]
-fn findings_can_skip_the_connection_and_workers_agree() {
+fn workers_agree_on_findings() {
     let datas = conversation();
-    let mut mola = everything()
-        .on(tcp::STREAM_RETRANSMISSION, |_, e| {
-            if let Some(connection) = e.connection() {
-                connection.skip();
-            }
-        })
-        .build()
-        .unwrap();
-    packets(&datas).iter().for_each(|p| mola.process(p));
-    assert_eq!(mola.finish(), ["4 10.0.0.1:40000: 5 again at 0"]);
-
     let workers = everything().parallel(3, distribution_keys()).unwrap();
     let logs = workers
         .run(&mut MemoryCapture::new(packets(&datas)))

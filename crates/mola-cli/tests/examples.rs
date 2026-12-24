@@ -387,49 +387,4 @@ fn flows_through_every_layer() {
         .map(|line| line.split_whitespace().next().unwrap())
         .collect();
     assert_eq!(streams, ["1,3", "1,3,5", "1", "1"]);
-    // At the CONNECT, or at /in-1 for the inner layers. A packet layer takes what came
-    // in the same packet too.
-    for (layer, seen) in [
-        ("ethernet", &["b.example:443"][..]),
-        // Not the other VLAN.
-        ("vlan", &["b.example:443", "/vlan-20"]),
-        // The VLAN 20 copy is in the same tunnel, but its key differs before.
-        ("ipv6:2", &["b.example:443", "/vlan-20"]),
-        ("tcp", &["b.example:443", "/port-40001", "/vlan-20"]),
-        ("http2", &["b.example:443", "/port-40001", "/vlan-20"]),
-        // The CONNECT's stream, with all inside it.
-        (
-            "http2[]",
-            &[
-                "b.example:443",
-                "/out-3",
-                "/out-5",
-                "/port-40001",
-                "/vlan-20",
-            ],
-        ),
-        // The inner HTTP/2, after its first request.
-        (
-            "http2:2",
-            &[
-                "b.example:443",
-                "/out-3",
-                "/in-1",
-                "/out-5",
-                "/port-40001",
-                "/vlan-20",
-            ],
-        ),
-        // The stream of /in-1, which was already seen.
-        ("http2[]:2", &[&requests[..], &others].concat()),
-    ] {
-        let output = flows(&[layer]);
-        assert_eq!(targets(&output), seen, "{layer}");
-        assert!(
-            output.contains(&format!("dropped at {layer} (true)")),
-            "{output}"
-        );
-    }
-    // Not in the stack: nothing is dropped.
-    assert_eq!(targets(&flows(&["dns"])), targets(&all));
 }

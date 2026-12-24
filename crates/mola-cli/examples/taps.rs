@@ -67,10 +67,6 @@ fn tls_names() -> Tap<Names, PerWorker> {
             let name = hello.value(tls::SERVER_NAME).map(|name| name.to_string());
             let name = name.map_or_else(|| "(no name)".to_owned(), |name| clean(&name));
             *names.entry(name).or_default() += 1;
-            // Nothing else about this connection matters to this tap.
-            if let Some(connection) = hello.connection() {
-                connection.skip();
-            }
         })
 }
 

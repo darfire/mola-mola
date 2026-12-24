@@ -5,13 +5,11 @@
 //! layers, and an [`OnStreamData`] if it provides streams.
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ops::{Deref, Range};
 
 use crate::connection::{Connection, Link, Stream};
-use crate::connections::Id;
 
-use crate::drops::Rule;
 use crate::keys::Key;
 use crate::mola::{Marks, Nodes, Steps};
 use crate::panics;
@@ -19,8 +17,8 @@ use crate::stack::Stack;
 use crate::stream_stack::StreamStack;
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, FieldId, FlowKey, Layer, Origin,
-    PacketEvent, Panicked, ProtocolId, ReadAs, StackEntry, StreamConflict, StreamData, StreamEnd,
-    StreamGap, StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
+    PacketEvent, Panicked, ProtocolId, ReadAs, StreamConflict, StreamData, StreamEnd, StreamGap,
+    StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
 };
 
 /// Something that happened, and where.
@@ -103,73 +101,6 @@ impl<'a, T> Notice<'a, T> {
     /// ```
     pub fn key_at(&self, label: &str) -> Option<FlowKey> {
         self.marks.key(self.bit(), label)
-    }
-
-    /// The calling tap is done with this flow, as far as the layer with this label: it
-    /// gets no more packets with the same [key](Self::key_at) there, nor their events,
-    /// from the next packet on, until the flow is idle for a while; see
-    /// [`ConnectionLimits::drop_idle`](crate::ConnectionLimits::drop_idle). Other taps
-    /// still get them. If that layer is the event's connection's or one below it, the
-    /// connection is [skipped](crate::Connection::skip) too.
-    ///
-    /// The label can also be of a stream node, such as HTTP/2 after TLS: then the stream
-    /// of the event's [stack](Self::stack) that the node took is
-    /// [skipped](crate::Stream::skip), with what is inside it.
-    ///
-    /// Returns false if the label names no layer of this packet, nor a stream of the
-    /// event.
-    ///
-    /// ```
-    /// # use mola_core::*;
-    /// # fn example(registry: Registry, graph: Graph, request: EventId) -> Tap<u64> {
-    /// // Ten events in all; after that, each inner flow is dropped as it comes.
-    /// Tap::new(0).graph(|g| g.include(graph)).on(request, |count: &mut u64, event| {
-    ///     *count += 1;
-    ///     if *count >= 10 {
-    ///         event.drop_at("inner");
-    ///     }
-    /// })
-    /// # }
-    /// ```
-    pub fn drop_at(&self, label: &str) -> bool {
-        let Some(asks) = self.asks() else {
-            return false;
-        };
-        let connection = self.connection();
-        self.marks.drop_at(asks, label, (connection, self.path))
-    }
-
-    /// The calling tap is done with the flow of this key, as [`drop_at`](Self::drop_at)
-    /// with the key's label, or [`PacketLayer::drop`](crate::PacketLayer::drop) at the
-    /// key's layer, but the key can leave out layers, so that it drops more than this
-    /// flow, or be [one way](FlowKey::one_way), so that it drops this direction alone; a
-    /// one-way drop does not skip the connection.
-    ///
-    /// The key is from [`key_at`](Self::key_at) or
-    /// [`PacketLayer::key`](crate::PacketLayer::key) for the same tap, of this packet or
-    /// an earlier one. Returns false if it is not, or if a key of a label leaves out a
-    /// label that the tap's filter does not have.
-    ///
-    /// Rules are kept by each worker of a [parallel](crate::Parallel) run: they drop
-    /// what the worker that made them gets.
-    ///
-    /// ```
-    /// # use mola_core::*;
-    /// # fn example(notice: &Notice<'_, ()>) -> Option<()> {
-    /// // Through any tunnel, IPv4 or IPv6.
-    /// let key = notice.key_at("inner")?.without_label("outer4").without_label("outer6");
-    /// notice.drop(key);
-    /// # Some(())
-    /// # }
-    /// ```
-    pub fn drop(&self, key: FlowKey) -> bool {
-        if matches!(key.origin(), Some(crate::keys::KeyOrigin::Layers(_))) {
-            return self.stack().drop_key(key);
-        }
-        let Some(asks) = self.asks() else {
-            return false;
-        };
-        self.marks.drop(asks, key, self.connection())
     }
 
     /// The connection that this is about, or that carries it: both sides' addresses
@@ -339,107 +270,19 @@ impl<'a> Deref for ProtocolEvent<'a> {
 type Function<S, E> =
     dyn for<'a, 'b> Fn(&'b mut S, &'b mut <E as EventType>::Data<'a>) + Send + Sync;
 
-/// Which taps are done with which connections, as callbacks say.
+/// Which tap's callback runs, for what it asks about its own graph.
 #[derive(Debug)]
 pub struct Asks {
     /// The bit of the tap whose callback runs now: the application's own,
     /// unless a callback of another tap runs.
     pub(crate) current: Cell<u64>,
-    /// Connections, or streams in them, that taps are done with, since the engine
-    /// last looked.
-    skips: RefCell<Vec<Asked>>,
-    /// Flows that taps dropped, since the engine last looked.
-    drops: RefCell<Vec<(u64, Rule)>>,
-    /// Whether either has any, which is checked after every callback.
-    any: Cell<bool>,
-}
-
-/// A connection, or a stream in it, that a tap is done with.
-#[derive(Debug)]
-pub(crate) struct Asked {
-    pub key: Id,
-    /// The stream, as [`StreamStack::stream_entries`] names it; none for the whole connection.
-    pub stream: Option<Box<[StackEntry]>>,
-    /// The tap's bit.
-    pub bit: u64,
 }
 
 impl Default for Asks {
     fn default() -> Self {
         Self {
             current: Cell::new(bit(None)),
-            skips: RefCell::new(Vec::new()),
-            drops: RefCell::new(Vec::new()),
-            any: Cell::new(false),
         }
-    }
-}
-
-impl Asks {
-    /// The tap of the callback that runs now is done with this connection, or with
-    /// this stream in it.
-    pub(crate) fn skip(&self, key: Id, stream: Option<Box<[StackEntry]>>) {
-        self.skip_for(self.current.get(), key, stream);
-    }
-
-    /// The same for the tap with this bit.
-    pub(crate) fn skip_for(&self, bit: u64, key: Id, stream: Option<Box<[StackEntry]>>) {
-        self.skips.borrow_mut().push(Asked { key, stream, bit });
-        self.any.set(true);
-    }
-
-    /// The tap of the callback that runs now drops this flow.
-    pub(crate) fn drop_flow(&self, rule: (u64, Rule)) {
-        self.drops.borrow_mut().push(rule);
-        self.any.set(true);
-    }
-
-    /// Whether any tap said so, since the last time they were taken.
-    pub(crate) fn any(&self) -> bool {
-        self.any.get()
-    }
-
-    /// The flows that taps dropped, and forgets them.
-    /// The rules in streams that taps made since, leaving the others.
-    pub(crate) fn take_stream_drops(&self) -> Vec<(u64, Rule)> {
-        let mut drops = self.drops.borrow_mut();
-        if drops.is_empty() {
-            return Vec::new();
-        }
-        let (streams, others) = drops
-            .drain(..)
-            .partition(|(_, rule)| matches!(rule.at, crate::drops::At::Streams(..)));
-        *drops = others;
-        streams
-    }
-
-    pub(crate) fn take_drops(&self) -> Vec<(u64, Rule)> {
-        self.any.set(!self.skips.borrow().is_empty());
-        self.drops.take()
-    }
-
-    /// The taps that are done with this connection, since the last time they
-    /// were taken.
-    pub(crate) fn of(&self, key: &Id) -> u64 {
-        let skips = self.skips.borrow();
-        let ours = skips.iter().filter(|a| a.key == *key && a.stream.is_none());
-        ours.fold(0, |bits, asked| bits | asked.bit)
-    }
-
-    /// The taps that are done with a stream that `path` is within, since the last
-    /// time they were taken.
-    pub(crate) fn of_stream(&self, key: &Id, path: StreamStack<'_>) -> u64 {
-        let skips = self.skips.borrow();
-        let ours = skips
-            .iter()
-            .filter(|a| a.key == *key && a.stream.as_ref().is_some_and(|s| path.is_within(s)));
-        ours.fold(0, |bits, asked| bits | asked.bit)
-    }
-
-    /// The connections and streams that taps are done with, and forgets them.
-    pub(crate) fn take(&self) -> Vec<Asked> {
-        self.any.set(!self.drops.borrow().is_empty());
-        self.skips.take()
     }
 }
 
@@ -617,8 +460,8 @@ impl<S, E: EventType> Callback<S, E> {
         match &self.function {
             Of::Main(function) => function(&mut states.main, data),
             Of::Tap(function) => {
-                // Only events with a connection can skip it, so the others pay
-                // nothing.
+                // Only events with a connection or labels ask who runs, so the others
+                // pay nothing.
                 if let Some(asks) = data.asks() {
                     asks.current.set(self.bit);
                 }

@@ -314,21 +314,16 @@ fn packet_layers_have_the_labels_of_the_filter() {
                     let key = layer.key();
                     log.push(format!("{} {:?} {key:?}", layer.protocol, layer.label()));
                 }
-                // Done with this flow up to TCP: no more of it, from the next packet on.
-                let tcp = stack.packet().find(|layer| layer.is_connection()).unwrap();
-                log.push(format!("dropped {}", tcp.drop()));
             }),
     )
     .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
-    assert_eq!(
-        mola.finish(),
-        [
-            "ipv4 Some(\"ip\") [ipv4 src=10.0.0.1 dst=10.0.0.2]",
-            "tcp Some(\"tcp\") [ipv4 src=10.0.0.1 dst=10.0.0.2, tcp src_port=40000 dst_port=80]",
-            "dropped true"
-        ]
-    );
+    // Both requests, each with the layers of its packet.
+    let layers = [
+        "ipv4 Some(\"ip\") [ipv4 src=10.0.0.1 dst=10.0.0.2]",
+        "tcp Some(\"tcp\") [ipv4 src=10.0.0.1 dst=10.0.0.2, tcp src_port=40000 dst_port=80]",
+    ];
+    assert_eq!(mola.finish(), layers.repeat(2));
 }
 
 const C: [u8; 4] = [10, 0, 0, 3];
@@ -355,71 +350,10 @@ fn queries() -> Vec<Vec<u8>> {
 
 type Seen = (Vec<String>, Option<FlowKey>);
 
-/// The numbers of the packets whose query the tap saw, when `first` is called at the first.
-fn seen_when(
-    first: impl Fn(&mut Seen, &Notice<'_, ProtocolEvent<'_>>) + Send + Sync + 'static,
-) -> Vec<String> {
-    let datas = queries();
-    let mut mola = one(
-        Mola::new(mola_protocols::registry()),
-        Tap::new((Vec::new(), None)).on(dns::QUERY, move |seen: &mut Seen, e| {
-            seen.0.push(e.packet.to_string());
-            if e.packet == 1 {
-                first(seen, e);
-            }
-        }),
-    )
-    .unwrap();
-    let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
-    mola.finish().0
-}
-
 /// The layer of this protocol in the event's stack.
 fn layer<'a>(e: &Notice<'a, ProtocolEvent<'a>>, protocol: ProtocolId) -> PacketLayer<'a> {
     let found = e.stack().find_protocol(protocol).unwrap();
     found.as_packet().unwrap().clone()
-}
-
-#[test]
-fn any_layer_drops_its_flow_without_a_filter() {
-    // Both directions of A:5000 to B:53.
-    let seen = seen_when(|_, e| assert!(layer(e, udp::UDP).drop()));
-    assert_eq!(seen, ["1", "3", "5"]);
-    // Every port between A and B.
-    let seen = seen_when(|_, e| assert!(layer(e, ipv4::IPV4).drop()));
-    assert_eq!(seen, ["1", "5"]);
-}
-
-#[test]
-fn keys_can_leave_layers_out() {
-    let seen = seen_when(|_, e| {
-        let udp = layer(e, udp::UDP);
-        let key = udp.key().without_protocol(udp::UDP);
-        assert_eq!(format!("{key:?}"), "[ipv4 src=10.0.0.1 dst=10.0.0.2, any]");
-        assert!(udp.drop_key(key));
-    });
-    assert_eq!(seen, ["1", "5"]);
-    // Whatever the addresses: ports 5000 and 53, also from C.
-    let seen = seen_when(|_, e| {
-        let udp = layer(e, udp::UDP);
-        assert!(udp.drop_key(udp.key().without_protocol(ipv4::IPV4)));
-    });
-    assert_eq!(seen, ["1", "3"]);
-}
-
-#[test]
-fn one_way_keys_drop_one_direction() {
-    let seen = seen_when(|_, e| {
-        let udp = layer(e, udp::UDP);
-        assert!(udp.drop_key(udp.key().one_way()));
-    });
-    assert_eq!(seen, ["1", "3", "4", "5"]);
-    // The replies alone.
-    let seen = seen_when(|_, e| {
-        let udp = layer(e, udp::UDP);
-        assert!(udp.drop_key(udp.key().one_way().revert()));
-    });
-    assert_eq!(seen, ["1", "2", "3", "5"]);
 }
 
 #[test]
@@ -456,21 +390,6 @@ fn layers_of_keys_can_be_replaced() {
             "5 ports false addresses true",
         ]
     );
-}
-
-#[test]
-fn a_key_drops_only_at_its_own_layer() {
-    let seen = seen_when(|_, e| {
-        let (ip, udp) = (layer(e, ipv4::IPV4), layer(e, udp::UDP));
-        assert!(!ip.drop_key(udp.key()));
-        assert!(!udp.drop_key(ip.key()));
-        // Other methods that name no layer change nothing.
-        let key = udp.key();
-        assert_eq!(key.without_protocol(tcp::TCP), key);
-        assert_eq!(key.without_label("nowhere"), key);
-        assert_eq!(key.replace_at_protocol(tcp::TCP, &ip.key()), key);
-    });
-    assert_eq!(seen, ["1", "2", "3", "4", "5"]);
 }
 
 #[test]
@@ -540,7 +459,6 @@ fn layers_of_keys_are_named_by_the_stack() {
                 // By protocol, the innermost goes.
                 let by_protocol = shown(key.without_protocol(ipv4::IPV4));
                 assert_eq!(by_protocol, format!("[{inner}, any, {ports}"));
-                assert!(udp.drop_key(key.without_layer(&outer)));
                 seen.1 = Some(key);
                 return;
             };
@@ -551,5 +469,5 @@ fn layers_of_keys_are_named_by_the_stack() {
     )
     .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
-    assert_eq!(mola.finish().0, ["1", "3", "same false"]);
+    assert_eq!(mola.finish().0, ["1", "2", "same true", "3", "same false"]);
 }

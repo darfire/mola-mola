@@ -1,5 +1,5 @@
-//! Every layer of a request's stack, the key of each, and dropping the flow at any of
-//! them: a walk through a stack such as
+//! Every layer of a request's stack, and the key of each: a walk through a stack such
+//! as
 //!
 //! ```text
 //! ethernet > vlan > ipv6 > udp > vxlan > ethernet > ipv6 > tcp > tls > http2 >
@@ -7,7 +7,7 @@
 //! ```
 //!
 //! ```text
-//! cargo run --release --example flows -- capture.pcap [layer]
+//! cargo run --release --example flows -- capture.pcap
 //! ```
 //!
 //! For the first request it lists the layers of its [stack](mola_core::Stack), each with
@@ -17,12 +17,9 @@
 //! what is above them, as IP and VLAN tags do and Ethernet does not. Then the source address of its
 //! innermost IPv6, and one line for each request.
 //!
-//! With a layer, the first request that has it [drops](mola_core::StackLayer::drop) the
-//! flow at that layer: packet layers by protocol, such as `vlan` (that VLAN, while other
-//! VLANs go on) or `tcp`, those of streams by protocol, such as
-//! `http2`, or as `http2[]` for one of its streams. `:2` names the second of the same
-//! name from the outside, such as `ipv6:2` for the inner IPv6 of a tunnel. The requests
-//! of that flow that come after are not seen.
+//! Layers are named by protocol, such as `vlan` or `http2`, or as `http2[]` for one
+//! of its streams; `:2` names the second of the same name from the outside, such as
+//! `ipv6:2` for the inner IPv6 of a tunnel.
 //!
 //! At the end, the streams of each HTTP/2 connection that carried requests, by the key of
 //! its HTTP/2 layer: a key as an id of a flow for the program's own state.
@@ -42,8 +39,6 @@ use mola_protocols::{http, http2, ipv6, registry};
 
 #[derive(Default)]
 struct Seen {
-    /// The layer to drop at, as named on the command line.
-    drop_at: Option<String>,
     /// What to print, in order.
     lines: Vec<String>,
     /// Whether the layers of a request were listed.
@@ -54,12 +49,11 @@ struct Seen {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let (Some(file), layer, None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: flows <capture> [layer]");
+    let (Some(file), None) = (args.next(), args.next()) else {
+        eprintln!("usage: flows <capture>");
         return ExitCode::from(2);
     };
-    let layer = layer.map(|layer| layer.to_string_lossy().into_owned());
-    match walk(file.as_ref(), layer) {
+    match walk(file.as_ref()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("flows: {error}");
@@ -98,12 +92,8 @@ fn is(named: &str, name: &str) -> bool {
     named == name || name.strip_suffix(":1") == Some(named)
 }
 
-fn walk(file: &Path, drop_at: Option<String>) -> Result<(), Box<dyn Error>> {
-    let start = Seen {
-        drop_at,
-        ..Seen::default()
-    };
-    let tap = Tap::new(start)
+fn walk(file: &Path) -> Result<(), Box<dyn Error>> {
+    let tap = Tap::new(Seen::default())
         .on(http2::STREAM_START, |_: &mut Seen, stream| {
             if http::header(stream, ":method").is_some_and(|method| method == "CONNECT".into()) {
                 stream.read_as(Guess);
@@ -166,17 +156,6 @@ fn walk(file: &Path, drop_at: Option<String>) -> Result<(), Box<dyn Error>> {
                     number,
                 ) {
                     seen.streams.entry(key).or_default().insert(number);
-                }
-            }
-            if let Some(name) = seen.drop_at.clone() {
-                if let Some((named, layer)) = layers.iter().find(|(named, _)| is(named, &name)) {
-                    let key = layer
-                        .key()
-                        .map_or("no key".into(), |key| format!("{key:?}"));
-                    let done = layer.drop();
-                    seen.lines
-                        .push(format!("    dropped at {named} ({done}): {key}"));
-                    seen.drop_at = None;
                 }
             }
         });
