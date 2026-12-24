@@ -7,8 +7,9 @@ use std::net::IpAddr;
 
 use common::*;
 use mola_core::*;
+use mola_protocols::dns::Dns;
 use mola_protocols::dns::{self, Section};
-use mola_protocols::{ipv4, registry, udp};
+use mola_protocols::{ipv4, registry, tcp::Tcp, udp, udp::Udp};
 
 fn name(text: &str) -> Vec<u8> {
     let mut data = Vec::new();
@@ -104,7 +105,12 @@ fn prefixed(message: &[u8]) -> Vec<u8> {
 type Seen = Vec<(&'static str, String)>;
 
 fn analyze(events: &[EventId], packets: &[Vec<u8>]) -> Seen {
-    let mut tap = Tap::<Seen>::new(Vec::new());
+    // DNS over UDP, and over TCP.
+    let mut tap = Tap::<Seen>::new(Vec::new()).graph(|g| {
+        let ip = g.start(ipv4::Ipv4);
+        ip.branch().then(Udp).then(Dns);
+        ip.branch().then(Tcp).then(Dns::over_stream());
+    });
     for event in events {
         tap = tap.on(*event, |seen, event| {
             let mut asked = String::new();

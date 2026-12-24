@@ -5,7 +5,7 @@ use common::one;
 
 use common::*;
 use mola_core::*;
-use mola_protocols::{dhcp, dhcpv6, dns, registry};
+use mola_protocols::{dhcp, dhcpv6, dns, ipv4::Ipv4, registry, udp::Udp};
 
 const CLIENT: [u8; 6] = [2, 0, 0, 0, 0, 7];
 
@@ -58,7 +58,11 @@ fn shown(packet: &[u8], from: &str) -> Vec<String> {
 }
 
 fn kinds(data: &[u8]) -> Vec<&'static str> {
-    let mut tap = Tap::new(Vec::new());
+    let mut tap = Tap::new(Vec::new()).graph(|g| {
+        let udp = g.start(Ipv4).then(Udp);
+        udp.branch().then(dhcp::Dhcp);
+        udp.branch().then(dhcpv6::Dhcpv6);
+    });
     for id in [dhcp::DISCOVER, dhcp::ACK, dhcp::INFORM] {
         tap = tap.on(id, move |seen: &mut Vec<_>, e| {
             assert_eq!(e.value(dhcp::ID), Some(0x1234u32.into()));

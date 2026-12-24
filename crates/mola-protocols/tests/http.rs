@@ -4,7 +4,7 @@ use mola_core::*;
 
 mod common;
 use common::{Pair, one, pair};
-use mola_protocols::{http, registry};
+use mola_protocols::{http, ipv4::Ipv4, registry, tcp::Tcp};
 
 const ACK: u8 = 0x10;
 const FIN: u8 = 0x01;
@@ -91,8 +91,17 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     log.push(format!("{side} {name}{}", values.collect::<String>()));
 }
 
+/// HTTP over TCP.
+fn graph(g: &GraphBuilder<Log>) {
+    g.start(Ipv4).then(Tcp).then(http::Http::new());
+}
+
+fn over_tcp() -> Pair<Log> {
+    pair(registry(), Default::default()).graph(graph)
+}
+
 fn everything() -> Pair<Log> {
-    pair(registry(), Default::default())
+    over_tcp()
         .on(http::REQUEST, log)
         .on(http::RESPONSE, log)
         .on(http::BODY, log)
@@ -266,6 +275,7 @@ fn headers_can_be_looked_up() {
     let mut mola = one(
         Mola::new(registry()),
         Tap::new(Log::new())
+            .graph(graph)
             .on(http::REQUEST, |log: &mut Log, request| {
                 for name in ["host", "X-Long", "x-twice", "none"] {
                     let value = http::header(request, name).map(|value| value.to_string());
@@ -439,15 +449,14 @@ fn only_what_is_wanted() {
         Server(b"HTTP/1.1 201 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
         Server(b"HTTP/1.1 202 OK\r\n\r\n"),
     ];
-    let builder =
-        pair(registry(), Default::default()).on(http::RESPONSE, |log: &mut Log, response| {
-            log.push(response.value(http::STATUS).unwrap().to_string());
-        });
+    let builder = over_tcp().on(http::RESPONSE, |log: &mut Log, response| {
+        log.push(response.value(http::STATUS).unwrap().to_string());
+    });
     let (found, stats) = run_with(builder, &conversation(80, &parts, 1000));
     assert_eq!(found, ["200", "201", "202"]);
     assert_eq!(stats.connections.buffered_bytes, 0);
     // Ends of bodies can be had without the bodies.
-    let builder = pair(registry(), Default::default()).on(http::END, |log: &mut Log, end| {
+    let builder = over_tcp().on(http::END, |log: &mut Log, end| {
         log.push(end.packet.to_string());
     });
     let (found, _) = run_with(builder, &conversation(80, &parts, 1000));

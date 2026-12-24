@@ -4,7 +4,7 @@ use mola_core::*;
 
 mod common;
 use common::{One, one, pair};
-use mola_protocols::{registry, tls};
+use mola_protocols::{ipv4::Ipv4, registry, tcp::Tcp, tls};
 
 const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;
@@ -146,8 +146,17 @@ const ALL: [EventId; 6] = [
 /// Everything but records.
 const MESSAGES: &[EventId] = ALL.split_at(1).1;
 
+/// TLS over TCP.
+fn graph(g: &GraphBuilder<Log>) {
+    g.start(Ipv4).then(Tcp).then(tls::Tls::new());
+}
+
+fn over_tcp() -> Tap<Log> {
+    Tap::new(Log::new()).graph(graph)
+}
+
 fn wanting(events: &[EventId]) -> One<Log> {
-    let start = pair(registry(), Default::default());
+    let start = pair(registry(), Default::default()).graph(graph);
     let with = events.iter().fold(start, |b, event| b.on(*event, log));
     with.build().unwrap()
 }
@@ -261,7 +270,7 @@ fn messages_spread_over_records() {
 fn fields_of_hellos() {
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Log::new())
+        over_tcp()
             .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
                 assert_eq!(hello.bytes, client_hello());
                 assert_eq!(hello.value(tls::VERSION), Some(0x0303u16.into()));
@@ -441,9 +450,7 @@ fn long_messages_are_limited() {
         };
         let mut mola = one(
             Mola::new(registry()).connection_limits(limits),
-            Tap::new(Log::new())
-                .on(tls::CERTIFICATE, log)
-                .on(tls::ALERT, log),
+            over_tcp().on(tls::CERTIFICATE, log).on(tls::ALERT, log),
         )
         .unwrap();
         talk(&mut mola, PORT, &conversation, 1460);
@@ -477,7 +484,7 @@ fn damaged_data_does_no_harm() {
                 }
             }
         }
-        let mut tap = Tap::new(Log::new());
+        let mut tap = over_tcp();
         for event in ALL {
             tap = tap.on(event, |log: &mut Log, event| {
                 event.layer.visit_fields(|field| {
@@ -497,7 +504,7 @@ fn damaged_data_does_no_harm() {
 fn a_certificate_knows_whose_it_is() {
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Log::new()).on(tls::CERTIFICATE, |log: &mut Log, event| {
+        over_tcp().on(tls::CERTIFICATE, |log: &mut Log, event| {
             let Origin::Stream { direction, .. } = event.origin else {
                 panic!("not from a stream");
             };

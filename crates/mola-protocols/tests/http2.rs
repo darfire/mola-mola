@@ -214,8 +214,14 @@ fn streams() -> Pair<Log> {
     streams_in(registry())
 }
 
+/// HTTP/2 over TCP.
+fn graph<C>(g: &GraphBuilder<C>) {
+    g.start(ipv4::Ipv4).then(tcp::Tcp).then(http2::Http2::new());
+}
+
 fn streams_in(registry: Registry) -> Pair<Log> {
     pair(registry, Default::default())
+        .graph(graph)
         .on(http2::STREAM_START, log)
         .on(http2::STREAM_END, log)
         .on(http2::STREAM_DATA, log_data)
@@ -225,6 +231,7 @@ fn streams_in(registry: Registry) -> Pair<Log> {
 
 fn messages() -> Pair<Log> {
     pair(registry(), Default::default())
+        .graph(graph)
         .on(http2::REQUEST, log)
         .on(http2::RESPONSE, log)
         .on(http2::BODY, log)
@@ -288,6 +295,7 @@ fn paths_and_fields() {
         http::header(event, name).map(|value| value.to_string())
     };
     let builder = pair(registry(), Default::default())
+        .graph(graph)
         .on(http2::STREAM_START, move |count: &mut usize, event| {
             check(event, "tcp > http2 > http2[1]");
             assert_eq!(header(event, ":path").unwrap(), "/a");
@@ -338,6 +346,7 @@ fn collect() -> Pair<BTreeMap<u64, Seen>> {
         all.entry(event.stream_id().unwrap_or(0)).or_default()
     }
     pair(registry(), Default::default())
+        .graph(graph)
         .on(http2::REQUEST, |all, event| {
             let (method, target) = (event.value(http2::METHOD), event.value(http2::TARGET));
             let head = format!("{} {}", method.unwrap(), target.unwrap());
@@ -414,7 +423,11 @@ fn frames_take_no_decompression() {
         frame(99, 0, 3, b"unknown"),
         frame(GOAWAY, 0, 0, &[0; 8]),
     ]));
-    let frames = || pair(registry(), Default::default()).on(http2::FRAME, log);
+    let frames = || {
+        pair(registry(), Default::default())
+            .graph(graph)
+            .on(http2::FRAME, log)
+    };
     let expected = [
         "<0 frame 4",
         ">0 frame 4",
@@ -795,6 +808,7 @@ fn headers_stay_apart() {
     let mut mola = one(
         Mola::new(registry()),
         Tap::new(0)
+            .graph(graph)
             .on(http2::REQUEST, check)
             .on(http2::STREAM_START, check),
     )
@@ -813,10 +827,12 @@ fn headers_that_expand() {
     let mut parts = opening().to_vec();
     parts.push(client(&[frame(HEADERS, LAST, 1, &block)]));
     parts.push(client(&[frame(HEADERS, LAST, 3, &get("/next"))]));
-    let builder =
-        pair(registry(), Default::default()).on(http2::REQUEST, |log: &mut Log, request| {
+    let builder = pair(registry(), Default::default()).graph(graph).on(
+        http2::REQUEST,
+        |log: &mut Log, request| {
             log.push((request.bytes.len() < 60_000).to_string());
-        });
+        },
+    );
     let (found, stats) = run_in(builder, &parts, 1400);
     assert_eq!(found, ["true", "true"]);
     assert_eq!(stats.errors, [(http2::HTTP2, 1)]);
@@ -864,6 +880,7 @@ fn connection_events_are_in_no_stream() {
             log.push(format!("{} {stack} {:?}", e.id.name(), e.stream_id()));
         };
         pair(registry(), Default::default())
+            .graph(graph)
             .on(http2::SETTINGS, note)
             .on(http2::STREAM_START, note)
     };

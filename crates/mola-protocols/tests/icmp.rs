@@ -5,7 +5,7 @@ use common::one;
 
 use common::*;
 use mola_core::*;
-use mola_protocols::{icmp, icmpv6, registry};
+use mola_protocols::{icmp, icmpv6, ipv4::Ipv4, ipv6::Ipv6, registry};
 
 const HOST: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
 
@@ -33,7 +33,10 @@ fn shown(link_type: LinkType, packet: &[u8]) -> Vec<String> {
 
 fn events(link_type: LinkType, packet: &[u8]) -> Vec<String> {
     let registry = registry();
-    let mut tap = Tap::new(Vec::new());
+    let mut tap = Tap::new(Vec::new()).graph(|g| {
+        g.start(Ipv4).then(icmp::Icmp);
+        g.start(Ipv6).then(icmpv6::Icmpv6);
+    });
     for id in [
         icmp::ECHO_REQUEST,
         icmp::ECHO_REPLY,

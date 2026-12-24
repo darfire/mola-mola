@@ -266,7 +266,11 @@ fn what_is_not_a_websocket() {
 fn upgrades_are_for_the_application() {
     let parts = opened(&[frame(false, 0x81, b"hello")]);
     // Nobody says how to read it.
-    let builder = pair(registry(), Default::default()).on(websocket::TEXT, log);
+    let builder = pair(registry(), Default::default())
+        .graph(|g| {
+            g.start(ipv4::Ipv4).then(tcp::Tcp).then(http::Http::new());
+        })
+        .on(websocket::TEXT, log);
     assert!(run(builder, &parts, 1400).0.is_empty());
     // The server does not agree, and later it does.
     let no = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec();

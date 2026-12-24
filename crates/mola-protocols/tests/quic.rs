@@ -5,7 +5,7 @@ use mola_core::*;
 
 mod common;
 use common::{One, Pair, pair};
-use mola_protocols::{quic, registry};
+use mola_protocols::{ipv4::Ipv4, quic, registry, udp::Udp};
 
 /// Whether the server sent it, and what.
 type Part = (bool, Vec<u8>);
@@ -70,9 +70,16 @@ fn run<'a>(builder: Pair<Log>, port: u16, parts: impl IntoIterator<Item = &'a Pa
     mola.finish()
 }
 
+/// QUIC over UDP, read by `quic`.
+fn over_udp<C: Clone + Default + Send + Sync + 'static>(quic: quic::Quic) -> Pair<C> {
+    pair(registry(), C::default()).graph(|g| {
+        g.start(Ipv4).then(Udp).then(quic);
+    })
+}
+
 /// The type of each packet, and whose.
 fn packets() -> Pair<Log> {
-    pair(registry(), Default::default()).on(quic::PACKET, |log: &mut Log, packet| {
+    over_udp(quic::Quic::new()).on(quic::PACKET, |log: &mut Log, packet| {
         let Origin::Stream { direction, .. } = packet.origin else {
             panic!("not in a connection");
         };
@@ -101,7 +108,7 @@ fn every_packet() {
 
 #[test]
 fn identifiers() {
-    let builder = pair(registry(), Default::default()).on(quic::PACKET, |log: &mut Log, packet| {
+    let builder = over_udp(quic::Quic::new()).on(quic::PACKET, |log: &mut Log, packet| {
         let mut line = String::new();
         for id in [quic::DESTINATION_ID, quic::SOURCE_ID, quic::TOKEN] {
             let value = packet.value(id).map(|value| value.to_string());
@@ -184,7 +191,7 @@ mod hellos {
     const NAME: &str = "host27.example.org";
 
     fn hellos() -> Pair<Log> {
-        pair(registry(), Default::default())
+        over_udp(quic::Quic::new())
             .on(quic::CLIENT_HELLO, |log: &mut Log, hello| {
                 let path: Vec<_> = hello
                     .stack()
@@ -298,16 +305,16 @@ mod streams {
     fn find(parts: &[Part]) -> Found {
         let keys = KeyLog::new();
         keys.add(include_str!("data/quic_keys.txt"));
-        let mut registry = registry();
-        registry.register_stream(quic::Quic::with_keys(keys));
-        let mut builder =
-            pair(registry, Default::default()).on(quic::STREAM_DATA, |found: &mut Found, data| {
+        let mut builder = over_udp(quic::Quic::with_keys(keys)).on(
+            quic::STREAM_DATA,
+            |found: &mut Found, data| {
                 let from_server = data.direction == Direction::FromResponder;
                 let key = (data.stream_id().unwrap(), from_server);
                 let all = found.0.entry(key).or_default();
                 assert_eq!(all.len() as u64, data.offset);
                 all.extend(&data.bytes[..]);
-            });
+            },
+        );
         for event in [
             quic::STREAM_START,
             quic::STREAM_END,
