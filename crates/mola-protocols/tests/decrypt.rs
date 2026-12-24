@@ -439,3 +439,19 @@ fn http2_inside() {
         expected.map(|(i, path)| format!("tcp > tls > http2 > http2[{}] {path}", 2 * i + 1));
     assert_eq!(found, expected.collect::<Vec<_>>());
 }
+
+/// TLS says what it hands over by the application protocol that both sides agreed on.
+#[test]
+fn tls_names_the_agreed_protocol() {
+    for (recording, named) in [
+        (aes128(), http::HTTP),
+        (recording(include_str!("data/http2_tls.txt")), http2::HTTP2),
+    ] {
+        let builder = knowing(&recording.keys).on(tls::DECRYPTED, |log: &mut Log, inside| {
+            let named = Tls::new().handed_over(tls::DECRYPTED, &inside.layer);
+            log.push(format!("{named:?}"));
+        });
+        let found = run(builder, &recording, 1400).0;
+        assert_eq!(found, [format!("{:?}", Some(named))]);
+    }
+}

@@ -1,10 +1,12 @@
 //! gRPC: the messages of remote calls, each call in a stream of [HTTP/2](crate::http2).
 //!
-//! A tap's graph reads them in the [raw](mola_core::Raw) streams of HTTP/2. What comes
+//! A tap's graph reads them after HTTP/2 that [opens its
+//! streams](crate::http2::Http2::open_streams): HTTP/2 says that a stream is gRPC by its
+//! `content-type`. One that does not say so is a [raw](mola_core::Raw) stream. What comes
 //! after the last message says in `grpc-status` how the call went.
 //!
 //! ```
-//! use mola_core::{Raw, Tap};
+//! use mola_core::Tap;
 //! use mola_protocols::{ethernet, grpc, http, http2, ipv4, tcp};
 //!
 //! Tap::new(Vec::new())
@@ -13,7 +15,6 @@
 //!             .then(ipv4::IPV4)
 //!             .then(tcp::TCP)
 //!             .then(http2::Http2::new().open_streams())
-//!             .then(Raw::new())
 //!             .then(grpc::Grpc::new());
 //!     })
 //!     .on(grpc::MESSAGE, |calls: &mut Vec<String>, message| {

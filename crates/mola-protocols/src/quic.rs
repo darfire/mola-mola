@@ -511,6 +511,14 @@ impl StreamProtocol for Quic {
         &[STREAM_START]
     }
 
+    /// HTTP/3, as the application protocol that both sides agreed on.
+    #[cfg(feature = "decrypt")]
+    fn handed_over(&self, event: EventId, opening: &mola_core::Layer<'_>) -> Option<ProtocolId> {
+        (event == DECRYPTED)
+            .then(|| tls::agreed(opening, ALPN))
+            .flatten()
+    }
+
     #[cfg(feature = "decrypt")]
     fn follows(&self) -> &'static [EventId] {
         match self.streams {

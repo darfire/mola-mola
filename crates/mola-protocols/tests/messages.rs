@@ -49,7 +49,7 @@ fn run(builder: Pair<Log>, parts: &[Part], size: usize) -> (Log, Stats) {
 }
 
 /// In segments of several sizes, which must not matter.
-fn run_all(builder: fn() -> Pair<Log>, parts: &[Part]) -> Log {
+fn run_all(builder: impl Fn() -> Pair<Log>, parts: &[Part]) -> Log {
     let (found, stats) = run(builder(), parts, 1400);
     assert_eq!(stats.errors, []);
     for size in [1, 2, 7, 100, 30_000] {
@@ -123,14 +123,18 @@ fn upgraded() -> Pair<Log> {
     })
 }
 
-/// Reads what HTTP/2 streams carry as this.
-fn in_streams(protocol: impl Protocol) -> Pair<Log> {
+/// Reads what HTTP/2 streams carry as this: those that say so with their headers, or if
+/// `raw`, those that do not.
+fn in_streams(protocol: impl Protocol, raw: bool) -> Pair<Log> {
     pair(registry(), Default::default()).graph(move |g| {
-        g.start(ipv4::IPV4)
+        let h2 = g
+            .start(ipv4::IPV4)
             .then(tcp::TCP)
-            .then(http2::Http2::new().open_streams())
-            .then(Raw::new())
-            .then(protocol);
+            .then(http2::Http2::new().open_streams());
+        match raw {
+            true => h2.then(Raw::new()).then(protocol),
+            false => h2.then(protocol),
+        };
     })
 }
 
@@ -316,19 +320,25 @@ fn websocket_in_http2() {
         (false, h2(0, 0, 1, &message[3..])),
         (true, h2(0, 0, 1, &frame(true, 0x81, b"hi").1)),
     ]);
-    let builder = || {
-        in_streams(websocket::WebSocket::new()).on(websocket::TEXT, |found: &mut Log, text| {
-            found.push(text.stack().from_connection().to_string());
-            log(found, text);
-        })
+    let builder = |raw| {
+        move || {
+            let tap = in_streams(websocket::WebSocket::new(), raw);
+            tap.on(websocket::TEXT, |found: &mut Log, text| {
+                found.push(text.stack().from_connection().to_string());
+                log(found, text);
+            })
+        }
     };
     let path = "tcp > http2 > http2[1] > websocket";
     let expected = [path, "< text hello", path, "> text hi"];
-    assert_eq!(run_all(builder, &parts), expected);
+    assert_eq!(run_all(builder(false), &parts), expected);
+    // HTTP/2 says the stream is WebSocket, so it is not a raw stream.
+    assert!(run_all(builder(true), &parts).is_empty());
 }
 
 fn calls() -> Pair<Log> {
-    in_streams(grpc::Grpc::new())
+    // Its streams do not say that they are gRPC.
+    in_streams(grpc::Grpc::new(), true)
         .on(grpc::MESSAGE, |_, message| {
             assert_eq!(message.value(grpc::METHOD), Some("/a.B/C".into()));
             assert_eq!(message.fields().len(), 1);

@@ -268,7 +268,8 @@ impl Http {
         }
     }
 
-    /// Reads what comes after an [upgrade](UPGRADE), as the nodes after this one.
+    /// Reads what comes after an [upgrade](UPGRADE): WebSocket as the node of that protocol
+    /// after this one, if the request asks for it, or else as the nodes after this one.
     pub const fn follow_upgrade(self) -> Self {
         Self {
             upgrade: true,
@@ -311,6 +312,15 @@ impl StreamProtocol for Http {
 
     fn raw_openings(&self) -> &'static [EventId] {
         &[TUNNEL]
+    }
+
+    /// WebSocket, for an upgrade to it.
+    fn handed_over(&self, event: EventId, opening: &Layer<'_>) -> Option<ProtocolId> {
+        let to = (event == UPGRADE)
+            .then(|| header(opening, "upgrade"))
+            .flatten()?;
+        let websocket = matches!(to, Value::Text(to) if to.eq_ignore_ascii_case("websocket"));
+        websocket.then_some(crate::websocket::WEBSOCKET)
     }
 
     fn probe(&self, data: &[u8]) -> Probe {

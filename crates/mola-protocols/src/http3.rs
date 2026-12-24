@@ -151,8 +151,9 @@ impl Http3 {
         Self { streams: false }
     }
 
-    /// Reads what each [stream](STREAM_START) carries, as the nodes after a
-    /// [`Raw`](mola_core::Raw) node after this one, such as gRPC.
+    /// Reads what each [stream](STREAM_START) carries: gRPC as the node of that protocol
+    /// after this one, if its headers say so, or else as the nodes after a
+    /// [`Raw`](mola_core::Raw) node after this one.
     pub const fn open_streams(self) -> Self {
         Self { streams: true }
     }
@@ -198,6 +199,13 @@ impl StreamProtocol for Http3 {
 
     fn raw_openings(&self) -> &'static [EventId] {
         &[STREAM_START]
+    }
+
+    /// WebSocket or gRPC, for a stream whose headers say so.
+    fn handed_over(&self, event: EventId, opening: &Layer<'_>) -> Option<ProtocolId> {
+        (event == STREAM_START)
+            .then(|| crate::http2::in_stream(opening))
+            .flatten()
     }
 
     fn open(&self) -> Box<dyn StreamDissector> {

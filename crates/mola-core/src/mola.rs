@@ -2437,11 +2437,14 @@ impl<'a> Nodes<'a> {
         event: EventId,
         path: StreamStack<'_>,
         remembered: Option<&[(u8, u64)]>,
+        named: impl FnOnce() -> Option<ProtocolId>,
     ) -> Option<ReadAs> {
         let of = self.0?;
         if !of.openers.contains(&event) {
             return None;
         }
+        // What the protocol says it hands over goes to a node of that protocol alone.
+        let named = named();
         let mut among = 0u64;
         let mut ids = Vec::new();
         for (graph, nodes) in of.graphs.iter().enumerate() {
@@ -2451,9 +2454,13 @@ impl<'a> Nodes<'a> {
             if !nodes.follows_of(node).contains(&event) {
                 continue;
             }
-            let after = match of.raw.contains(&event) {
-                true => nodes.protocols_after_raw(node),
-                false => nodes.protocols_after(node).collect(),
+            let after = match (named, of.raw.contains(&event)) {
+                (Some(named), _) => nodes
+                    .protocols_after(node)
+                    .filter(|p| *p == named)
+                    .collect(),
+                (None, true) => nodes.protocols_after_raw(node),
+                (None, false) => nodes.protocols_after(node).collect(),
             };
             for protocol in after {
                 let streams = of.stream_ids.iter().enumerate().take(64);
@@ -2838,24 +2845,25 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                     },
             },
         ) => {
+            let layer = Layer {
+                protocol: event.protocol(),
+                offset: 0,
+                len: bytes.len(),
+                payload: None,
+                error: None,
+                source: FieldSource::Message {
+                    protocol,
+                    event,
+                    data: bytes,
+                    known,
+                },
+            };
             for (_, callback) in callbacks.protocol.iter().filter(|(of, _)| *of == event) {
                 let what = ProtocolEvent {
                     id: event,
                     range: 0..bytes.len(),
                     bytes,
-                    layer: Layer {
-                        protocol: event.protocol(),
-                        offset: 0,
-                        len: bytes.len(),
-                        payload: None,
-                        error: None,
-                        source: FieldSource::Message {
-                            protocol,
-                            event,
-                            data: bytes,
-                            known,
-                        },
-                    },
+                    layer: layer.clone(),
                 };
                 let origin = in_stream(inner, direction, place.clone());
                 callback.call(
@@ -2876,7 +2884,8 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
             // Unless a callback chose, the graphs say how to read what it opens.
             if choice.get().is_none() {
                 let remembered = of.facts.nodes.as_deref();
-                if let Some(read) = at.nodes.read_after(event, path, remembered) {
+                let named = || protocol.handed_over(event, &layer);
+                if let Some(read) = at.nodes.read_after(event, path, remembered, named) {
                     choice.set(Some(read));
                 }
             }

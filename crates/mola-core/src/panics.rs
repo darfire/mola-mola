@@ -193,6 +193,10 @@ impl StreamProtocol for CaughtStream {
         self.0.raw_openings()
     }
 
+    fn handed_over(&self, event: EventId, opening: &Layer<'_>) -> Option<ProtocolId> {
+        self.0.handed_over(event, opening)
+    }
+
     fn probe(&self, data: &[u8]) -> Probe {
         guard(Some(self.protocol()), || self.0.probe(data)).unwrap_or(Probe::No)
     }

@@ -697,6 +697,15 @@ pub trait StreamProtocol: Send + Sync {
         &[]
     }
 
+    /// The protocol that what an [opening event](Self::opening_events) opens carries, if
+    /// this one can tell from the event's fields, such as from a header or from the
+    /// application protocol that TLS agreed on. A [graph](crate::GraphBuilder) then reads
+    /// it as the node of that protocol right after this protocol's, and nothing else.
+    /// `None`, as by default, if it does not know.
+    fn handed_over(&self, _event: EventId, _opening: &Layer<'_>) -> Option<ProtocolId> {
+        None
+    }
+
     /// Creates the state for one connection.
     fn open(&self) -> Box<dyn StreamDissector>;
 

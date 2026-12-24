@@ -61,8 +61,9 @@ pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
 /// QUIC has one like it, and its streams are then read together: see
 /// [`quic`](crate::quic).
 ///
-/// What is inside is read as the node after TLS's in a tap's graph, or of several, as the
-/// one it looks like:
+/// What is inside is read as the node after TLS's in a tap's graph of the protocol that
+/// both sides agreed on ([`ALPN`]: `h2`, `http/1.1`), or if they did not say, of several
+/// nodes, as the one it looks like:
 ///
 /// ```
 /// use mola_core::Tap;
@@ -260,6 +261,14 @@ impl StreamProtocol for Tls {
     #[cfg(feature = "decrypt")]
     fn opening_events(&self) -> &'static [EventId] {
         &[DECRYPTED]
+    }
+
+    /// HTTP/2 or HTTP/1.1, as the application protocol that both sides agreed on.
+    #[cfg(feature = "decrypt")]
+    fn handed_over(&self, event: EventId, opening: &mola_core::Layer<'_>) -> Option<ProtocolId> {
+        (event == DECRYPTED)
+            .then(|| agreed(opening, ALPN))
+            .flatten()
     }
 
     fn open(&self) -> Box<dyn StreamDissector> {
@@ -867,6 +876,29 @@ fn extension(
         _ => {}
     }
     Some(())
+}
+
+/// The protocol of HTTP that an opening's `alpn` field names, if it has only one: the
+/// server's choice, or the client's only offer.
+#[cfg(feature = "decrypt")]
+pub(crate) fn agreed(opening: &mola_core::Layer<'_>, alpn: FieldId) -> Option<ProtocolId> {
+    let mut named = None;
+    let mut count = 0;
+    opening.visit_fields(|field| {
+        if field.id() == alpn {
+            count += 1;
+            named = match field.value().borrowed() {
+                mola_core::Value::Text(name) => match &*name {
+                    "h2" => Some(crate::http2::HTTP2),
+                    "http/1.1" | "http/1.0" => Some(crate::http::HTTP),
+                    "h3" => Some(crate::http3::HTTP3),
+                    _ => None,
+                },
+                _ => None,
+            };
+        }
+    });
+    named.filter(|_| count == 1)
 }
 
 /// Goes to the extensions of a server hello.

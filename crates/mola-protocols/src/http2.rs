@@ -53,8 +53,9 @@ pub const GOAWAY: EventId = EventId::new(HTTP2, "goaway");
 /// that say what is asked for, such as `:path`. [`http::header`] finds them too. They are
 /// empty if there was no room to keep them.
 ///
-/// What the stream carries is a [raw](mola_core::Raw) stream, which a tap's graph reads
-/// after [`Http2::open_streams`], or for a [tunnel](TUNNEL) after
+/// A tap's graph reads what the stream carries after [`Http2::open_streams`]: WebSocket or
+/// gRPC if its headers say so, as the node of that protocol after HTTP/2's, or else a
+/// [raw](mola_core::Raw) stream. What a [tunnel](TUNNEL) carries is raw, after
 /// [`Http2::follow_connect`]:
 ///
 /// ```
@@ -175,6 +176,21 @@ fn number(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0, add)
 }
 
+/// What a stream of HTTP/2 or HTTP/3 carries, as its request's headers say: WebSocket for
+/// `:protocol: websocket`, gRPC for a `content-type` of `application/grpc`.
+pub(crate) fn in_stream(request: &mola_core::Layer<'_>) -> Option<ProtocolId> {
+    let is = |name, test: fn(&str) -> bool| matches!(http::header(request, name), Some(Value::Text(value)) if test(&value));
+    if is(":protocol", |value| value.eq_ignore_ascii_case("websocket")) {
+        return Some(crate::websocket::WEBSOCKET);
+    }
+    let grpc = |value: &str| {
+        value
+            .get(..16)
+            .is_some_and(|start| start.eq_ignore_ascii_case("application/grpc"))
+    };
+    is("content-type", grpc).then_some(crate::grpc::GRPC)
+}
+
 /// Dissects HTTP/2.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Http2 {
@@ -200,8 +216,9 @@ impl Http2 {
         }
     }
 
-    /// Reads what each [stream](STREAM_START) carries, as the nodes after a
-    /// [`Raw`](mola_core::Raw) node after this one, such as gRPC or WebSocket.
+    /// Reads what each [stream](STREAM_START) carries: WebSocket or gRPC as the node of that
+    /// protocol after this one, if its headers say so, or else as the nodes after a
+    /// [`Raw`](mola_core::Raw) node after this one.
     pub const fn open_streams(self) -> Self {
         Self {
             streams: true,
@@ -248,6 +265,13 @@ impl StreamProtocol for Http2 {
 
     fn raw_openings(&self) -> &'static [EventId] {
         &[TUNNEL, STREAM_START]
+    }
+
+    /// WebSocket or gRPC, for a stream whose headers say so.
+    fn handed_over(&self, event: EventId, opening: &mola_core::Layer<'_>) -> Option<ProtocolId> {
+        (event == STREAM_START)
+            .then(|| in_stream(opening))
+            .flatten()
     }
 
     fn probe(&self, data: &[u8]) -> Probe {

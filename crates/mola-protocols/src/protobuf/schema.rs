@@ -17,7 +17,7 @@ use super::{Fields, Value, array, varint};
 /// Reading a message is lazy: only what is looked at gets decoded.
 ///
 /// ```no_run
-/// use mola_core::{Raw, Tap};
+/// use mola_core::Tap;
 /// use mola_protocols::protobuf::Schema;
 /// use mola_protocols::{ethernet, grpc, http2, ipv4, tcp};
 ///
@@ -28,7 +28,6 @@ use super::{Fields, Value, array, varint};
 ///             .then(ipv4::IPV4)
 ///             .then(tcp::TCP)
 ///             .then(http2::Http2::new().open_streams())
-///             .then(Raw::new())
 ///             .then(grpc::Grpc::new());
 ///     })
 ///     .on(grpc::MESSAGE, move |log: &mut Vec<String>, event| {

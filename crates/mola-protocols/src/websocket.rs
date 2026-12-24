@@ -1,11 +1,11 @@
 //! WebSocket (RFC 6455): messages in both directions, most often between web pages and
 //! servers.
 //!
-//! A WebSocket starts as an HTTP request: a tap's graph reads it after an upgrade of
-//! HTTP/1.1, or in the [raw](mola_core::Raw) streams of HTTP/2:
+//! A WebSocket starts as an HTTP request, which says so: a tap's graph reads it after an
+//! upgrade of HTTP/1.1, or in a stream of HTTP/2:
 //!
 //! ```
-//! use mola_core::{Raw, Tap};
+//! use mola_core::Tap;
 //! use mola_protocols::{ethernet, http, http2, ipv4, tcp, websocket};
 //!
 //! Tap::new(Vec::new())
@@ -14,7 +14,6 @@
 //!         (tcp.branch().then(http::Http::new().follow_upgrade()))
 //!             .then(websocket::WebSocket::new());
 //!         (tcp.branch().then(http2::Http2::new().open_streams()))
-//!             .then(Raw::new())
 //!             .then(websocket::WebSocket::new());
 //!     })
 //!     .on(websocket::TEXT, |messages: &mut Vec<String>, text| {
