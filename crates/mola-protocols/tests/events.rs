@@ -232,9 +232,14 @@ fn protocol_events_respect_the_filter() {
 
 #[test]
 fn unknown_events_are_refused() {
+    // Only a node of a bare protocol id takes an event of another protocol.
     let error = one(
         Mola::new(registry()),
-        Tap::new(()).on(HELLO, |_: &mut (), _| {}),
+        Tap::new(()).graph(|g| {
+            g.start(ipv4::IPV4)
+                .then(tcp::TCP)
+                .on(HELLO, |_: &mut (), _| {});
+        }),
     )
     .err();
     assert_eq!(error, Some(BuildError::UnknownEvent(HELLO.id())));

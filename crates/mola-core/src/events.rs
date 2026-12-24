@@ -725,7 +725,7 @@ mod sealed {
 /// [graph](crate::GraphBuilder::on) can wait for as a whole.
 pub trait EngineEvent: EventType {}
 
-/// A kind of event, for [`Tap::on`](crate::Tap::on).
+/// A kind of event, for [nodes](crate::Node::on) and [graphs](crate::GraphBuilder::on).
 pub trait EventType: Copy + sealed::Sealed + 'static {
     /// What callbacks get.
     type Data<'a>: Asking;
@@ -734,9 +734,9 @@ pub trait EventType: Copy + sealed::Sealed + 'static {
     fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>);
 }
 
-/// Something that stands for a kind of event, for [`Tap::on`](crate::Tap::on) and
-/// [nodes](crate::Node::on): the event itself, or a typed constant of it, such as
-/// `tls::CLIENT_HELLO`.
+/// Something that stands for a kind of event, for [nodes](crate::Node::on) and
+/// [graphs](crate::GraphBuilder::on): the event itself, or a typed constant of it, such
+/// as `tls::CLIENT_HELLO`.
 pub trait IntoEvent: Copy + 'static {
     /// The event.
     type Event: EventType;

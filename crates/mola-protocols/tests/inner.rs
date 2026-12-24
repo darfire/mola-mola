@@ -566,19 +566,34 @@ fn only_what_is_asked_for_is_followed() {
 #[test]
 fn stream_events_need_a_protocol_with_streams() {
     let refused = |builder: Pair<Log>| builder.build().err();
-    let data = |protocol| new().on(OnStreamData::new(protocol), |_, _| {});
-    assert_eq!(refused(data(tcp::TCP)), None);
-    assert_eq!(refused(data(VEIL)), None);
-    for none in [udp::UDP, http::HTTP] {
-        assert_eq!(refused(data(none)), Some(BuildError::NoStreams(none)));
+    // At a node of the protocol, over IPv4 and the protocols before it.
+    fn at<'g>(g: &'g GraphBuilder<Log>, path: &[ProtocolId]) -> Node<'g, Log> {
+        path.iter()
+            .fold(g.start(ipv4::IPV4), |node, p| node.then(*p))
     }
-    let other = ProtocolId::new("other");
+    let data = |path: &[ProtocolId]| {
+        new().graph(|g| {
+            let protocol = *path.last().unwrap();
+            at(g, path).on(OnStreamData::new(protocol), |_, _| {});
+        })
+    };
+    assert_eq!(refused(data(&[tcp::TCP])), None);
+    assert_eq!(refused(data(&[tcp::TCP, VEIL])), None);
+    for (none, path) in [
+        (udp::UDP, &[udp::UDP][..]),
+        (http::HTTP, &[tcp::TCP, http::HTTP]),
+    ] {
+        assert_eq!(refused(data(path)), Some(BuildError::NoStreams(none)));
+    }
+    const OTHER: ProtocolId = ProtocolId::new("other");
     assert_eq!(
-        refused(data(other)),
-        Some(BuildError::UnknownProtocol(other))
+        refused(data(&[tcp::TCP, OTHER])),
+        Some(BuildError::UnknownProtocol(OTHER))
     );
     // It makes its stream from one without gaps.
-    let gap = new().on(OnStreamGap::new(VEIL), |_, _| {});
+    let gap = new().graph(|g| {
+        at(g, &[tcp::TCP, VEIL]).on(OnStreamGap::new(VEIL), |_, _| {});
+    });
     assert_eq!(refused(gap), Some(BuildError::NoStreams(VEIL)));
 }
 

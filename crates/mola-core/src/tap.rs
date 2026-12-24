@@ -254,21 +254,6 @@ impl<C: Send + 'static, K> Tap<C, K> {
         self
     }
 
-    /// Calls `callback` on each `event`, with this tap's state. Any number can be
-    /// registered, also for the same event, which then calls them in this order.
-    pub fn on<E: crate::IntoEvent>(
-        mut self,
-        event: E,
-        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut <E::Event as EventType>::Data<'a>)
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        let event = event.into_event();
-        event.register(Callback::of_tap(callback), &mut self.callbacks);
-        self
-    }
-
     /// Its parts, as the builder keeps them.
     pub(crate) fn into_parts(
         self,

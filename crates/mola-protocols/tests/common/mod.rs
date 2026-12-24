@@ -275,18 +275,6 @@ pub fn pair<C: Clone + Send + Sync + 'static>(registry: Registry, state: C) -> P
 }
 
 impl<C: Send + 'static, T> Pair<C, T> {
-    pub fn on<E: IntoEvent>(
-        mut self,
-        event: E,
-        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut <E::Event as EventType>::Data<'a>)
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.tap = self.tap.on(event, callback);
-        self
-    }
-
     pub fn inspect(mut self, inspect: impl FnOnce(Inspect<C>) -> Inspect<C>) -> Self {
         self.tap = self.tap.inspect(inspect);
         self
