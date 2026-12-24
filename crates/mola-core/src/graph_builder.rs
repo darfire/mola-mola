@@ -323,7 +323,7 @@ impl<C> GraphBuilder<C> {
 
     /// Wants the traffic that a [`Graph`] made beforehand matches, too. It is matched
     /// on its own, as another way in: a packet that matches either is wanted. It has no
-    /// callbacks of its own; those of the tap and of the whole graph get its traffic.
+    /// callbacks of its own; those of the whole graph get its traffic.
     ///
     /// ```
     /// # use mola_core::*;
@@ -331,7 +331,10 @@ impl<C> GraphBuilder<C> {
     /// let arp = Graph::build(|graph| {
     ///     graph.start(ethernet).then(arp);
     /// });
-    /// Tap::new(0).graph(|g| g.include(arp)).on(PACKET, |count, _| *count += 1)
+    /// Tap::new(0).graph(|g| {
+    ///     g.include(arp);
+    ///     g.on(PACKET, |count, _| *count += 1);
+    /// })
     /// # }
     /// ```
     pub fn include(&self, graph: impl Into<Graph>) {

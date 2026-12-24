@@ -66,14 +66,7 @@ mod linux {
         }
         let mut capture = Until::new(capture, stop);
         // Nothing to keep: each name is shown as it comes.
-        let names = Tap::per_worker(|_| ())
-            .graph(graph)
-            .on(dns::QUERY, |(), query| {
-                show(query, "dns", dns::QUESTION_NAME);
-            })
-            .on(tls::CLIENT_HELLO, |(), hello| {
-                show(hello, "tls", tls::SERVER_NAME);
-            });
+        let names = Tap::per_worker(|_| ()).graph(graph);
         let (builder, _) = Mola::new(registry()).tap(names);
         let parallel = builder.parallel(WORKERS, distribution_keys())?;
         let metrics = parallel.metrics();
@@ -90,7 +83,10 @@ mod linux {
     }
 
     /// DNS, and TLS, over IP in the frames of any interface, maybe in a VLAN.
-    fn graph<C>(g: &GraphBuilder<C>) {
+    fn graph(g: &GraphBuilder<()>) {
+        fn query(_: &mut (), query: &mut Notice<'_, ProtocolEvent<'_>>) {
+            show(query, "dns", dns::QUESTION_NAME);
+        }
         let frames = [
             g.start(ethernet::Ethernet).untyped(),
             g.start(Sll).untyped(),
@@ -101,10 +97,19 @@ mod linux {
             tagged.branch().then(ipv4::Ipv4).untyped(),
             tagged.branch().then(ipv6::Ipv6).untyped(),
         ] {
-            ip.branch().then(udp::Udp).then(dns::Dns);
+            ip.branch()
+                .then(udp::Udp)
+                .then(dns::Dns)
+                .on(dns::QUERY, query);
             let tcp = ip.branch().then(tcp::Tcp);
-            tcp.branch().then(dns::Dns::over_stream());
-            tcp.branch().then(tls::Tls::new());
+            tcp.branch()
+                .then(dns::Dns::over_stream())
+                .on(dns::QUERY, query);
+            tcp.branch()
+                .then(tls::Tls::new())
+                .on(tls::CLIENT_HELLO, |(), hello| {
+                    show(hello, "tls", tls::SERVER_NAME);
+                });
         }
     }
 

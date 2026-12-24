@@ -55,10 +55,13 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry, graph: Graph, ip: ProtocolId) -> Tap<Vec<String>> {
-    /// Tap::new(Vec::new()).graph(|g| g.include(graph)).on(OnLayer::new(ip), |log: &mut Vec<String>, layer| {
-    ///     let labels: Vec<_> = layer.labels().collect();
-    ///     log.push(labels.join(" "));
+    /// # fn example(ethernet: ProtocolId, ip: ProtocolId) -> Tap<Vec<String>> {
+    /// Tap::new(Vec::new()).graph(|g| {
+    ///     let frames = g.start(ethernet).label("frames");
+    ///     frames.then(ip).on(OnLayer::new(ip), |log: &mut Vec<String>, layer| {
+    ///         let labels: Vec<_> = layer.labels().collect();
+    ///         log.push(labels.join(" "));
+    ///     });
     /// })
     /// # }
     /// ```
@@ -110,12 +113,15 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry) -> Tap<Vec<String>> {
-    /// Tap::new(Vec::new()).on(CONNECTION_END, |log: &mut Vec<String>, end| {
-    ///     if let Some(connection) = end.connection() {
-    ///         let (from, to) = (connection.initiator(), connection.responder());
-    ///         log.push(format!("{from} to {to}: {:?}", connection.bytes()));
-    ///     }
+    /// # fn example(ip: ProtocolId, tcp: ProtocolId) -> Tap<Vec<String>> {
+    /// Tap::new(Vec::new()).graph(|g| {
+    ///     g.start(ip).then(tcp);
+    ///     g.on(CONNECTION_END, |log: &mut Vec<String>, end| {
+    ///         if let Some(connection) = end.connection() {
+    ///             let (from, to) = (connection.initiator(), connection.responder());
+    ///             log.push(format!("{from} to {to}: {:?}", connection.bytes()));
+    ///         }
+    ///     });
     /// })
     /// # }
     /// ```
@@ -147,10 +153,14 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry, request: EventId) -> Tap<Vec<String>> {
+    /// # fn example(path: [ProtocolId; 5], request: EventId) -> Tap<Vec<String>> {
     /// // Such as "ethernet > ipv4 > tcp > tls > http2 > http2[5]".
-    /// Tap::new(Vec::new()).on(request, |log: &mut Vec<String>, event| {
-    ///     log.push(event.stack().to_string());
+    /// Tap::new(Vec::new()).graph(|g| {
+    ///     let [ethernet, ip, tcp, tls, http2] = path;
+    ///     let http2 = g.start(ethernet).then(ip).then(tcp).then(tls).then(http2);
+    ///     http2.on(request, |log: &mut Vec<String>, event| {
+    ///         log.push(event.stack().to_string());
+    ///     });
     /// })
     /// # }
     /// ```

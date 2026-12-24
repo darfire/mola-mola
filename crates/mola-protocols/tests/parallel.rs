@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Event, EventKind, Workers, keep_connections, keep_layers, keep_streams, pair};
+use common::{Event, EventKind, Workers, connection_events, keep_layers, pair, stream_events};
 use mola_core::*;
-use mola_protocols::{ethernet, ipv4, ipv6, tcp, udp, vlan, vxlan};
+use mola_protocols::{arp, ethernet, icmp, ipv4, ipv6, loopback, sll, tcp, udp, vlan, vxlan};
 
 /// An Ethernet frame with an IPv4 packet.
 fn frame(src: [u8; 4], dst: [u8; 4], protocol: u8, id: u16, flags: u16, payload: &[u8]) -> Vec<u8> {
@@ -113,7 +113,44 @@ fn by(
     workers: usize,
     keys: impl IntoIterator<Item = DistributionKey>,
 ) -> Result<Workers<Vec<Event>>, BuildError> {
-    keep_streams(keep_connections(keep_layers(mola_protocols::registry()))).parallel(workers, keys)
+    keep_layers(mola_protocols::registry())
+        .graph(everything)
+        .parallel(workers, keys)
+}
+
+/// Every link type and shape of the traffic here, keeping what connections and
+/// streams do.
+fn everything(g: &GraphBuilder<Vec<Event>>) {
+    connection_events(g);
+    let links = [
+        g.start(ethernet::Ethernet).id(),
+        g.start(sll::Sll).id(),
+        g.start(sll::v2::Sll2).id(),
+    ];
+    let tags = g.join(links).maybe(vlan::Vlan).maybe(vlan::Vlan);
+    tags.branch().maybe(arp::Arp);
+    let v4 = tags.branch().then(ipv4::Ipv4);
+    transport(v4.untyped(), true);
+    transport(tags.branch().then(ipv6::Ipv6).untyped(), false);
+    let loopback = g.start(loopback::Loopback);
+    transport(loopback.branch().then(ipv4::Ipv4).untyped(), false);
+    transport(loopback.branch().then(ipv6::Ipv6).untyped(), false);
+    transport(g.start(ipv4::Ipv4).untyped(), false);
+    transport(g.start(ipv6::Ipv6).untyped(), false);
+}
+
+/// TCP, UDP and ICMP after `ip`, and VXLAN after UDP when `tunnels`.
+fn transport(ip: Node<'_, Vec<Event>>, tunnels: bool) {
+    stream_events(ip.branch().maybe(tcp::Tcp));
+    let udp = ip.branch().maybe(udp::Udp);
+    ip.branch().maybe(icmp::Icmp);
+    if tunnels {
+        let inner = udp
+            .maybe(vxlan::Vxlan)
+            .then(ethernet::Ethernet)
+            .then(ipv4::Ipv4);
+        transport(inner.untyped(), false);
+    }
 }
 
 /// Each worker's events.
@@ -340,14 +377,14 @@ fn timeouts_happen_on_a_quiet_link() {
         source.quiet = 2;
         let run = pair(mola_protocols::registry(), Default::default())
             .graph(|g| {
+                g.on(CONNECTION_END, |ends: &mut Vec<EndReason>, end| {
+                    ends.push(end.reason);
+                });
                 g.start(ethernet::Ethernet).then(ipv4::Ipv4).then(udp::Udp);
             })
             .connection_limits(ConnectionLimits {
                 idle: Some(Duration::from_millis(500)),
                 ..ConnectionLimits::default()
-            })
-            .on(CONNECTION_END, |ends: &mut Vec<EndReason>, end| {
-                ends.push(end.reason);
             })
             .parallel(workers, common::distribution_keys())
             .unwrap()
@@ -798,16 +835,15 @@ fn only_matching_packets_are_distributed() {
         // The same as the filter of a single engine.
         let mut mola = one(
             Mola::new(mola_protocols::registry()),
-            Tap::new(Vec::new())
-                .graph(|g| {
-                    filter
-                        .clone()
-                        .into_iter()
-                        .for_each(|graph| g.include(graph))
-                })
-                .on(PACKET, |seen: &mut Vec<u64>, event| {
+            Tap::new(Vec::new()).graph(|g| {
+                filter
+                    .clone()
+                    .into_iter()
+                    .for_each(|graph| g.include(graph));
+                g.on(PACKET, |seen: &mut Vec<u64>, event| {
                     seen.push(event.packet.number);
-                }),
+                });
+            }),
         )
         .unwrap();
         packets.iter().for_each(|packet| mola.process(packet));
@@ -885,11 +921,12 @@ fn a_cut_first_fragment_is_judged_as_it_is() {
 
 /// A tap that notes the numbers of the packets that pass its filter.
 fn noting(filter: Graph) -> Tap<Vec<u64>, PerWorker> {
-    Tap::per_worker(|_| Vec::new())
-        .graph(|g| g.include(filter))
-        .on(PACKET, |seen: &mut Vec<u64>, event| {
+    Tap::per_worker(|_| Vec::new()).graph(|g| {
+        g.include(filter);
+        g.on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number)
-        })
+        });
+    })
 }
 
 #[test]

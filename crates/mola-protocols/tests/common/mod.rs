@@ -74,19 +74,9 @@ pub fn connection_events(g: &GraphBuilder<Vec<Event>>) {
     });
 }
 
-/// Keeps what happens to connections.
-pub fn keep_connections(tap: Pair<Vec<Event>>) -> Pair<Vec<Event>> {
-    tap.on(CONNECTION_PACKET, |events, e| {
-        keep(events, e, EventKind::Connection(e.what));
-    })
-    .on(CONNECTION_END, |events, e| {
-        keep(events, e, EventKind::ConnectionEnded(e.what));
-    })
-}
-
-/// Keeps what streams carry.
-pub fn keep_streams(tap: Pair<Vec<Event>>) -> Pair<Vec<Event>> {
-    tap.on(tcp::STREAM_DATA, |events, e| {
+/// Keeps what the streams of a TCP node carry.
+pub fn stream_events<'g>(tcp: Node<'g, Vec<Event>, tcp::Tcp>) -> Node<'g, Vec<Event>, tcp::Tcp> {
+    tcp.on(tcp::STREAM_DATA, |events, e| {
         let data = StreamData {
             bytes: e.bytes.to_vec().into(),
             ..e.what
@@ -127,8 +117,10 @@ pub fn run(data: &[u8]) -> Vec<EventKind> {
 /// Whether a packet passes a filter of one graph.
 pub fn passes(graph: Graph, link_type: LinkType, data: &[u8]) -> bool {
     let mut mola = pair(mola_protocols::registry(), false)
-        .graph(|g| g.include(graph))
-        .on(PACKET, |passed, _| *passed = true)
+        .graph(|g| {
+            g.include(graph);
+            g.on(PACKET, |passed, _| *passed = true);
+        })
         .build()
         .unwrap();
     mola.process(&packet(link_type, data));

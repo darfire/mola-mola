@@ -33,10 +33,15 @@ use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
 ///
 /// ```
 /// # use mola_core::*;
-/// # fn example(registry: Registry, tls: ProtocolId, request: EventId) -> Tap<usize> {
+/// # fn example([tcp, tls, http]: [ProtocolId; 3], request: EventId) -> Tap<usize> {
 /// // Those that were encrypted.
-/// Tap::new(0).on(request, move |count: &mut usize, event| {
+/// let count = move |count: &mut usize, event: &mut Notice<'_, ProtocolEvent<'_>>| {
 ///     *count += usize::from(event.stack().contains(tls));
+/// };
+/// Tap::new(0).graph(|g| {
+///     let tcp = g.start(tcp);
+///     tcp.branch().then(http).on(request, count);
+///     tcp.branch().then(tls).then(http).on(request, count);
 /// })
 /// # }
 /// ```

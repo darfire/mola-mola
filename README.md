@@ -89,18 +89,22 @@ use std::collections::HashMap;
 
 use mola_core::{Mola, Tap};
 use mola_io::ChunkReader;
-use mola_protocols::{registry, tls};
+use mola_protocols::tls::{self, Tls};
+use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4, registry, tcp::Tcp};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // An analysis: its state, and callbacks on the events it wants.
-    let names = Tap::new(HashMap::new()).on(
-        tls::CLIENT_HELLO,
-        |names: &mut HashMap<String, u64>, hello| {
-            if let Some(name) = hello.value(tls::SERVER_NAME) {
-                *names.entry(name.to_string()).or_default() += 1;
-            }
-        },
-    );
+    // An analysis: its state, and the layers it wants, with callbacks on their events.
+    let names = Tap::new(HashMap::new()).graph(|g| {
+        g.start(Ethernet::new())
+            .then(Ipv4::new())
+            .then(Tcp::new())
+            .then(Tls::new())
+            .on(tls::CLIENT_HELLO, |names: &mut HashMap<String, u64>, hello| {
+                if let Some(name) = hello.value(tls::SERVER_NAME) {
+                    *names.entry(name.to_string()).or_default() += 1;
+                }
+            });
+    });
     let (builder, names) = Mola::new(registry()).tap(names);
     let mut mola = builder.build()?;
 
@@ -113,7 +117,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Only TLS client hellos are asked for, so the engine reassembles TCP streams only as far as
-the hellos need, and parses nothing else.
+the hellos need, and parses nothing else. A callback on a node gets only that node's
+events, and compiles only for events of its protocol; `g.on` takes those of the engine,
+such as `PACKET` or `CONNECTION_END`.
 
 ### Graphs, labels and flows
 
@@ -140,10 +146,10 @@ let flows = Tap::new(HashMap::new())
             .then(Ethernet::new())
             .then(Ipv4::new())
             .then(Tcp::new()).label("inner");
-    })
-    .on(PACKET, |seen: &mut HashMap<FlowKey, u64>, packet| {
-        let Some(key) = packet.key_at("inner") else { return };
-        *seen.entry(key).or_default() += 1;
+        g.on(PACKET, |seen: &mut HashMap<FlowKey, u64>, packet| {
+            let Some(key) = packet.key_at("inner") else { return };
+            *seen.entry(key).or_default() += 1;
+        });
     });
 let (builder, flows) = Mola::new(registry()).tap(flows);
 let mut mola = builder.build()?;
@@ -176,6 +182,7 @@ custom ones:
 use mola_core::{DistributionKey, Mola, Tap};
 use mola_io::ChunkReader;
 use mola_protocols::{ethernet, ipv4, ipv6, registry, tcp, tls, vlan};
+use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4, ipv6::Ipv6, tcp::Tcp, tls::Tls, vlan::Vlan};
 
 // Ethernet, a VLAN tag or not, IPv4 or IPv6, then TCP: both directions of a
 // connection go to the same worker. The first key that fits a packet counts.
@@ -187,7 +194,17 @@ let keys = [ipv4::IPV4, ipv6::IPV6].map(|ip| {
         .then(tcp::TCP)
         .into()
 });
-let hellos = Tap::per_worker(|_worker| 0u64).on(tls::CLIENT_HELLO, |hellos, _| *hellos += 1);
+let hellos = Tap::per_worker(|_worker| 0u64).graph(|g| {
+    let tagged = g.start(Ethernet::new()).maybe(Vlan::new());
+    let ips = [
+        tagged.branch().then(Ipv4::new()).untyped(),
+        tagged.branch().then(Ipv6::new()).untyped(),
+    ];
+    for ip in ips {
+        let tls = ip.then(Tcp::new()).then(Tls::new());
+        tls.on(tls::CLIENT_HELLO, |hellos, _| *hellos += 1);
+    }
+});
 let (builder, hellos) = Mola::new(registry()).tap(hellos);
 let parallel = builder.parallel(4, keys)?;
 

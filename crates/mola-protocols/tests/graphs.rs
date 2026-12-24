@@ -124,8 +124,20 @@ fn a_node_gets_only_the_layers_it_took() {
 #[test]
 fn a_tap_has_a_graph_of_its_own() {
     let tap = Tap::new(Log::new()).graph(|g| tunnel(g, "outer", "inner"));
-    let builder =
-        pair(registry(), Default::default()).on(ipv4::LAYER, |count: &mut usize, _| *count += 1);
+    // Another one counts both IP layers, through the tunnel with no labels.
+    fn count(count: &mut usize, _: &mut Notice<'_, Layer<'_>>) {
+        *count += 1;
+    }
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        g.start(ethernet::Ethernet)
+            .then(ipv4::Ipv4)
+            .on(ipv4::LAYER, count)
+            .then(udp::Udp)
+            .then(vxlan::Vxlan)
+            .then(ethernet::Ethernet)
+            .then(ipv4::Ipv4)
+            .on(ipv4::LAYER, count);
+    });
     let (builder, handle) = builder.tap(tap);
     let data = in_vxlan(&dns_query());
     let mut mola = builder.build().unwrap();

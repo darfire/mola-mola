@@ -103,14 +103,14 @@ fn run(look: impl Fn(&Layer<'_>, &[u8]) + Copy + Send + Sync + 'static) -> usize
             .graph(|g| {
                 g.include(Graph::build(|g| {
                     g.start(CHUNK).with(BYTES, b"only".to_vec());
-                }))
-            })
-            .on(PACKET, move |count, event| {
-                let data = event.packet.data;
-                for layer in event.packet_layers() {
-                    look(&layer, data);
-                    *count += 1;
-                }
+                }));
+                g.on(PACKET, move |count, event| {
+                    let data = event.packet.data;
+                    for layer in event.packet_layers() {
+                        look(&layer, data);
+                        *count += 1;
+                    }
+                });
             })
     };
     let builder = || Mola::new(registry.clone());

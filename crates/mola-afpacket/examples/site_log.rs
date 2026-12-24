@@ -42,8 +42,8 @@ mod linux {
     use mola_afpacket::{AfPacket, Settings};
     use mola_core::{
         BuildError, CONNECTION_END, Capture, CaptureStats, Captured, Connection, ConnectionId,
-        Direction, GraphBuilder, Mola, Notice, Origin, Parallel, ProtocolEvent, Tap, Timestamp,
-        Value,
+        Direction, GraphBuilder, Mola, Node, Notice, Origin, Parallel, ProtocolEvent, Tap,
+        Timestamp, Value,
     };
     use mola_protocols::keys::KeyLog;
     use mola_protocols::sll::{Sll, v2::Sll2};
@@ -166,6 +166,9 @@ mod linux {
     /// HTTP, plain or in TLS, and QUIC, over IP in the frames of any interface, maybe in
     /// a VLAN; TLS and QUIC with the keys.
     fn graph(g: &GraphBuilder<Log>, keys: &Arc<KeyLog>) {
+        g.on(CONNECTION_END, |log, end| {
+            log.open.remove(&end.id);
+        });
         let frames = [
             g.start(ethernet::Ethernet).untyped(),
             g.start(Sll).untyped(),
@@ -177,52 +180,59 @@ mod linux {
             tagged.branch().then(ipv6::Ipv6).untyped(),
         ] {
             let tcp = ip.branch().then(tcp::Tcp);
-            tcp.branch().then(http::Http::new());
-            let tls = tcp.branch().then(tls::Tls::with_keys(Arc::clone(keys)));
-            tls.then(http::Http::new());
+            requests(tcp.branch().then(http::Http::new()));
+            let tls = sites(tcp.branch().then(tls::Tls::with_keys(Arc::clone(keys))));
+            requests(tls.then(http::Http::new()));
             let udp = ip.branch().then(udp::Udp);
             udp.then(quic::Quic::with_keys(Arc::clone(keys)));
         }
     }
 
-    fn logger(keys: KeyLog) -> Result<Parallel, BuildError> {
-        let keys = Arc::new(keys);
-        let log = Tap::per_worker(|_| Log::default())
-            .graph(|g| graph(g, &keys))
-            .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
-                if let Some(id) = hello.connection_id() {
-                    let name = hello.value(tls::SERVER_NAME);
-                    let name = name.map_or("(no name)".to_owned(), |name| clean(&name.to_string()));
-                    let version = "TLS".to_owned();
-                    log.open.insert(id, Site { name, version });
-                }
-            })
-            .on(tls::SERVER_HELLO, |log, hello| {
-                let site = hello.connection_id().and_then(|id| log.open.get_mut(&id));
-                // TLS 1.3 says so in an extension, and claims to be 1.2 otherwise.
-                let version = hello.field(tls::SUPPORTED_VERSION);
-                let version = version.or_else(|| hello.field(tls::VERSION));
-                if let (Some(site), Some(version)) = (site, version) {
-                    let name = version.value_name().map(str::to_owned);
-                    site.version = name.unwrap_or_else(|| version.value().to_string());
-                }
-            })
-            .on(tls::CERTIFICATE, certificate)
-            // Without a certificate before that, they go on from an earlier connection.
-            .on(tls::DECRYPTED, |log, event| {
-                no_certificate(log, event, "resumed");
-            })
-            .on(tls::KEYS_MISSING, |log, event| {
-                no_certificate(log, event, "no key");
-            })
-            .on(CONNECTION_END, |log, end| {
-                log.open.remove(&end.id);
-            })
-            .on(http::REQUEST, |_, request| {
+    /// Notes the sites that TLS connects to.
+    fn sites(tls: Node<'_, Log, tls::Tls>) -> Node<'_, Log, tls::Tls> {
+        tls.on(tls::CLIENT_HELLO, |log, hello| {
+            if let Some(id) = hello.connection_id() {
+                let name = hello.value(tls::SERVER_NAME);
+                let name = name.map_or("(no name)".to_owned(), |name| clean(&name.to_string()));
+                let version = "TLS".to_owned();
+                log.open.insert(id, Site { name, version });
+            }
+        })
+        .on(tls::SERVER_HELLO, |log, hello| {
+            let site = hello.connection_id().and_then(|id| log.open.get_mut(&id));
+            // TLS 1.3 says so in an extension, and claims to be 1.2 otherwise.
+            let version = hello.field(tls::SUPPORTED_VERSION);
+            let version = version.or_else(|| hello.field(tls::VERSION));
+            if let (Some(site), Some(version)) = (site, version) {
+                let name = version.value_name().map(str::to_owned);
+                site.version = name.unwrap_or_else(|| version.value().to_string());
+            }
+        })
+        .on(tls::CERTIFICATE, certificate)
+        // Without a certificate before that, they go on from an earlier connection.
+        .on(tls::DECRYPTED, |log, event| {
+            no_certificate(log, event, "resumed");
+        })
+        .on(tls::KEYS_MISSING, |log, event| {
+            no_certificate(log, event, "no key");
+        })
+    }
+
+    /// Shows the sites of plain HTTP.
+    fn requests(http: Node<'_, Log, http::Http>) {
+        http.on(
+            http::REQUEST,
+            |_, request: &mut Notice<'_, ProtocolEvent<'_>>| {
                 if let Some(host) = http::header(request, "host") {
                     show(request, &clean(&host.to_string()), "HTTP", "not encrypted");
                 }
-            });
+            },
+        );
+    }
+
+    fn logger(keys: KeyLog) -> Result<Parallel, BuildError> {
+        let keys = Arc::new(keys);
+        let log = Tap::per_worker(|_| Log::default()).graph(|g| graph(g, &keys));
         // Each line is shown as it comes, so nothing is taken back at the end.
         let (builder, _) = Mola::new(registry()).tap(log);
         // With more workers, each would only know the authorities that it saw itself.

@@ -200,20 +200,23 @@ fn payloads_can_be_left_alone() {
     let found = run_with(Mola::new(registry()).stop_after([OUTER]), mola(), data);
     assert_eq!(protocols(&found), [OUTER], "and nothing left over");
 
-    let count = |builder: Builder, tap: Tap<usize>| {
-        let tap = tap.on(PACKET, |count, packet| {
-            *count += packet.packet_layers().count()
-        });
-        run_with(builder, tap, data)
-    };
-    let all = || Tap::new(0);
+    fn layers(count: &mut usize, packet: &mut PacketEvent<'_>) {
+        *count += packet.packet_layers().count();
+    }
+    let count = |builder: Builder, tap: Tap<usize>| run_with(builder, tap, data);
+    let all = || Tap::new(0).inspect(|i| i.packets(layers));
     assert_eq!(count(Mola::new(registry()), all()), 2);
     assert_eq!(count(Mola::new(registry()).stop_after([OUTER]), all()), 1);
     // A filter sees no further either.
     let graph = Graph::build(|g| {
         g.start(OUTER).then(INNER).with(LAST, b'o');
     });
-    let inside = || Tap::new(0).graph(|g| g.include(graph.clone()));
+    let inside = || {
+        Tap::new(0).graph(|g| {
+            g.include(graph.clone());
+            g.on(PACKET, layers);
+        })
+    };
     assert_eq!(count(Mola::new(registry()), inside()), 2);
     let stopped = Mola::new(registry()).stop_after([OUTER]);
     assert_eq!(count(stopped, inside()), 0);

@@ -77,39 +77,56 @@ fn run(builder: Pair<Log>, port: u16, parts: &[Part<'_>], size: usize) -> (Log, 
     (mola.finish(), stats)
 }
 
+/// The nodes of a graph whose events are logged.
+type Nodes<'g, const H: usize, const T: usize> =
+    ([Node<'g, Log, http::Http>; H], [Node<'g, Log, tls::Tls>; T]);
+
 /// HTTP, which may open tunnels, or TLS, over TCP; nothing after them.
-fn plain(g: &GraphBuilder<Log>) {
+fn plain(g: &GraphBuilder<Log>) -> Nodes<'_, 1, 1> {
     let tcp = g.start(ipv4::Ipv4).then(tcp::Tcp);
-    tcp.branch().then(http::Http::new().follow_connect());
-    tcp.branch().then(tls::Tls::new());
+    let http = tcp.branch().then(http::Http::new().follow_connect());
+    ([http], [tcp.branch().then(tls::Tls::new())])
+}
+
+/// Logs what HTTP and TLS nodes find, and streams that nothing recognized.
+fn logged<const H: usize, const T: usize>(g: &GraphBuilder<Log>, (http, tls): Nodes<'_, H, T>) {
+    g.on(STREAM_UNRECOGNIZED, unrecognized);
+    for node in http {
+        node.on(http::REQUEST, log)
+            .on(http::RESPONSE, log)
+            .on(http::TUNNEL, log);
+    }
+    for node in tls {
+        node.on(tls::RECORD, log);
+    }
+}
+
+/// Logs everything that a graph of `nodes` finds.
+fn logging<const H: usize, const T: usize>(
+    nodes: impl for<'g> FnOnce(&'g GraphBuilder<Log>) -> Nodes<'g, H, T>,
+) -> Pair<Log> {
+    pair(registry(), Default::default()).graph(|g| logged(g, nodes(g)))
 }
 
 fn everything() -> Pair<Log> {
-    pair(registry(), Default::default())
-        .graph(plain)
-        .on(http::REQUEST, log)
-        .on(http::RESPONSE, log)
-        .on(http::TUNNEL, log)
-        .on(tls::RECORD, log)
-        .on(STREAM_UNRECOGNIZED, unrecognized)
+    logging(plain)
 }
 
 /// Reads what tunnels carry as TLS, or HTTP with tunnels of TLS, whichever it looks like.
-fn guess(g: &GraphBuilder<Log>) {
+fn guess(g: &GraphBuilder<Log>) -> Nodes<'_, 2, 2> {
     let proxy = g
-        .start(ipv4::IPV4)
-        .then(tcp::TCP)
+        .start(ipv4::Ipv4)
+        .then(tcp::Tcp)
         .then(http::Http::new().follow_connect());
     let raw = proxy.then(Raw::new());
-    raw.branch().then(tls::Tls::new());
-    raw.branch()
-        .then(http::Http::new().follow_connect())
-        .then(Raw::new())
-        .then(tls::Tls::new());
+    let tls = raw.branch().then(tls::Tls::new());
+    let inner = raw.branch().then(http::Http::new().follow_connect());
+    let inner_tls = inner.then(Raw::new()).then(tls::Tls::new());
+    ([proxy, inner], [tls, inner_tls])
 }
 
 fn guessing() -> Pair<Log> {
-    everything().graph(guess)
+    logging(guess)
 }
 
 const CONNECT: &[u8] = b"CONNECT a:443 HTTP/1.1\r\n\r\n";
@@ -142,21 +159,21 @@ fn a_guess_finds_what_is_inside() {
 fn nothing_is_read_unless_asked() {
     let parts = [Client(CONNECT), Server(YES), Client(HELLO), Server(ANSWER)];
     assert_eq!(run(everything(), 80, &parts, 1400).0, OPENED);
-    let builder = pair(registry(), Default::default())
-        .graph(plain)
-        .on(tls::RECORD, log);
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        plain(g).1[0].on(tls::RECORD, log);
+    });
     assert!(run(builder, 80, &parts, 1400).0.is_empty());
 }
 
 #[test]
 fn one_node_after_the_raw_stream_reads_it() {
     let choosing = || {
-        everything().graph(|g| {
-            g.start(ipv4::IPV4)
-                .then(tcp::TCP)
-                .then(http::Http::new().follow_connect())
-                .then(Raw::new())
-                .then(tls::Tls::new());
+        logging(|g| {
+            let http = g
+                .start(ipv4::Ipv4)
+                .then(tcp::Tcp)
+                .then(http::Http::new().follow_connect());
+            ([http], [http.then(Raw::new()).then(tls::Tls::new())])
         })
     };
     // Other bytes than a guess would take for TLS.
@@ -173,21 +190,19 @@ fn one_node_after_the_raw_stream_reads_it() {
 #[test]
 fn a_tunnel_carries_a_raw_stream() {
     // Not TLS, though it looks like it: what is inside is not known to HTTP.
-    let builder = everything().graph(|g| {
-        g.start(ipv4::IPV4)
-            .then(tcp::TCP)
-            .then(http::Http::new().follow_connect())
-            .then(tls::Tls::new());
+    let builder = logging(|g| {
+        let http = g
+            .start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then(http::Http::new().follow_connect());
+        ([http], [http.then(tls::Tls::new())])
     });
     let parts = [Client(CONNECT), Server(YES), Client(HELLO), Server(ANSWER)];
     assert_eq!(run(builder, 80, &parts, 1400).0, OPENED);
     // Nor without following tunnels.
-    let builder = everything().graph(|g| {
-        g.start(ipv4::IPV4)
-            .then(tcp::TCP)
-            .then(http::Http::new())
-            .then(Raw::new())
-            .then(tls::Tls::new());
+    let builder = logging(|g| {
+        let http = g.start(ipv4::Ipv4).then(tcp::Tcp).then(http::Http::new());
+        ([http], [http.then(Raw::new()).then(tls::Tls::new())])
     });
     assert_eq!(run(builder, 80, &parts, 1400).0, OPENED);
 }
@@ -203,9 +218,10 @@ fn a_guess_can_find_nothing() {
     let found = run(guessing(), 80, &parts, 1400).0;
     assert_eq!(found[3..], ["19 unrecognized 220 ready\r\n"], "once");
     // Known, but nobody wants to see it.
-    let builder = pair(registry(), Default::default())
-        .graph(guess)
-        .on(STREAM_UNRECOGNIZED, unrecognized);
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        guess(g);
+        g.on(STREAM_UNRECOGNIZED, unrecognized);
+    });
     let parts = [Client(CONNECT), Server(YES), Client(HELLO)];
     assert!(run(builder, 80, &parts, 1400).0.is_empty());
 }
@@ -266,11 +282,13 @@ fn connections_that_clearly_are_something_else() {
 
 #[test]
 fn a_panic_in_a_callback_is_caught() {
-    let builder = guessing()
-        .on(STREAM_UNRECOGNIZED, |_, _| panic!("on purpose"))
-        .on(PANICKED, |log: &mut Log, what| {
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        logged(g, guess(g));
+        g.on(STREAM_UNRECOGNIZED, |_, _| panic!("on purpose"));
+        g.on(PANICKED, |log: &mut Log, what| {
             log.push(what.message.clone())
         });
+    });
     let parts = [Client(CONNECT), Server(YES), Client(b"hi")];
     let found = run(builder, 80, &parts, 1400).0;
     assert_eq!(found[3..], ["26 unrecognized hi", "on purpose"]);

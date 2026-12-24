@@ -100,37 +100,98 @@ fn new() -> Pair<Log> {
     pair(registry, Default::default())
 }
 
-/// Veiled connections, whose insides nobody asks for.
-fn everything() -> Pair<Log> {
-    new()
-        .graph(|g| {
-            g.start(ipv4::Ipv4).then(tcp::Tcp).then(veil::Veil);
-        })
-        .on(OPENED, log)
-        .on(http::REQUEST, log)
-        .on(http::RESPONSE, log)
-        .on(http::END, log)
+/// The nodes of a graph whose events the tests wait for.
+#[derive(Default)]
+struct Nodes<'g> {
+    tcp: Vec<Node<'g, Log, tcp::Tcp>>,
+    veils: Vec<Node<'g, Log, veil::Veil>>,
+    http: Vec<Node<'g, Log, http::Http>>,
+}
+
+/// A graph whose nodes `more` sets up.
+fn with(
+    graph: impl for<'g> FnOnce(&'g GraphBuilder<Log>) -> Nodes<'g>,
+    more: impl for<'g> FnOnce(&'g GraphBuilder<Log>, Nodes<'g>),
+) -> Pair<Log> {
+    new().graph(|g| more(g, graph(g)))
+}
+
+/// TCP alone.
+fn bare(g: &GraphBuilder<Log>) -> Nodes<'_> {
+    let tcp = g.start(ipv4::Ipv4).then(tcp::Tcp);
+    Nodes {
+        tcp: vec![tcp],
+        ..Nodes::default()
+    }
+}
+
+/// Veiled connections.
+fn veiled(g: &GraphBuilder<Log>) -> Nodes<'_> {
+    let tcp = g.start(ipv4::Ipv4).then(tcp::Tcp);
+    Nodes {
+        tcp: vec![tcp],
+        veils: vec![tcp.then(veil::Veil)],
+        ..Nodes::default()
+    }
 }
 
 /// Reads what veils carry as HTTP or another veil of HTTP, whichever it looks like, and the
 /// same in the raw streams of HTTP tunnels, and in tunnels in those.
-fn deep(g: &GraphBuilder<Log>) {
-    fn veils<'g>(at: impl Into<Ends<'g, Log>>) {
-        let veil = at.into().then(VEIL);
-        veil.branch().then(http::HTTP);
-        veil.branch().then(VEIL).then(http::HTTP);
+fn deep(g: &GraphBuilder<Log>) -> Nodes<'_> {
+    fn veils<'g>(nodes: &mut Nodes<'g>, at: impl Into<Ends<'g, Log>>) {
+        let veil = at.into().then(veil::Veil);
+        nodes.http.push(veil.branch().then(http::Http::new()));
+        let inner = veil.branch().then(veil::Veil);
+        nodes.http.push(inner.then(http::Http::new()));
+        nodes.veils.extend([veil, inner]);
     }
-    let tcp = g.start(ipv4::IPV4).then(tcp::TCP);
-    veils(tcp.branch());
+    let mut nodes = Nodes::default();
+    let tcp = g.start(ipv4::Ipv4).then(tcp::Tcp);
+    veils(&mut nodes, tcp.branch());
     let proxy = tcp.branch().then(http::Http::new().follow_connect());
     let raw = proxy.then(Raw::new());
-    veils(raw.branch());
+    veils(&mut nodes, raw.branch());
     let inner = raw.branch().then(http::Http::new().follow_connect());
-    veils(inner.then(Raw::new()));
+    veils(&mut nodes, inner.then(Raw::new()));
+    nodes.tcp.push(tcp);
+    nodes.http.extend([proxy, inner]);
+    nodes
+}
+
+/// Logs with `how` what veils open and what HTTP finds.
+fn logged(nodes: Nodes<'_>, how: fn(&mut Log, &mut Notice<'_, ProtocolEvent<'_>>)) {
+    for veil in nodes.veils {
+        veil.on(OPENED, how);
+    }
+    for http in nodes.http {
+        http.on(http::REQUEST, how)
+            .on(http::RESPONSE, how)
+            .on(http::END, how);
+    }
+}
+
+/// Veiled connections, whose insides nobody asks for.
+fn everything() -> Pair<Log> {
+    with(veiled, |_, nodes| logged(nodes, log))
 }
 
 fn guessing() -> Pair<Log> {
-    everything().graph(deep)
+    with(deep, |_, nodes| logged(nodes, log))
+}
+
+/// What veils hide, given to `callback`.
+fn hidden(
+    callback: impl for<'a, 'b> Fn(&'b mut Log, &'b mut Notice<'a, StreamData<'a>>)
+    + Copy
+    + Send
+    + Sync
+    + 'static,
+) -> Pair<Log> {
+    with(veiled, move |_, nodes| {
+        for veil in nodes.veils {
+            veil.on(veil::STREAM_DATA, callback);
+        }
+    })
 }
 
 fn run_on(port: u16, builder: Pair<Log>, parts: &[Part<'_>], size: usize) -> (Log, Stats) {
@@ -190,16 +251,20 @@ fn nothing_is_read_unless_asked() {
     let parts = [Client(OPEN), Client(&get), Server(&ok)];
     assert_eq!(run(everything(), &parts), ["<0:2 opened"]);
     let what = || hide(b"what");
-    let choosing = everything()
-        .graph(|g| {
-            g.start(ipv4::IPV4)
-                .then(tcp::TCP)
-                .then(VEIL)
-                .then(http::HTTP);
-        })
-        .on(STREAM_UNRECOGNIZED, log_data);
+    fn veiled_http(g: &GraphBuilder<Log>) -> Nodes<'_> {
+        let mut nodes = veiled(g);
+        nodes.http.push(nodes.veils[0].then(http::Http::new()));
+        nodes
+    }
+    let choosing = with(veiled_http, |g, nodes| {
+        logged(nodes, log);
+        g.on(STREAM_UNRECOGNIZED, log_data);
+    });
     assert_eq!(run(choosing, &parts).len(), 5);
-    let guessing = guessing().on(STREAM_UNRECOGNIZED, log_data);
+    let guessing = with(deep, |g, nodes| {
+        logged(nodes, log);
+        g.on(STREAM_UNRECOGNIZED, log_data);
+    });
     let found = run(guessing, &[Client(OPEN), Server(&what())]);
     assert_eq!(found, ["<0:2 opened", ">1:0 what"]);
 }
@@ -210,14 +275,17 @@ fn the_bytes_themselves() {
     let parts = [Client(OPEN), Client(&get), Server(&ok), Client(&get)];
     let expected = ["<1:0 anything", ">1:0 at all", "<1:8 anything"];
     // Nothing else has to be registered, or asked for.
-    assert_eq!(run(new().on(veil::STREAM_DATA, log_data), &parts), expected);
-    let catching = new()
-        .on(veil::STREAM_DATA, log_data)
-        .on(PANICKED, |_, _| {});
+    assert_eq!(run(hidden(log_data), &parts), expected);
+    let catching = with(veiled, |g, nodes| {
+        nodes.veils[0].on(veil::STREAM_DATA, log_data);
+        g.on(PANICKED, |_, _| {});
+    });
     assert_eq!(run(catching, &parts), expected);
     // The connection's own bytes are something else.
-    let raw = new().on(tcp::STREAM_DATA, |log: &mut Log, data| {
-        log.push(data.bytes.len().to_string());
+    let raw = with(veiled, |_, nodes| {
+        nodes.tcp[0].on(tcp::STREAM_DATA, |log, data| {
+            log.push(data.bytes.len().to_string());
+        });
     });
     assert_eq!(run(raw, &parts), ["5", "10", "8", "10"]);
 }
@@ -255,7 +323,13 @@ fn after_lost_bytes_only_the_other_side_goes_on() {
         Client(&get),
         Server(&ok),
     ];
-    let found = run(guessing().on(veil::STREAM_DATA, log_data), &parts);
+    let guessing = with(deep, |_, nodes| {
+        for veil in &nodes.veils {
+            veil.on(veil::STREAM_DATA, log_data);
+        }
+        logged(nodes, log);
+    });
+    let found = run(guessing, &parts);
     let from_client = found.iter().filter(|line| line.starts_with("<1"));
     assert_eq!(from_client.count(), 3, "one request: {found:?}");
     assert!(found.contains(&">1:0 response".into()), "{found:?}");
@@ -266,7 +340,7 @@ fn nothing_comes_of_an_error() {
     let bad = [b"\x02x".as_slice(), &[!b'h', !b'i']].concat();
     let good = hide(b"good");
     let parts = [Client(OPEN), Client(&good), Client(&bad), Client(&good)];
-    let (found, stats) = run_on(PORT, new().on(veil::STREAM_DATA, log_data), &parts, 1400);
+    let (found, stats) = run_on(PORT, hidden(log_data), &parts, 1400);
     assert_eq!(found, ["<1:0 good"]);
     assert_eq!(stats.errors, [(VEIL, 1)]);
 }
@@ -313,12 +387,9 @@ fn log_numbered_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     ));
 }
 
+/// Reads deep, logging numbered events.
 fn numbered() -> Pair<Log> {
-    new()
-        .on(OPENED, log_numbered)
-        .on(http::REQUEST, log_numbered)
-        .on(http::RESPONSE, log_numbered)
-        .on(http::END, log_numbered)
+    with(deep, |_, nodes| logged(nodes, log_numbered))
 }
 
 #[test]
@@ -348,7 +419,7 @@ fn many_at_once() {
         "Some(7) >1:0 response",
         "Some(7) >1:38 end",
     ];
-    let reading = || numbered().graph(deep);
+    let reading = numbered;
     for size in [1400, 1] {
         assert_eq!(run_on(PORT, reading(), &parts, size).0, expected);
     }
@@ -359,10 +430,7 @@ fn many_at_once() {
         about(b'B', 3, &both),
     ]
     .concat();
-    let found = run(
-        new().on(veil::STREAM_DATA, log_numbered_data),
-        &[Client(&client)],
-    );
+    let found = run(hidden(log_numbered_data), &[Client(&client)]);
     let ok = String::from_utf8_lossy(OK);
     let expected = [3, 4].map(|n| format!("Some({n}) <1:0 {ok}"));
     assert_eq!(found, expected);
@@ -384,7 +452,7 @@ fn each_ends_on_its_own() {
         about(b'D', 2, b"more"),
     ]
     .concat();
-    let reading = || numbered().graph(deep);
+    let reading = numbered;
     let ends = |parts: &[Part<'_>]| {
         let (found, stats) = run_on(PORT, reading(), parts, 1400);
         assert_eq!(stats.errors, []);
@@ -402,10 +470,7 @@ fn each_ends_on_its_own() {
 #[test]
 fn what_a_reset_comes_with_is_passed_on() {
     let client = [about(b'O', 1, b""), about(b'R', 1, b"last words")].concat();
-    let found = run(
-        new().on(veil::STREAM_DATA, log_numbered_data),
-        &[Client(&client)],
-    );
+    let found = run(hidden(log_numbered_data), &[Client(&client)]);
     assert_eq!(found, ["Some(1) <1:0 last words"]);
 }
 
@@ -413,7 +478,7 @@ fn what_a_reset_comes_with_is_passed_on() {
 fn the_innermost_number_counts() {
     let inside = [about(b'O', 5, b""), about(b'D', 5, GET)].concat();
     let plain = [OPEN, &hide(GET)].concat();
-    let reading = || numbered().graph(deep);
+    let reading = numbered;
     // What opened, leaving out what is read inside.
     let run = |builder, parts: &[Part<'_>]| {
         let found = run(builder, parts).into_iter();
@@ -448,8 +513,7 @@ fn only_so_many_are_open() {
         about(b'D', 4, b"there is room again"),
     ]
     .concat();
-    let builder = new().on(veil::STREAM_DATA, log_numbered_data);
-    let builder = builder.connection_limits(limits);
+    let builder = hidden(log_numbered_data).connection_limits(limits);
     let (found, stats) = run_on(PORT, builder, &[Client(&messages)], 1400);
     assert_eq!(found, ["Some(4) <1:0 there is room again"]);
     assert_eq!(stats.connections.inner_refused, 1);
@@ -458,8 +522,7 @@ fn only_so_many_are_open() {
     let more = [about(b'O', 2, b""), about(b'O', 3, b"")].concat();
     for (close, refused) in [(Server(&end), 0), (Client(&end), 1)] {
         let parts = [Client(&open), Client(&end), close, Client(&more)];
-        let builder = new().on(veil::STREAM_DATA, log_numbered_data);
-        let builder = builder.connection_limits(limits);
+        let builder = hidden(log_numbered_data).connection_limits(limits);
         let (_, stats) = run_on(PORT, builder, &parts, 1400);
         assert_eq!(stats.connections.inner_refused, refused);
     }
@@ -476,7 +539,7 @@ fn lost_bytes_end_that_side_of_all() {
         Client(&data),
         Server(&data),
     ];
-    let found = run(new().on(veil::STREAM_DATA, log_numbered_data), &parts);
+    let found = run(hidden(log_numbered_data), &parts);
     let expected = [
         "Some(1) <1:0 a",
         "Some(2) <1:0 b",
@@ -491,9 +554,12 @@ fn only_what_is_asked_for_is_followed() {
     // Veil would find a mistake in this.
     let parts = [Client(OPEN), Client(b"\x01xy")];
     let count = |log: &mut Log, _: &mut Notice<'_, StreamData<'_>>| log.push("data".into());
-    let (found, stats) = run_on(PORT, new().on(tcp::STREAM_DATA, count), &parts, 1400);
+    let tcp = with(bare, move |_, nodes| {
+        nodes.tcp[0].on(tcp::STREAM_DATA, count);
+    });
+    let (found, stats) = run_on(PORT, tcp, &parts, 1400);
     assert_eq!((found.len(), stats.errors), (2, vec![]));
-    let (found, stats) = run_on(PORT, new().on(veil::STREAM_DATA, count), &parts, 1400);
+    let (found, stats) = run_on(PORT, hidden(count), &parts, 1400);
     assert_eq!((found.len(), stats.errors), (0, vec![(VEIL, 1)]));
 }
 
@@ -521,20 +587,24 @@ fn paths_have_every_protocol() {
     fn note(log: &mut Log, path: Stack<'_>) {
         log.push(path.to_string());
     }
-    let watch = |builder: Pair<Log>| {
-        builder
-            .graph(deep)
-            .on(http::REQUEST, |log, e| {
-                note(log, e.stack().from_connection())
-            })
-            .on(veil::STREAM_DATA, |log, e| {
-                note(log, e.stack().from_connection())
-            })
+    let watch = || {
+        with(deep, |_, nodes| {
+            for http in nodes.http {
+                http.on(http::REQUEST, |log, e| {
+                    note(log, e.stack().from_connection())
+                });
+            }
+            for veil in nodes.veils {
+                veil.on(veil::STREAM_DATA, |log, e| {
+                    note(log, e.stack().from_connection())
+                });
+            }
+        })
     };
     let around =
         |number, data: &[u8]| [about(b'O', number, b""), about(b'D', number, data)].concat();
     let inside = around(5, GET);
-    let found = run(watch(new()), &[Client(&around(9, &inside))]);
+    let found = run(watch(), &[Client(&around(9, &inside))]);
     let expected = [
         "tcp > veil > veil[9]",
         "tcp > veil > veil[9] > veil > veil[5]",
@@ -553,7 +623,7 @@ fn paths_have_every_protocol() {
         Server(agreed),
         Client(&hidden),
     ];
-    let found = run_on(80, watch(new()), &parts, 1400).0;
+    let found = run_on(80, watch(), &parts, 1400).0;
     let expected = [
         "tcp > http",
         "tcp > http > http",
@@ -564,23 +634,24 @@ fn paths_have_every_protocol() {
 
     // Nothing fits what comes in the tunnel.
     let parts = [Client(connect), Server(agreed), Client(b"\0\0\0\0")];
-    let builder = new()
-        .graph(deep)
-        .on(STREAM_UNRECOGNIZED, |log: &mut Log, data| {
+    let builder = with(deep, |g, _| {
+        g.on(STREAM_UNRECOGNIZED, |log: &mut Log, data| {
             let path = data.stack().from_connection();
             assert!(path.contains(http::HTTP) && !path.contains(VEIL));
             let first = path.protocols().next().map(|entry| entry.protocol);
             assert_eq!((path.len(), first), (2, Some(tcp::TCP)));
             note(log, path);
         });
+    });
     assert_eq!(run_on(80, builder, &parts, 1400).0, ["tcp > http"]);
 
     // Events about connections, and about layers.
-    let builder = new()
-        .on(CONNECTION_START, |log, e| {
+    let builder = with(bare, |g, nodes| {
+        g.on(CONNECTION_START, |log, e| {
             note(log, e.stack().from_connection())
-        })
-        .on(tcp::LAYER, |log, e| note(log, e.stack().from_connection()));
+        });
+        nodes.tcp[0].on(tcp::LAYER, |log, e| note(log, e.stack().from_connection()));
+    });
     assert_eq!(run(builder, &[Client(b"x")]), ["", "tcp"]);
 }
 
@@ -593,17 +664,21 @@ fn earlier_protocols_do_not_use_up_memory() {
     // One is read further, and one waits for what comes next.
     let hidden = [OPEN, &hide(GET)].concat();
     let count: u16 = 2000;
-    let mut mola = new()
-        .connection_limits(ConnectionLimits {
-            connections: 4,
-            stream_memory: 16 << 10,
-            ..ConnectionLimits::default()
-        })
-        .graph(deep)
-        .on(http::TUNNEL, |log: &mut Log, _| log.push("tunnel".into()))
-        .on(OPENED, |log, _| log.push("opened".into()))
-        .build()
-        .unwrap();
+    let mut mola = with(deep, |_, nodes| {
+        for http in nodes.http {
+            http.on(http::TUNNEL, |log, _| log.push("tunnel".into()));
+        }
+        for veil in nodes.veils {
+            veil.on(OPENED, |log, _| log.push("opened".into()));
+        }
+    })
+    .connection_limits(ConnectionLimits {
+        connections: 4,
+        stream_memory: 16 << 10,
+        ..ConnectionLimits::default()
+    })
+    .build()
+    .unwrap();
     for n in 0..count {
         let mut all = parts.to_vec();
         if n % 2 == 0 {

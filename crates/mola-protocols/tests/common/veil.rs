@@ -11,11 +11,12 @@ use mola_protocols::tcp;
 pub const VEIL: ProtocolId = ProtocolId::new("veil");
 
 /// What follows is hidden. Has the name that one side sent.
-pub const OPENED: EventId = EventId::new(VEIL, "opened");
+#[allow(dead_code)]
+pub const OPENED: Event<Veil> = Event::new(VEIL, "opened");
 
 /// What is hidden.
 #[allow(dead_code)]
-pub const STREAM_DATA: OnStreamData = OnStreamData::new(VEIL);
+pub const STREAM_DATA: OnStreamData<Veil> = OnStreamData::of(VEIL);
 
 pub const PORT: u16 = 7002;
 
@@ -41,7 +42,7 @@ impl StreamProtocol for Veil {
     }
 
     fn events(&self) -> &'static [EventId] {
-        &[OPENED]
+        events![OPENED]
     }
 
     fn has_inner(&self) -> bool {
@@ -49,7 +50,7 @@ impl StreamProtocol for Veil {
     }
 
     fn opening_events(&self) -> &'static [EventId] {
-        &[OPENED]
+        events![OPENED]
     }
 
     fn probe(&self, data: &[u8]) -> Probe {
@@ -86,7 +87,7 @@ impl StreamDissector for Reader {
         match kind {
             b'o' => {
                 assert!(context.remember(contents, 2..2 + contents.len()));
-                context.open_inner(OPENED);
+                context.open_inner(OPENED.id());
                 context.forget();
             }
             b'd' | b'x' if context.wants_inner() => {
@@ -119,7 +120,7 @@ fn numbered(kind: u8, number: u16, contents: &[u8], context: &mut StreamContext<
     match kind {
         b'O' => {
             assert!(context.remember(contents, 4..4 + contents.len()));
-            context.open_inner(OPENED);
+            context.open_inner(OPENED.id());
             context.forget();
         }
         b'D' => add(context, contents),

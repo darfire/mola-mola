@@ -95,24 +95,41 @@ const IP: &[ProtocolId] = &[ethernet::ETHERNET, ipv4::IPV4];
 const TCP: &[ProtocolId] = &[ethernet::ETHERNET, ipv4::IPV4, tcp::TCP];
 const UDP: &[ProtocolId] = &[ethernet::ETHERNET, ipv4::IPV4, udp::UDP];
 
+/// The nodes of [`graph`] that callbacks wait at.
+struct Nodes<'g, C> {
+    arp: Node<'g, C, arp::Arp>,
+    tcp: Node<'g, C, tcp::Tcp>,
+}
+
 /// ARP, and TCP and UDP over IPv4, all in Ethernet.
-fn graph<C>(g: &GraphBuilder<C>) {
+fn graph<C>(g: &GraphBuilder<C>) -> Nodes<'_, C> {
     let frames = g.start(ethernet::Ethernet);
-    frames.branch().then(arp::Arp);
+    let arp = frames.branch().then(arp::Arp);
     let ip = frames.branch().then(ipv4::Ipv4);
-    ip.branch().then(tcp::Tcp);
+    let tcp = ip.branch().then(tcp::Tcp);
     ip.branch().then(udp::Udp);
+    Nodes { arp, tcp }
+}
+
+/// TCP over IPv4 in Ethernet, which must pass these tests.
+fn tcp_path<C>(
+    g: &GraphBuilder<C>,
+    tests: impl IntoIterator<Item = Test>,
+) -> Node<'_, C, tcp::Tcp> {
+    let tcp = g.start(ethernet::Ethernet).then(ipv4::Ipv4).then(tcp::Tcp);
+    tests.into_iter().fold(tcp, Node::test)
 }
 
 /// The numbers of the packets that a graph of these lets through.
 fn passing<G: Into<Graph>>(stacks: impl IntoIterator<Item = G>, datas: &[Vec<u8>]) -> Vec<u64> {
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Vec::new())
-            .graph(|g| stacks.into_iter().for_each(|graph| g.include(graph)))
-            .on(PACKET, |seen: &mut Vec<u64>, event| {
+        Tap::new(Vec::new()).graph(|g| {
+            stacks.into_iter().for_each(|graph| g.include(graph));
+            g.on(PACKET, |seen: &mut Vec<u64>, event| {
                 seen.push(event.packet.number);
-            }),
+            });
+        }),
     )
     .unwrap();
     run(&mut mola, datas);
@@ -123,15 +140,17 @@ fn passing<G: Into<Graph>>(stacks: impl IntoIterator<Item = G>, datas: &[Vec<u8>
 fn callbacks_share_the_state_and_run_in_order() {
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(vec!["start".to_string()])
-            .graph(graph)
-            .on(PACKET, |log: &mut Vec<String>, event| {
+        Tap::new(vec!["start".to_string()]).graph(|g| {
+            g.on(PACKET, |log: &mut Vec<String>, event| {
                 log.push(format!("packet {}", event.packet.number));
-            })
-            .on(arp::LAYER, |log, layer| {
-                log.push(format!("arp {}", layer.value(arp::OPERATION).unwrap()));
-            })
-            .on(arp::LAYER, |log, _| log.push("again".into())),
+            });
+            graph(g)
+                .arp
+                .on(arp::LAYER, |log, layer| {
+                    log.push(format!("arp {}", layer.value(arp::OPERATION).unwrap()));
+                })
+                .on(arp::LAYER, |log, _| log.push("again".into()));
+        }),
     )
     .unwrap();
     run(&mut mola, &[arp_request(), over_ip(17, &udp(1, 2, b"x"))]);
@@ -148,9 +167,9 @@ fn callbacks_share_the_state_and_run_in_order() {
 fn packet_layers_are_found_on_demand() {
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Vec::new())
-            .graph(graph)
-            .on(PACKET, |seen: &mut Vec<String>, event| {
+        Tap::new(Vec::new()).graph(|g| {
+            graph(g);
+            g.on(PACKET, |seen: &mut Vec<String>, event| {
                 let names: Vec<_> = event.packet_layers().map(|l| l.protocol.name()).collect();
                 seen.push(names.join(" "));
                 // Asking again starts over, and stopping early is fine.
@@ -160,7 +179,8 @@ fn packet_layers_are_found_on_demand() {
                     Some(value.into_owned())
                 });
                 seen.push(format!("{port:?}"));
-            }),
+            });
+        }),
     )
     .unwrap();
     run(&mut mola, &[over_ip(6, &tcp(5, 80, 0, 0x10, b"hi"))]);
@@ -259,12 +279,26 @@ fn filters_tell_tunnels_apart() {
     // Layers found before the filter was decided are still reported, in order.
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Vec::new())
-            .graph(|g| g.include(tunneled))
-            .on(udp::LAYER, |log: &mut Vec<&str>, _| log.push("udp"))
-            .on(ethernet::LAYER, |log, _| log.push("ethernet"))
-            .on(vxlan::LAYER, |log, _| log.push("vxlan"))
-            .on(tcp::LAYER, |log, _| log.push("tcp")),
+        Tap::new(Vec::new()).graph(|g| {
+            // The same graph as `tunneled`.
+            fn ethernet(log: &mut Vec<&str>, _: &mut Notice<'_, Layer<'_>>) {
+                log.push("ethernet");
+            }
+            g.start(ethernet::Ethernet)
+                .on(ethernet::LAYER, ethernet)
+                .then(ipv4::Ipv4)
+                .then(udp::Udp)
+                .with(udp::DST_PORT, 4789u16)
+                .on(udp::LAYER, |log, _| log.push("udp"))
+                .then(vxlan::Vxlan)
+                .on(vxlan::LAYER, |log, _| log.push("vxlan"))
+                .then(ethernet::Ethernet)
+                .on(ethernet::LAYER, ethernet)
+                .then(ipv4::Ipv4)
+                .then(tcp::Tcp)
+                .test(tcp::port(443))
+                .on(tcp::LAYER, |log, _| log.push("tcp"));
+        }),
     )
     .unwrap();
     run(&mut mola, &datas[..1]);
@@ -347,22 +381,26 @@ fn fragments_are_judged_once_whole() {
     assert_eq!(passing([path(IP, [address])], &datas), [1, 2, 3, 4, 5, 6]);
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Vec::new())
-            .graph(|g| g.include(path(UDP, [udp::port(55)])))
-            .on(ipv4::LAYER, |log: &mut Vec<String>, layer| {
-                log.push(format!("{} ip", layer.packet));
-            })
-            .on(udp::LAYER, |log, layer| {
-                let pieces = match &layer.origin {
-                    Origin::Reassembled(pieces) => pieces.len(),
-                    _ => 0,
-                };
-                log.push(format!("{} udp {} {pieces}", layer.packet, layer.len));
-            })
-            .on(PACKET, |log, event| {
+        Tap::new(Vec::new()).graph(|g| {
+            g.start(ethernet::Ethernet)
+                .then(ipv4::Ipv4)
+                .on(ipv4::LAYER, |log: &mut Vec<String>, layer| {
+                    log.push(format!("{} ip", layer.packet));
+                })
+                .then(udp::Udp)
+                .test(udp::port(55))
+                .on(udp::LAYER, |log, layer| {
+                    let pieces = match &layer.origin {
+                        Origin::Reassembled(pieces) => pieces.len(),
+                        _ => 0,
+                    };
+                    log.push(format!("{} udp {} {pieces}", layer.packet, layer.len));
+                });
+            g.on(PACKET, |log, event| {
                 let count = event.packet_layers().count();
                 log.push(format!("{} packet {count}", event.packet.number));
-            }),
+            });
+        }),
     )
     .unwrap();
     run(&mut mola, &datas);
@@ -443,19 +481,42 @@ fn only_needed_layers_are_parsed() {
         let seen = mola.finish();
         (PARSED.load(Ordering::Relaxed) - before, seen)
     };
-    let count = |seen: &mut usize, _: &mut Notice<'_, Layer<'_>>| *seen += 1;
+    fn count(seen: &mut usize, _: &mut Notice<'_, Layer<'_>>) {
+        *seen += 1;
+    }
+    fn packets(seen: &mut usize, _: &mut PacketEvent<'_>) {
+        *seen += 1;
+    }
     let mola = || pair(with_counted(), Default::default());
     assert_eq!(parsed(mola()), (0, 0), "nothing registered");
-    let packets = |seen: &mut usize, _: &mut PacketEvent<'_>| *seen += 1;
-    assert_eq!(parsed(mola().on(PACKET, packets)), (0, 2));
-    assert_eq!(parsed(mola().on(arp::LAYER, count)), (0, 1));
-    assert_eq!(parsed(mola().on(ipv4::LAYER, count)), (0, 1));
-    assert_eq!(parsed(mola().on(CONNECTION_START, |_, _| {})), (0, 0));
-    let filtered = mola()
-        .graph(|g| g.include(path(TCP, [tcp::port(1)])))
-        .on(PACKET, packets);
+    assert_eq!(parsed(mola().inspect(|i| i.packets(packets))), (0, 2));
+    // What a graph does not reach is not parsed.
+    let arp = mola().graph(|g| {
+        graph(g).arp.on(arp::LAYER, count);
+    });
+    assert_eq!(parsed(arp), (0, 1));
+    let ip = mola().graph(|g| {
+        g.start(ethernet::Ethernet)
+            .then(ipv4::Ipv4)
+            .on(ipv4::LAYER, count);
+    });
+    assert_eq!(parsed(ip), (0, 1));
+    let connections = mola().graph(|g| {
+        graph(g);
+        g.on(CONNECTION_START, |_, _| {});
+    });
+    assert_eq!(parsed(connections), (0, 0));
+    let filtered = mola().graph(|g| {
+        tcp_path(g, [tcp::port(1)]);
+        g.on(PACKET, packets);
+    });
     assert_eq!(parsed(filtered), (0, 0));
-    let counted = mola().on(OnLayer::new(COUNTED), count);
+    let counted = mola().graph(|g| {
+        g.start(ethernet::Ethernet)
+            .then(ipv4::Ipv4)
+            .then(COUNTED)
+            .on(OnLayer::new(COUNTED), count);
+    });
     assert_eq!(parsed(counted), (1, 1));
 }
 
@@ -470,7 +531,9 @@ fn connections_and_streams_are_followed_only_if_asked() {
     ];
     let mut layers = one(
         Mola::new(registry()),
-        Tap::new(()).graph(graph).on(tcp::LAYER, |_, _| {}),
+        Tap::new(()).graph(|g| {
+            graph(g).tcp.on(tcp::LAYER, |_, _| {});
+        }),
     )
     .unwrap();
     run(&mut layers, &datas);
@@ -478,17 +541,18 @@ fn connections_and_streams_are_followed_only_if_asked() {
 
     let mut connections = one(
         Mola::new(registry()),
-        Tap::new(Vec::new())
-            .graph(graph)
-            .on(CONNECTION_START, |log: &mut Vec<String>, start| {
+        Tap::new(Vec::new()).graph(|g| {
+            graph(g);
+            g.on(CONNECTION_START, |log: &mut Vec<String>, start| {
                 let (from, port) = (start.key(ipv4::SRC), start.key(tcp::DST_PORT));
                 let show = |v: Option<Value<'_>>| v.map_or("-".into(), |v| v.to_string());
                 let protocol = start.connection.protocol;
                 log.push(format!("{protocol} {} {}", show(from), show(port)));
-            })
-            .on(CONNECTION_END, |log, end| {
+            });
+            g.on(CONNECTION_END, |log, end| {
                 log.push(format!("{} {:?}", end.reason, end.packets));
-            }),
+            });
+        }),
     )
     .unwrap();
     run(&mut connections, &datas);
@@ -506,11 +570,11 @@ fn connections_and_streams_are_followed_only_if_asked() {
 
     let mut streams = one(
         Mola::new(registry()),
-        Tap::new(Vec::new())
-            .graph(graph)
-            .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+        Tap::new(Vec::<u8>::new()).graph(|g| {
+            graph(g).tcp.on(tcp::STREAM_DATA, |bytes, data| {
                 bytes.extend(&*data.bytes);
-            }),
+            });
+        }),
     )
     .unwrap();
     run(&mut streams, &datas);
@@ -531,11 +595,11 @@ fn filtered_packets_never_join_a_connection() {
     ];
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Vec::new())
-            .graph(|g| g.include(path(TCP, [tcp::port(443)])))
-            .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
+        Tap::new(Vec::<u8>::new()).graph(|g| {
+            tcp_path(g, [tcp::port(443)]).on(tcp::STREAM_DATA, |bytes, data| {
                 bytes.extend(&*data.bytes);
-            }),
+            });
+        }),
     )
     .unwrap();
     run(&mut mola, &datas);
@@ -570,10 +634,10 @@ fn mistakes_are_found_when_building() {
     let error = |builder: Pair<()>| builder.build().err();
     let mola = || pair(registry(), ());
     assert_eq!(error(mola()), None);
-    assert_eq!(
-        error(mola().on(OnLayer::new(OTHER), |_, _| {})),
-        Some(BuildError::UnknownProtocol(OTHER))
-    );
+    let waiting = mola().graph(|g| {
+        g.start(OTHER).on(OnLayer::new(OTHER), |_, _| {});
+    });
+    assert_eq!(error(waiting), Some(BuildError::UnknownProtocol(OTHER)));
     let filter = |graph: Graph| mola().graph(|g| g.include(graph));
     let other = path(&[OTHER], [Test::Is(FIELD, 1u8.into())]);
     assert_eq!(
@@ -596,18 +660,25 @@ fn taps_have_their_own_state_and_run_in_order() {
             log.push(format!("{name} {}", event.packet.number));
         }
     };
-    let ports = Tap::new(Vec::new())
-        .graph(graph)
-        .on(tcp::LAYER, |ports: &mut Vec<u16>, layer| {
+    let ports = Tap::new(Vec::new()).graph(|g| {
+        graph(g).tcp.on(tcp::LAYER, |ports: &mut Vec<u16>, layer| {
             if let Some(Value::Unsigned(port)) = layer.value(tcp::DST_PORT) {
                 ports.push(port as u16);
             }
         });
+    });
+    let packets = Tap::new(Vec::new()).graph(|g| {
+        graph(g);
+        g.on(PACKET, log("tap"));
+    });
     let (builder, packets) = pair(registry(), Default::default())
-        .graph(graph)
-        .on(PACKET, log("main"))
-        .tap(Tap::new(Vec::new()).graph(graph).on(PACKET, log("tap")));
-    let (builder, ports) = builder.on(PACKET, log("main again")).tap(ports);
+        .graph(|g| {
+            graph(g);
+            g.on(PACKET, log("main"));
+            g.on(PACKET, log("main again"));
+        })
+        .tap(packets);
+    let (builder, ports) = builder.tap(ports);
     let mut mola = builder.build().unwrap();
     run(&mut mola, &datas);
     assert_eq!(mola.state_of(ports), &[80]);
@@ -671,12 +742,13 @@ fn each_worker_has_a_copy_of_each_tap() {
         .collect();
     let seen = Arc::new(AtomicUsize::new(0));
     let all = Arc::clone(&seen);
-    let tap = Tap::per_worker(move |_| (0usize, Arc::clone(&all)))
-        .graph(graph)
-        .on(PACKET, |(own, all), _| {
+    let tap = Tap::per_worker(move |_| (0usize, Arc::clone(&all))).graph(|g| {
+        graph(g);
+        g.on(PACKET, |(own, all), _| {
             *own += 1;
             all.fetch_add(1, Ordering::Relaxed);
         });
+    });
     let (builder, _) = pair(registry(), ()).tap(tap);
     let packets = datas.iter().enumerate().map(|(i, data)| Packet {
         number: i as u64 + 1,
@@ -715,11 +787,10 @@ fn each_tap_has_its_own_filter() {
     ];
     let https = path(TCP, [tcp::port(443)]);
     let dns = path(UDP, [udp::port(53)]);
-    let streams = Tap::new(Vec::new())
-        .graph(|g| g.include(https.clone()))
-        .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
-            bytes.extend(&*data.bytes)
-        });
+    let streams = Tap::new(Vec::<u8>::new()).graph(|g| {
+        tcp_path(g, [tcp::port(443)])
+            .on(tcp::STREAM_DATA, |bytes, data| bytes.extend(&*data.bytes));
+    });
     // The application's own filter, without callbacks, keeps nothing from the others.
     let (builder, web) = pair(registry(), ())
         .graph(|g| g.include(dns.clone()))
@@ -733,8 +804,9 @@ fn each_tap_has_its_own_filter() {
     assert_eq!(mola.state_of(names), &[3]);
     assert_eq!(mola.state_of(all), &[1, 2, 3, 4]);
     assert_eq!(mola.state_of(streams), b"a");
-    // Port 80 joins a connection too: the tap without a filter took it.
-    assert_eq!(mola.connection_stats().started, 2);
+    // The TCP node of the streams keeps its own flow of port 443; the tap without a
+    // filter took both TCP connections, in the table of the taps without nodes.
+    assert_eq!(mola.connection_stats().started, 3);
 }
 
 #[test]
@@ -755,9 +827,10 @@ fn filtered_taps_follow_only_their_connections() {
         over_ip(6, &tcp(50000, 443, 0, 0x10, b"yes")),
     ];
     let starts = |port: u16| {
-        Tap::new(0usize)
-            .graph(|g| g.include(path(TCP, [tcp::port(port)])))
-            .on(CONNECTION_START, |count: &mut usize, _| *count += 1)
+        Tap::new(0usize).graph(|g| {
+            tcp_path(g, [tcp::port(port)]);
+            g.on(CONNECTION_START, |count: &mut usize, _| *count += 1);
+        })
     };
     let (builder, web) = pair(registry(), ()).tap(starts(443));
     let (builder, ssh) = builder.tap(starts(22));
@@ -797,20 +870,29 @@ struct Seen {
     packets: usize,
 }
 
-fn watcher() -> Tap<Seen> {
-    Tap::new(Seen::default())
-        .on(tcp::STREAM_DATA, move |seen: &mut Seen, data| {
-            seen.bytes.extend(&*data.bytes);
-        })
-        .on(CONNECTION_END, |seen, _| seen.ends += 1)
-        .on(PACKET, |seen, _| seen.packets += 1)
+/// A tap with the graph that `graph` builds, watching its TCP node if it has one.
+fn watcher(
+    graph: impl for<'g> FnOnce(&'g GraphBuilder<Seen>) -> Option<Node<'g, Seen, tcp::Tcp>>,
+) -> Tap<Seen> {
+    Tap::new(Seen::default()).graph(|g| {
+        g.on(CONNECTION_END, |seen, _| seen.ends += 1);
+        g.on(PACKET, |seen, _| seen.packets += 1);
+        if let Some(tcp) = graph(g) {
+            tcp.on(tcp::STREAM_DATA, |seen, data| {
+                seen.bytes.extend(&*data.bytes);
+            });
+        }
+    })
 }
 
 #[test]
 fn ends_reach_the_taps_that_saw_the_connection() {
-    let (builder, elsewhere) =
-        pair(registry(), ()).tap(watcher().graph(|g| g.include(path(UDP, []))));
-    let (builder, all) = builder.tap(watcher().graph(graph));
+    let elsewhere = watcher(|g| {
+        g.include(path(UDP, []));
+        None
+    });
+    let (builder, elsewhere) = pair(registry(), ()).tap(elsewhere);
+    let (builder, all) = builder.tap(watcher(|g| Some(graph(g).tcp)));
     let mut mola = builder.build().unwrap();
     run(&mut mola, &three_pieces());
     // Time passes, without packets: the connection times out.
@@ -832,21 +914,21 @@ fn tunneled_and_not() -> [Vec<u8>; 2] {
     [over_ip(17, &udp(9999, 4789, &tunneled)), plain]
 }
 
-/// A tap that notes, for each TCP layer, the labels and what they name.
+/// A tap that notes, for each packet, the labels and what they name.
 fn labelled(graph: Graph) -> Tap<Vec<String>> {
-    Tap::new(Vec::new()).graph(|g| g.include(graph)).on(
-        tcp::LAYER,
-        |log: &mut Vec<String>, layer| {
-            let labels: Vec<_> = layer.labels().collect();
-            let src = |label| layer.value_at(label, ipv4::SRC).map(|v| v.to_string());
-            let named = layer.layer_at("tcp").map(|named| named.protocol.name());
+    Tap::new(Vec::new()).graph(|g| {
+        g.include(graph);
+        g.on(PACKET, |log: &mut Vec<String>, packet| {
+            let labels: Vec<_> = packet.labels().collect();
+            let src = |label| packet.value_at(label, ipv4::SRC).map(|v| v.to_string());
+            let named = packet.layer_at("tcp").map(|named| named.protocol.name());
             let (outer, inner) = (src("outer"), src("inner"));
             log.push(format!(
                 "{} {outer:?} {inner:?} {named:?}",
                 labels.join(",")
             ));
-        },
-    )
+        });
+    })
 }
 
 #[test]
@@ -889,9 +971,11 @@ fn labels_name_the_layers_of_the_way_taken() {
     assert_eq!(built.err(), Some(BuildError::Hidden(ipv4::IPV4)));
     let (builder, plain) = builder.tap(labelled(path(TCP, [])));
     let mut mola = builder
-        .graph(|g| g.include(path(IP, [])))
-        .on(PACKET, |labels: &mut Vec<usize>, event| {
-            labels.push(event.labels().count())
+        .graph(|g| {
+            g.include(path(IP, []));
+            g.on(PACKET, |labels: &mut Vec<usize>, event| {
+                labels.push(event.labels().count())
+            });
         })
         .build()
         .unwrap();
@@ -957,13 +1041,14 @@ fn tunnel_graph(link: impl Fn(&mut Graph) -> NodeId) -> Graph {
 fn keys_of(graph: Graph, packets: &[Vec<u8>]) -> Vec<(FlowKey, FlowKey)> {
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Vec::new())
-            .graph(|g| g.include(graph))
-            .on(PACKET, |keys: &mut Vec<_>, packet| {
+        Tap::new(Vec::new()).graph(|g| {
+            g.include(graph);
+            g.on(PACKET, |keys: &mut Vec<_>, packet| {
                 let (outer, inner) = (packet.key_at("outer"), packet.key_at("inner"));
                 assert!(packet.key_at("nowhere").is_none());
                 keys.push((outer.unwrap(), inner.unwrap()));
-            }),
+            });
+        }),
     )
     .unwrap();
     run(&mut mola, packets);
