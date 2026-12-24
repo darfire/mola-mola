@@ -56,8 +56,8 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry, filter: Graph, ip: ProtocolId) -> Tap<Vec<String>> {
-    /// Tap::new(Vec::new()).filter([filter]).on(OnLayer::new(ip), |log: &mut Vec<String>, layer| {
+    /// # fn example(registry: Registry, graph: Graph, ip: ProtocolId) -> Tap<Vec<String>> {
+    /// Tap::new(Vec::new()).graph(|g| g.include(graph)).on(OnLayer::new(ip), |log: &mut Vec<String>, layer| {
     ///     let labels: Vec<_> = layer.labels().collect();
     ///     log.push(labels.join(" "));
     /// })
@@ -121,9 +121,9 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry, filter: Graph, request: EventId) -> Tap<u64> {
+    /// # fn example(registry: Registry, graph: Graph, request: EventId) -> Tap<u64> {
     /// // Ten events in all; after that, each inner flow is dropped as it comes.
-    /// Tap::new(0).filter([filter]).on(request, |count: &mut u64, event| {
+    /// Tap::new(0).graph(|g| g.include(graph)).on(request, |count: &mut u64, event| {
     ///     *count += 1;
     ///     if *count >= 10 {
     ///         event.drop_at("inner");

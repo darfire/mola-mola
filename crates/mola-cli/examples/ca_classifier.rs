@@ -58,7 +58,7 @@ fn main() -> ExitCode {
 
 fn classifier(workers: usize) -> Result<(Parallel, TapHandle<Found>), BuildError> {
     let tap = Tap::per_worker(|_| Found::default())
-        .filter([https()])
+        .graph(|g| g.include(https()))
         .on(tls::CLIENT_HELLO, |found: &mut Found, hello| {
             if let Some(id) = hello.connection_id() {
                 let name = hello.value(tls::SERVER_NAME);

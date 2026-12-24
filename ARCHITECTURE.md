@@ -3,7 +3,7 @@
 Mola-mola (Minimal-Overhead Lazy Analysis, Many Observers Listening Along) is a protocol
 analysis library: packets in, protocol events out. It has no user interface of its own;
 applications register callbacks on events, and the engine parses only as much of each
-packet as the filters and those callbacks need.
+packet as the taps' graphs and those callbacks need.
 
 ## Crates
 
@@ -34,15 +34,15 @@ graph LR
 |---|---|
 | `Registry` | The dissectors the engine can use, and how protocols find each other: ports, EtherTypes, probes. |
 | `Builder<T>` | The engine's settings (registry, limits, memory, zones) and its taps; builds a `Mola`, or a `Parallel` when `T` is `PerWorker`. No state or callbacks of its own: every analysis is a tap. |
-| `Tap<C, K>`, `TapHandle<C>` | One analysis with its own state, filter or graph, and callbacks; the handle takes its state back (`Mola::state_of`, `Finished::take`, `Parallel::take`). `Tap::new(state)` (`K = OneThread`, state only `Send + 'static`) turns the builder into `Builder<OneThread>`, which has no `parallel`: a compile error. `Tap::per_worker(|worker| …)` (`K = PerWorker`) makes a state for each worker and each run. |
-| `Plan` (internal) | What the filters and callbacks together need parsed, worked out once when building. |
+| `Tap<C, K>`, `TapHandle<C>` | One analysis with its own state, graph (the traffic it wants; none = everything; ready-made `Graph`s join it with `GraphBuilder::include`, each matched on its own), and callbacks; the handle takes its state back (`Mola::state_of`, `Finished::take`, `Parallel::take`). `Tap::new(state)` (`K = OneThread`, state only `Send + 'static`) turns the builder into `Builder<OneThread>`, which has no `parallel`: a compile error. `Tap::per_worker(|worker| …)` (`K = PerWorker`) makes a state for each worker and each run. |
+| `Plan` (internal) | What the taps' graphs and callbacks together need parsed, worked out once when building. |
 | `BuildError` | Why building failed: an unknown protocol, event or field; a filter field that cannot be tested, is of another node's protocol or of a stream protocol; a filter that loops, or has a label twice; a stream event of a protocol without streams; a distribution key field that is not a key, or no distribution key; too many taps. |
 
 ### Filter graphs
 
 | Structure | In a phrase |
 |---|---|
-| `Graph` | A filter: layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional layers, and labels; no way back. A node takes one layer, and a label names one node. After a connection's layer it can go on into the protocols of its streams, such as TLS. Built with `start` (or `start_maybe`) and the node's methods, or with `Graph::build` and a closure. |
+| `Graph` | The traffic a tap wants (internally, a tap's graph and the graphs it includes are its filter): layers from the first one on, one protocol per node, with branches (IPv4 or IPv6), joins, optional layers, and labels; no way back. A node takes one layer, and a label names one node. After a connection's layer it can go on into the protocols of its streams, such as TLS. Built with `start` (or `start_maybe`) and the node's methods, or with `Graph::build` and a closure. |
 | `NodeMut` | The node just added, or gone back to with `at`: `then` and `maybe` add the next one, required or optional; `link` joins an existing one; `with`, `with_any`, `without` and `test` test its fields; `label` names it, `unkeyed` leaves it out of flow keys, `end` lets a packet end there. |
 | `NodeId` | A node to come back to later, to branch or join there. |
 | `Test` | What a field of a node's layer must hold: `Is`, `OneOf`, `Not`, `Within` a range, or `Any` of several tests. |
@@ -123,7 +123,8 @@ graph LR
 ```mermaid
 graph LR
     Registry --> Builder
-    Graph -->|"filter, graph"| Tap
+    Graph -->|"include"| GraphBuilder
+    GraphBuilder -->|"graph()"| Tap
     Tap -->|"tap()"| Builder
     Builder -->|"build()"| Mola
     subgraph Mola
@@ -178,28 +179,28 @@ once no tap wants a connection or a stream, it stops reassembling and following 
 
 ### Taps
 
-Each tap has its own state, filter and callbacks, while packets are read and dissected
+Each tap has its own state, graph and callbacks, while packets are read and dissected
 once for all of them. Each tap has a bit; the first bit is left from the builder's own
 callbacks, which are gone, so there are at most `MAX_TAPS` (63) taps.
 
 ```mermaid
 graph TD
     P[packet] --> W[Walk: one dissection]
-    W -->|"filter of tap A matches"| A[callbacks of tap A<br/>state A]
-    W -->|"filter of tap B matches"| B[callbacks of tap B<br/>state B]
+    W -->|"graph of tap A matches"| A[callbacks of tap A<br/>state A]
+    W -->|"graph of tap B matches"| B[callbacks of tap B<br/>state B]
     A -->|"connection.skip()"| K[Asks]
     K --> T["Tracker: Facts.done |= bit A"]
     T -->|"every tap that saw it is done"| X[stop following the connection]
 ```
 
-In a parallel run the distributor uses the union of the taps' filters, or one of its own
+In a parallel run the distributor uses the union of the taps' graphs, or one of its own
 given with `Parallel::distribute_only`, and each worker
 has the state that each tap made for it; `Parallel::take` gives them all back.
 
 ### Labels and stream nodes
 
-A node of a filter can have a label, such as `outer4` and `inner4` for the two IPv4
-layers of a tunnel; a label is of one node of its graph. Once the filter matched, `Matching` goes back from the node where the
+A node of a graph can have a label, such as `outer4` and `inner4` for the two IPv4
+layers of a tunnel; a label is of one node of its graph. Once the graph matched, `Matching` goes back from the node where the
 packet's way through the graph ended, keeping only nodes on that way, and notes which
 layer each label names. Each layer is taken by one node for good: of those that could take it, the one added first,
 so alternatives are tried in the order they were added, with no going back. Callbacks of that tap ask with `labels()`, `layer_at` and
@@ -224,7 +225,7 @@ through the graph.
 
 ### Dropping flows
 
-A callback can drop a flow at a label of its tap's filter: `notice.drop_at("inner4")`.
+A callback can drop a flow at a label of its tap's graph: `notice.drop_at("inner4")`.
 The flow's key is that of the layers on the packet's way through the graph, from the
 first one to the labelled one: the key fields of each layer's dissector, such as MACs,
 VLAN ids, IP addresses, the VNI and ports, but for nodes that are `unkeyed()`. Pairs
@@ -249,7 +250,7 @@ packet layer, `drop_at(label)` is `drop(key_at(label))`.
 it is one way. `Drops` counts its rules by graph, label and shape; for a packet, the
 key at each label that has rules is made once, then shortened to each shape there.
 
-Rules are checked when a tap's filter passes a packet, for the labels that have rules;
+Rules are checked when a tap's graph passes a packet, for the labels that have rules;
 if no tap is left, dissection stops. They are forgotten after `drop_idle` without a
 packet, or for room past `drop_rules`, and are per worker in a parallel run.
 
@@ -284,7 +285,7 @@ may refer to).
   point into the packet or the reassembled stream instead of copying.
 - **Protocol-agnostic core.** mola-core has no protocol names; connections, streams and
   inner streams are generic, and dissectors only report what they find.
-- **Explicit filters.** A filter is a list of graphs of layers, from the first one on,
+- **Explicit graphs.** A tap's graph (with any graphs it includes) is the traffic it wants: layers from the first one on,
   and on into the protocols of streams; no matching of a protocol anywhere in the packet.
 - **Callbacks run in the processing thread**, with the state of their tap. No async; the
   application chooses the threads with `Parallel` and its distribution keys.

@@ -303,9 +303,11 @@ fn packet_layers_have_the_labels_of_the_filter() {
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
         Tap::new(Vec::new())
-            .filter([Graph::build(|g| {
-                g.start(ipv4::IPV4).label("ip").then(tcp::TCP).label("tcp");
-            })])
+            .graph(|g| {
+                g.include(Graph::build(|g| {
+                    g.start(ipv4::IPV4).label("ip").then(tcp::TCP).label("tcp");
+                }))
+            })
             .on(http::REQUEST, |log: &mut Vec<String>, e| {
                 let stack = e.stack();
                 for layer in stack.packet() {
@@ -477,9 +479,11 @@ fn layers_are_found_by_protocol_and_label() {
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
         Tap::new(Vec::new())
-            .filter([Graph::build(|g| {
-                g.start(ipv4::IPV4).label("ip").then(tcp::TCP);
-            })])
+            .graph(|g| {
+                g.include(Graph::build(|g| {
+                    g.start(ipv4::IPV4).label("ip").then(tcp::TCP);
+                }))
+            })
             .on(http::REQUEST, |log: &mut Vec<String>, e| {
                 let stack = e.stack();
                 let found = |layer: Option<StackLayer<'_>>| match layer {

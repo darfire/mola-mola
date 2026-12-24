@@ -1,4 +1,4 @@
-//! Two analyses of one capture, each a [`Tap`] with its own state and filter: the
+//! Two analyses of one capture, each a [`Tap`] with its own state and graph: the
 //! names that DNS clients ask for, and the server names in TLS client hellos.
 //!
 //! ```text
@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Packets are read and dissected once for both. Each tap only sees the packets
-//! of its filter, and packets that neither takes are not dissected at all. The
+//! of its graph, and packets that neither takes are not dissected at all. The
 //! TLS tap is done with each connection after its hello, while the DNS tap
 //! never saw it, so the engine stops following it.
 
@@ -42,9 +42,11 @@ fn main() -> ExitCode {
 /// Counts the names that DNS queries ask for.
 fn dns_names() -> Tap<Names, PerWorker> {
     Tap::per_worker(|_| Names::new())
-        .filter([Graph::build(|graph| {
-            over_ip(graph, udp::UDP).test(udp::port(53));
-        })])
+        .graph(|g| {
+            g.include(Graph::build(|graph| {
+                over_ip(graph, udp::UDP).test(udp::port(53));
+            }))
+        })
         .on(dns::QUERY, |names: &mut Names, query| {
             if let Some(name) = query.value(dns::QUESTION_NAME) {
                 *names.entry(clean(&name.to_string())).or_default() += 1;
@@ -59,9 +61,9 @@ fn tls_names() -> Tap<Names, PerWorker> {
     let tls = Graph::build(|graph| {
         over_ip(graph, tcp::TCP).then(tls::TLS);
     });
-    Tap::per_worker(|_| Names::new()).filter([tls]).on(
-        tls::CLIENT_HELLO,
-        |names: &mut Names, hello| {
+    Tap::per_worker(|_| Names::new())
+        .graph(|g| g.include(tls))
+        .on(tls::CLIENT_HELLO, |names: &mut Names, hello| {
             let name = hello.value(tls::SERVER_NAME).map(|name| name.to_string());
             let name = name.map_or_else(|| "(no name)".to_owned(), |name| clean(&name));
             *names.entry(name).or_default() += 1;
@@ -69,8 +71,7 @@ fn tls_names() -> Tap<Names, PerWorker> {
             if let Some(connection) = hello.connection() {
                 connection.skip();
             }
-        },
-    )
+        })
 }
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {

@@ -189,12 +189,14 @@ fn protocols_report_their_own_events() {
 fn protocol_events_respect_the_filter() {
     let datas = [udp(1, &[1, b'H']), tcp(1, 0, 0x10, &[2, b'H', b'B'])];
     let mut mola = chat()
-        .filter([Graph::build(|g| {
-            g.start(ethernet::ETHERNET)
-                .then(ipv4::IPV4)
-                .then(tcp::TCP)
-                .test(tcp::port(PORT));
-        })])
+        .graph(|g| {
+            g.include(Graph::build(|g| {
+                g.start(ethernet::ETHERNET)
+                    .then(ipv4::IPV4)
+                    .then(tcp::TCP)
+                    .test(tcp::port(PORT));
+            }))
+        })
         .on(BYE, |log: &mut Log, event| {
             log.push(format!("bye {}", event.packet));
         })

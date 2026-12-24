@@ -792,7 +792,12 @@ fn only_matching_packets_are_distributed() {
         let mut mola = one(
             Mola::new(mola_protocols::registry()),
             Tap::new(Vec::new())
-                .filter(filter.clone())
+                .graph(|g| {
+                    filter
+                        .clone()
+                        .into_iter()
+                        .for_each(|graph| g.include(graph))
+                })
                 .on(PACKET, |seen: &mut Vec<u64>, event| {
                     seen.push(event.packet.number);
                 }),
@@ -874,7 +879,7 @@ fn a_cut_first_fragment_is_judged_as_it_is() {
 /// A tap that notes the numbers of the packets that pass its filter.
 fn noting(filter: Graph) -> Tap<Vec<u64>, PerWorker> {
     Tap::per_worker(|_| Vec::new())
-        .filter([filter])
+        .graph(|g| g.include(filter))
         .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number)
         })

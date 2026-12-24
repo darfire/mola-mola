@@ -100,9 +100,11 @@ fn run(look: impl Fn(&Layer<'_>, &[u8]) + Copy + Send + Sync + 'static) -> usize
     let tap = || {
         Tap::new(0)
             // Looks at keys.
-            .filter([Graph::build(|g| {
-                g.start(CHUNK).with(BYTES, b"only".to_vec());
-            })])
+            .graph(|g| {
+                g.include(Graph::build(|g| {
+                    g.start(CHUNK).with(BYTES, b"only".to_vec());
+                }))
+            })
             .on(PACKET, move |count, event| {
                 let data = event.packet.data;
                 for layer in event.packet_layers() {

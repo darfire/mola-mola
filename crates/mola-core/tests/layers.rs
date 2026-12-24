@@ -215,7 +215,7 @@ fn payloads_can_be_left_alone() {
     let graph = Graph::build(|g| {
         g.start(OUTER).then(INNER).with(LAST, b'o');
     });
-    let inside = || Tap::new(0).filter([graph.clone()]);
+    let inside = || Tap::new(0).graph(|g| g.include(graph.clone()));
     assert_eq!(count(Mola::new(registry()), inside()), 2);
     let stopped = Mola::new(registry()).stop_after([OUTER]);
     assert_eq!(count(stopped, inside()), 0);
@@ -263,7 +263,12 @@ fn filters_can_use_keys_without_a_fixed_position() {
         let graph = Graph::build(|g| {
             g.start(OUTER).then(INNER).with(LAST, b'x');
         });
-        run_with(Mola::new(registry()), mola().filter([graph]), data).len()
+        run_with(
+            Mola::new(registry()),
+            mola().graph(|g| g.include(graph)),
+            data,
+        )
+        .len()
     };
     assert_eq!(count(b"\x05\x06\x01>abx"), 3);
     assert_eq!(count(b"\x05\x06\x01>aby"), 0);
@@ -288,7 +293,7 @@ fn fields_of_another_protocol_are_not_read() {
 fn filters_test_only_what_is_known_while_walking() {
     let refused = |build: &dyn Fn(NodeMut<'_>)| {
         let graph = Graph::build(|g| build(g.start(OUTER)));
-        let (builder, _) = Mola::new(registry()).tap(mola().filter([graph]));
+        let (builder, _) = Mola::new(registry()).tap(mola().graph(|g| g.include(graph)));
         builder.build().err()
     };
     // Fixed fields can be tested, keys or not.

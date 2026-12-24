@@ -1106,14 +1106,14 @@ impl Parallel {
     /// fixed offsets if the key's layers are enough to tell and the fields tested
     /// there have fixed positions. Other packets are walked layer by layer.
     ///
-    /// Matches as [`Tap::filter`](crate::Tap::filter) does, except for
+    /// Matches as a [tap's graph](crate::Tap::graph) does, except for
     /// fragments: those follow the first piece of their payload. Pieces that
-    /// cannot be judged are let through, so use both filters if that matters.
+    /// cannot be judged are let through, so use both if that matters.
     /// Packets with malformed lengths can be judged differently too, as stack keys
     /// do not check those.
     ///
-    /// Without it, if every [tap](crate::Tap) with callbacks has a filter, packets
-    /// that none of them can take are not distributed. Workers still apply each filter.
+    /// Without it, if every [tap](crate::Tap) with callbacks has a graph, packets
+    /// that none of them want are not distributed. Workers still apply each filter.
     pub fn distribute_only<G: Into<Graph>>(
         mut self,
         graphs: impl IntoIterator<Item = G>,

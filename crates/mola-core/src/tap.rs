@@ -8,14 +8,16 @@ use std::sync::{Mutex, PoisonError};
 use crate::events::{Callback, Callbacks};
 use crate::{EventType, Graph};
 
-/// A tap's filter, and its graph.
+/// A tap's graph: the graphs of the traffic it wants, any of which may match, and the
+/// one whose nodes have callbacks.
 pub(crate) type Graphs = (Option<Vec<Graph>>, Option<Graph>);
 
 /// The most taps in one engine.
 pub const MAX_TAPS: usize = 63;
 
-/// One analysis of the packets: its own state, and callbacks that work with it. An
-/// engine runs any number of them, and analyzes packets once for all.
+/// One analysis of the packets: its own state, the [graph](Self::graph) of the
+/// traffic it wants, and callbacks that work with it. An engine runs any number of
+/// them, and analyzes packets once for all.
 ///
 /// ```
 /// # use mola_core::*;
@@ -45,8 +47,8 @@ pub const MAX_TAPS: usize = 63;
 pub struct Tap<C, K = OneThread> {
     state: Start<C>,
     kind: PhantomData<K>,
-    filter: Option<Vec<Graph>>,
-    graph: Option<Graph>,
+    graphs: Option<Vec<Graph>>,
+    nodes: Option<Graph>,
     callbacks: Callbacks<()>,
 }
 
@@ -112,37 +114,34 @@ impl<C: Send + 'static, K> Tap<C, K> {
         Self {
             state,
             kind: PhantomData,
-            filter: None,
-            graph: None,
+            graphs: None,
+            nodes: None,
             callbacks: Callbacks::default(),
         }
     }
 
-    /// Gives this tap only packets that match one of these graphs. The others cause it
-    /// no events. Other taps are not affected. Replaces any earlier filter.
+    /// Gives this tap a graph, built by `build`: the traffic it wants, as which
+    /// protocols may follow which, and, node by node, the events it waits for; see
+    /// [`GraphBuilder`](crate::GraphBuilder). [Graphs made
+    /// beforehand](crate::GraphBuilder::include) can be part of it. Without a graph, a
+    /// tap wants everything.
     ///
-    /// A packet is out as soon as no graph can match its layers so far, and in as soon
-    /// as one has matched, unless it [ends](crate::NodeMut::end) there. Fragments that
-    /// cannot be judged alone are judged once their payload is whole, as part of the
-    /// packet that completed it. A packet that no tap wants never becomes part of a
-    /// connection or stream.
-    pub fn filter<G: Into<Graph>>(mut self, graphs: impl IntoIterator<Item = G>) -> Self {
-        self.filter = Some(graphs.into_iter().map(Into::into).collect());
-        self.graph = None;
-        self
-    }
-
-    /// Gives this tap a graph, built by `build`, that says which protocols may follow
-    /// which and, node by node, the events it waits for; see
-    /// [`GraphBuilder`](crate::GraphBuilder). Replaces any filter: the tap then sees
-    /// every packet, and its callbacks on nodes the layers their nodes took.
+    /// The tap gets only packets that match the graph, as [`Graph`] says; the others
+    /// cause it no events, not even on the nodes that took some of their layers. Other
+    /// taps are not affected. Fragments that cannot be judged alone are judged once
+    /// their payload is whole, as part of the packet that completed it. A packet that
+    /// no tap wants never becomes part of a connection or stream. Replaces any earlier
+    /// graph.
     pub fn graph(mut self, build: impl FnOnce(&crate::GraphBuilder<C>)) -> Self {
         let builder = crate::GraphBuilder::new();
         build(&builder);
-        let (graph, callbacks) = builder.finish();
+        let (graph, callbacks, included) = builder.finish();
         self.callbacks.append(callbacks.into_tap());
-        self.graph = Some(graph);
-        self.filter = None;
+        // With nothing else, the graphs included are all that the tap wants.
+        let built = (!graph.is_empty() || included.is_empty()).then(|| graph.clone());
+        self.graphs = Some(built.into_iter().chain(included).collect());
+        // Nodes are followed only if there are some.
+        self.nodes = (!graph.is_empty()).then_some(graph);
         self
     }
 
@@ -166,7 +165,7 @@ impl<C: Send + 'static, K> Tap<C, K> {
                 state
             })),
         };
-        (source, (self.filter, self.graph), self.callbacks)
+        (source, (self.graphs, self.nodes), self.callbacks)
     }
 }
 

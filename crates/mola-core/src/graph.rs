@@ -162,6 +162,11 @@ impl Graph {
         graph
     }
 
+    /// Whether it has no nodes, and so every packet matches.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
     /// A node for the first layer. There can be several, as alternatives.
     ///
     /// # Panics

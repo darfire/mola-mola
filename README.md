@@ -39,13 +39,13 @@ It is also a backronym: _**M**inimal-**O**verhead **L**azy **A**nalysis, **M**an
 
 ## What sets it apart
 
-- **Lazy.** The engine parses only as much of each packet as your filters and callbacks
+- **Lazy.** The engine parses only as much of each packet as your graphs and callbacks
   need; layers and fields are found when somebody asks for them, and events point into the
   packet or the reassembled stream instead of copying.
 - **Many observers.** Several analyses (taps) share one engine, each with its own state,
-  filter and callbacks, while packets are read and dissected once for all of them. Once
+  graph and callbacks, while packets are read and dissected once for all of them. Once
   every tap is done with a connection or a stream, the engine stops following it.
-- **Explicit filters.** A filter is a graph of layers from the first one on, with branches,
+- **Explicit graphs.** A tap's graph is the traffic it wants: layers from the first one on, with branches,
   optional layers and labels, that can go on into the protocols of a connection's streams.
 - **Threads when you want them.** `Parallel` spreads packets over workers by distribution
   keys that you choose, so that both sides of a conversation land on the same one.
@@ -72,7 +72,7 @@ QUIC handshakes, which need none.
 
 | Crate | What it is |
 |---|---|
-| `mola-core` | The engine: layers, fields, connections, streams, events, filters, taps and threads. No protocols by name, no I/O, no dependencies. |
+| `mola-core` | The engine: layers, fields, connections, streams, events, graphs, taps and threads. No protocols by name, no I/O, no dependencies. |
 | `mola-protocols` | The built-in dissectors, and `registry()`, which registers them all. |
 | `mola-io` | pcap and pcapng readers. |
 | `mola-afpacket` | Live capture on Linux, through packet sockets. |
@@ -115,30 +115,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Only TLS client hellos are asked for, so the engine reassembles TCP streams only as far as
 the hellos need, and parses nothing else.
 
-### Filters, labels and dropping flows
+### Graphs, labels and dropping flows
 
-A filter names the layers it wants. A label names a node, so that callbacks can ask for
+A tap's graph names the layers it wants; packets that leave it cause that tap nothing.
+A label names a node, so that callbacks can ask for
 its layer, its values, or the key of the flow up to there, and drop that flow:
 
 ```rust
 use std::collections::HashMap;
 
-use mola_core::{FlowKey, Graph, Mola, PACKET, Tap};
+use mola_core::{FlowKey, Mola, PACKET, Tap};
 use mola_protocols::{ethernet, ipv4, registry, tcp, udp, vxlan};
 
-// TCP inside VXLAN; only the inner layers make up the flow.
-let tunnel = Graph::build(|graph| {
-    graph
-        .start(ethernet::ETHERNET).unkeyed()
-        .then(ipv4::IPV4).unkeyed()
-        .then(udp::UDP).with(udp::DST_PORT, 4789u16).unkeyed()
-        .then(vxlan::VXLAN).unkeyed()
-        .then(ethernet::ETHERNET).unkeyed()
-        .then(ipv4::IPV4)
-        .then(tcp::TCP).label("inner");
-});
 let flows = Tap::new(HashMap::new())
-    .filter([tunnel])
+    // TCP inside VXLAN; only the inner layers make up the flow.
+    .graph(|g| {
+        g.start(ethernet::ETHERNET).unkeyed()
+            .then(ipv4::IPV4).unkeyed()
+            .then(udp::UDP).with(udp::DST_PORT, 4789u16).unkeyed()
+            .then(vxlan::VXLAN).unkeyed()
+            .then(ethernet::ETHERNET).unkeyed()
+            .then(ipv4::IPV4)
+            .then(tcp::TCP).label("inner");
+    })
     .on(PACKET, |seen: &mut HashMap<FlowKey, u64>, packet| {
         let Some(key) = packet.key_at("inner") else { return };
         let count = seen.entry(key).or_default();
@@ -198,7 +197,7 @@ cargo run --release --example server_names -- capture.pcap [workers]
 | Example | What it shows |
 |---|---|
 | `server_names` | The server names that TLS clients ask for, on any TCP port, and the version the server chose. |
-| `taps` | Two analyses of one capture, each a tap with its own state and filter. |
+| `taps` | Two analyses of one capture, each a tap with its own state and graph. |
 | `tunnels` | The hosts that talk through VXLAN tunnels, and the tunnel ends that carry them, with labels. |
 | `flows` | Each layer of a request's stack and its flow key, through tunnels and HTTP/2 inside a CONNECT, and dropping the flow at any one of them. |
 | `dns_answers` | DNS responses matched to their queries, over UDP and TCP, with how long each took. |
@@ -228,17 +227,17 @@ It prints one line per packet, with each layer and the fields that identify its 
 
 | Item | Description | Status |
 |---|---|---|
-| Filters that grow while running | A callback adds a layer to its tap's filter for one flow it expects, such as an FTP data connection, RTP after SIP, or what an HTTP `CONNECT` opens. | Someday |
+| Filters that grow while running | A callback adds a layer to its tap's graph for one flow it expects, such as an FTP data connection, RTP after SIP, or what an HTTP `CONNECT` opens. | Someday |
 | Scripting and agents | Bindings for scripting languages, and an interface that AI agents can use to ask questions of a capture. | Planned |
 | More protocols | SMB, Kerberos, LDAP, NTLM, RDP; SMTP, IMAP, POP3 with STARTTLS, FTP; SIP, RTP, RTCP; NTP, SNMP, syslog, RADIUS, BGP, OSPF, NetFlow and IPFIX; GRE, Geneve, MPLS, IP-in-IP, GTP; PostgreSQL, MySQL, Redis, Kafka, MQTT; Wi-Fi with radiotap; Modbus and other industrial protocols. | Planned |
 | More decryption and formats | WPA2 and WPA3, IPsec ESP and Kerberos; compressed captures, snoop and ERF. Already there: TLS and QUIC decryption, pcap and pcapng. | Planned |
-| Text filters | Filters written as text rather than built in code. | Planned |
+| Text graphs | Graphs written as text rather than built in code. | Planned |
 | What user interfaces need | Random access into a capture, to dissect one packet again with the state of its connection at that point; a catalogue of every field, with its name, type and description; names for MAC vendors, hosts and services. Already there: each field's bytes in the packet, names for the values of fields. | Partial |
 | Deeper analysis | TCP duplicate ACKs, full windows, keep-alives and round-trip times; conversations and endpoints, the protocol hierarchy, and traffic over time; following a stream, and exporting the files it carries. Already there: retransmissions, out-of-order segments, gaps, conflicts and zero windows; reassembled streams. | Partial |
-| Writing captures | Of the packets that a filter keeps. | Planned |
+| Writing captures | Of the packets that a graph keeps. | Planned |
 | Fuzzing support | Fuzz targets for every dissector. Already there: panics are caught and counted, and hostile traffic is tested. | Planned |
 | More capture sources | libpcap, for macOS, the BSDs, and Windows through Npcap; `AF_XDP` and NFLOG on Linux; DPDK for the highest rates; and remote sources: mirrored cloud traffic over VXLAN, ERSPAN, and remote pcap. Already there: files, packets in memory, and `AF_PACKET` on Linux. | Partial |
-| Filtering in the kernel | Classic BPF compiled from the filters, so that live capture copies only what some tap may want; then, with `AF_XDP`, eBPF that spreads packets over the workers' queues by the distribution keys, and drops the flows that every tap dropped. | Planned |
+| Filtering in the kernel | Classic BPF compiled from the taps' graphs, so that live capture copies only what some tap may want; then, with `AF_XDP`, eBPF that spreads packets over the workers' queues by the distribution keys, and drops the flows that every tap dropped. | Planned |
 
 ## Building
 

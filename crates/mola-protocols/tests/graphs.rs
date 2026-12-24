@@ -177,6 +177,26 @@ fn events_of_the_engine_on_the_graph() {
 }
 
 #[test]
+fn a_tap_sees_only_what_its_graph_wants() {
+    // TCP only: a UDP packet leaves the graph after IPv4, and so causes nothing, not
+    // even on the IPv4 node that took a layer of it.
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        g.start(ethernet::ETHERNET)
+            .then_with(ipv4::IPV4, |n| {
+                n.on(ipv4::LAYER, |count: &mut usize, _| *count += 1)
+            })
+            .then(tcp::TCP);
+        g.on(CONNECTION_START, |count: &mut usize, _| *count += 10);
+        g.on(PACKET, |count: &mut usize, _| *count += 100);
+    });
+    let datas = [
+        frame(None, &dns_query()),
+        frame(None, &ipv4(6, (A, B), &tcp((5000, 80), 1, 0x02, &[]))),
+    ];
+    assert_eq!(run(builder, &datas), 111);
+}
+
+#[test]
 fn connection_events_on_the_node_that_took_the_connection() {
     let builder = pair(registry(), Default::default()).graph(|g| {
         let start = |what: &'static str| {

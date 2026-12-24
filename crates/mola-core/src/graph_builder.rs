@@ -37,6 +37,8 @@ pub struct GraphBuilder<C> {
     callbacks: RefCell<Callbacks<C>>,
     /// How each node goes on.
     goes_on: RefCell<Vec<GoesOn>>,
+    /// Graphs made beforehand.
+    included: RefCell<Vec<Graph>>,
 }
 
 /// How a node goes on: with one node after it, or with alternatives.
@@ -134,12 +136,35 @@ impl<C> GraphBuilder<C> {
             graph: RefCell::new(Graph::new()),
             callbacks: RefCell::new(Callbacks::default()),
             goes_on: RefCell::new(Vec::new()),
+            included: RefCell::new(Vec::new()),
         }
     }
 
-    /// The graph, and the callbacks of its nodes.
-    pub(crate) fn finish(self) -> (Graph, Callbacks<C>) {
-        (self.graph.into_inner(), self.callbacks.into_inner())
+    /// The graph, the callbacks of its nodes, and the graphs included.
+    pub(crate) fn finish(self) -> (Graph, Callbacks<C>, Vec<Graph>) {
+        let included = self.included.into_inner();
+        (
+            self.graph.into_inner(),
+            self.callbacks.into_inner(),
+            included,
+        )
+    }
+
+    /// Wants the traffic that a [`Graph`] made beforehand matches, too. It is matched
+    /// on its own, as another way in: a packet that matches either is wanted. It has no
+    /// callbacks of its own; those of the tap and of the whole graph get its traffic.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// # fn example(ethernet: ProtocolId, arp: ProtocolId) -> Tap<u64> {
+    /// let arp = Graph::build(|graph| {
+    ///     graph.start(ethernet).then(arp);
+    /// });
+    /// Tap::new(0).graph(|g| g.include(arp)).on(PACKET, |count, _| *count += 1)
+    /// # }
+    /// ```
+    pub fn include(&self, graph: impl Into<Graph>) {
+        self.included.borrow_mut().push(graph.into());
     }
 
     /// A node for the first layer. There can be several, as

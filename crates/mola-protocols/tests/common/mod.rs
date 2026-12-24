@@ -119,7 +119,7 @@ pub fn run(data: &[u8]) -> Vec<EventKind> {
 /// Whether a packet passes a filter of one graph.
 pub fn passes(graph: Graph, link_type: LinkType, data: &[u8]) -> bool {
     let mut mola = pair(mola_protocols::registry(), false)
-        .filter([graph])
+        .graph(|g| g.include(graph))
         .on(PACKET, |passed, _| *passed = true)
         .build()
         .unwrap();
@@ -281,11 +281,6 @@ impl<C: Send + 'static, T> Pair<C, T> {
         callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut E::Data<'a>) + Send + Sync + 'static,
     ) -> Self {
         self.tap = self.tap.on(event, callback);
-        self
-    }
-
-    pub fn filter<G: Into<Graph>>(mut self, graphs: impl IntoIterator<Item = G>) -> Self {
-        self.tap = self.tap.filter(graphs);
         self
     }
 

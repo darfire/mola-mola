@@ -66,7 +66,7 @@ pub const MAX_LAYERS: usize = 32;
 /// # }
 /// ```
 ///
-/// Does only the work that the taps' filters and registered events need. For
+/// Does only the work that the taps' graphs and registered events need. For
 /// example, streams are put back in order only if a stream event is registered.
 ///
 /// Callbacks run inside [`process`](Self::process), on its thread. To use several
@@ -321,9 +321,9 @@ impl<T> Builder<T> {
         tap: Tap<C, K>,
     ) -> (Builder<K::With<T>>, TapHandle<C>) {
         let index = self.taps.len();
-        let (initial, (filter, graph), callbacks) = tap.into_parts();
+        let (initial, (graphs, graph), callbacks) = tap.into_parts();
         self.taps.push(initial);
-        self.tap_filters.push(filter);
+        self.tap_filters.push(graphs);
         self.tap_graphs.push(graph);
         self.callbacks.add(callbacks, index);
         let builder = Builder {

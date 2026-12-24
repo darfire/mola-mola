@@ -1,5 +1,5 @@
 //! The hosts that talk through VXLAN tunnels, and the tunnel ends that carry them: a
-//! filter whose nodes have [labels](mola_core::NodeMut::label), which tell the outer IP
+//! graph whose nodes have [labels](mola_core::NodeMut::label), which tell the outer IP
 //! layer from the inner one.
 //!
 //! ```text
@@ -83,28 +83,28 @@ fn ends(
 }
 
 fn counter() -> Result<(Mola, TapHandle<Pairs>), BuildError> {
-    let tap =
-        Tap::new(Pairs::new())
-            .filter([in_vxlan()])
-            .on(PACKET, |pairs: &mut Pairs, packet| {
-                let inner = ends(packet, ("inner4", "inner6"));
-                let outer = ends(packet, ("outer4", "outer6"));
-                if let (Some((inner, label)), Some((outer, _))) = (inner, outer) {
-                    let count = pairs.entry((inner, outer)).or_default();
-                    *count += 1;
-                    // The flow is dropped both ways, so the count of its replies stops too,
-                    // and through any tunnel: whatever the routers and the tunnel ends.
-                    if *count == ENOUGH {
-                        if let Some(key) = packet.key_at(label) {
-                            let key = key
-                                .without_label("link")
-                                .without_label("outer4")
-                                .without_label("outer6");
-                            packet.drop(key);
-                        }
+    let tap = Tap::new(Pairs::new()).graph(|g| g.include(in_vxlan())).on(
+        PACKET,
+        |pairs: &mut Pairs, packet| {
+            let inner = ends(packet, ("inner4", "inner6"));
+            let outer = ends(packet, ("outer4", "outer6"));
+            if let (Some((inner, label)), Some((outer, _))) = (inner, outer) {
+                let count = pairs.entry((inner, outer)).or_default();
+                *count += 1;
+                // The flow is dropped both ways, so the count of its replies stops too,
+                // and through any tunnel: whatever the routers and the tunnel ends.
+                if *count == ENOUGH {
+                    if let Some(key) = packet.key_at(label) {
+                        let key = key
+                            .without_label("link")
+                            .without_label("outer4")
+                            .without_label("outer6");
+                        packet.drop(key);
                     }
                 }
-            });
+            }
+        },
+    );
     let (builder, pairs) = Mola::new(registry()).tap(tap);
     Ok((builder.build()?, pairs))
 }

@@ -95,12 +95,12 @@ const IP: &[ProtocolId] = &[ethernet::ETHERNET, ipv4::IPV4];
 const TCP: &[ProtocolId] = &[ethernet::ETHERNET, ipv4::IPV4, tcp::TCP];
 const UDP: &[ProtocolId] = &[ethernet::ETHERNET, ipv4::IPV4, udp::UDP];
 
-/// The numbers of the packets that pass a filter.
+/// The numbers of the packets that a graph of these lets through.
 fn passing<G: Into<Graph>>(stacks: impl IntoIterator<Item = G>, datas: &[Vec<u8>]) -> Vec<u64> {
     let mut mola = one(
         Mola::new(registry()),
         Tap::new(Vec::new())
-            .filter(stacks)
+            .graph(|g| stacks.into_iter().for_each(|graph| g.include(graph)))
             .on(PACKET, |seen: &mut Vec<u64>, event| {
                 seen.push(event.packet.number);
             }),
@@ -218,7 +218,11 @@ fn filters_keep_matching_packets_only() {
             .test(address);
     });
     assert_eq!(pass(&[from_a]), [2, 3, 4, 5, 6]);
-    assert_eq!(pass(&[]), [0u64; 0], "no graph, no packet");
+    assert_eq!(
+        pass(&[]),
+        [1, 2, 3, 4, 5, 6],
+        "an empty graph wants everything"
+    );
 }
 
 #[test]
@@ -244,7 +248,7 @@ fn filters_tell_tunnels_apart() {
     let mut mola = one(
         Mola::new(registry()),
         Tap::new(Vec::new())
-            .filter([tunneled])
+            .graph(|g| g.include(tunneled))
             .on(udp::LAYER, |log: &mut Vec<&str>, _| log.push("udp"))
             .on(ethernet::LAYER, |log, _| log.push("ethernet"))
             .on(vxlan::LAYER, |log, _| log.push("vxlan"))
@@ -296,7 +300,11 @@ fn graphs_branch_and_join() {
     assert_eq!(passing([graph.clone()], &datas), [2, 3, 4, 5]);
     // Errors are found as for stacks.
     graph.at(udp).with(tcp::DST_PORT, 1u8);
-    let error = one(Mola::new(registry()), Tap::new(()).filter([graph])).err();
+    let error = one(
+        Mola::new(registry()),
+        Tap::new(()).graph(|g| g.include(graph)),
+    )
+    .err();
     assert_eq!(error, Some(BuildError::NotOfNode(tcp::DST_PORT)));
 }
 
@@ -328,7 +336,7 @@ fn fragments_are_judged_once_whole() {
     let mut mola = one(
         Mola::new(registry()),
         Tap::new(Vec::new())
-            .filter([path(UDP, [udp::port(55)])])
+            .graph(|g| g.include(path(UDP, [udp::port(55)])))
             .on(ipv4::LAYER, |log: &mut Vec<String>, layer| {
                 log.push(format!("{} ip", layer.packet));
             })
@@ -432,7 +440,7 @@ fn only_needed_layers_are_parsed() {
     assert_eq!(parsed(mola().on(ipv4::LAYER, count)), (0, 1));
     assert_eq!(parsed(mola().on(CONNECTION_START, |_, _| {})), (0, 0));
     let filtered = mola()
-        .filter([path(TCP, [tcp::port(1)])])
+        .graph(|g| g.include(path(TCP, [tcp::port(1)])))
         .on(PACKET, packets);
     assert_eq!(parsed(filtered), (0, 0));
     let counted = mola().on(OnLayer::new(COUNTED), count);
@@ -509,7 +517,7 @@ fn filtered_packets_never_join_a_connection() {
     let mut mola = one(
         Mola::new(registry()),
         Tap::new(Vec::new())
-            .filter([path(TCP, [tcp::port(443)])])
+            .graph(|g| g.include(path(TCP, [tcp::port(443)])))
             .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
                 bytes.extend(&*data.bytes);
             }),
@@ -550,7 +558,7 @@ fn mistakes_are_found_when_building() {
         error(mola().on(OnLayer::new(OTHER), |_, _| {})),
         Some(BuildError::UnknownProtocol(OTHER))
     );
-    let filter = |graph: Graph| mola().filter([graph]);
+    let filter = |graph: Graph| mola().graph(|g| g.include(graph));
     let other = path(&[OTHER], [Test::Is(FIELD, 1u8.into())]);
     assert_eq!(
         error(filter(other)),
@@ -669,7 +677,7 @@ fn numbers(filter: Option<Vec<Graph>>) -> Tap<Vec<u64>> {
         seen.push(event.packet.number);
     });
     match filter {
-        Some(graphs) => tap.filter(graphs),
+        Some(graphs) => tap.graph(|g| graphs.into_iter().for_each(|graph| g.include(graph))),
         None => tap,
     }
 }
@@ -685,13 +693,13 @@ fn each_tap_has_its_own_filter() {
     let https = path(TCP, [tcp::port(443)]);
     let dns = path(UDP, [udp::port(53)]);
     let streams = Tap::new(Vec::new())
-        .filter([https.clone()])
+        .graph(|g| g.include(https.clone()))
         .on(tcp::STREAM_DATA, |bytes: &mut Vec<u8>, data| {
             bytes.extend(&*data.bytes)
         });
     // The application's own filter, without callbacks, keeps nothing from the others.
     let (builder, web) = pair(registry(), ())
-        .filter([dns.clone()])
+        .graph(|g| g.include(dns.clone()))
         .tap(numbers(Some(vec![https])));
     let (builder, names) = builder.tap(numbers(Some(vec![dns])));
     let (builder, all) = builder.tap(numbers(None));
@@ -725,7 +733,7 @@ fn filtered_taps_follow_only_their_connections() {
     ];
     let starts = |port: u16| {
         Tap::new(0usize)
-            .filter([path(TCP, [tcp::port(port)])])
+            .graph(|g| g.include(path(TCP, [tcp::port(port)])))
             .on(CONNECTION_START, |count: &mut usize, _| *count += 1)
     };
     let (builder, web) = pair(registry(), ()).tap(starts(443));
@@ -742,7 +750,8 @@ fn filtered_taps_follow_only_their_connections() {
 
 #[test]
 fn filters_of_taps_are_checked() {
-    let wrong = Tap::new(()).filter([path(TCP, [Test::Is(udp::DST_PORT, 1u16.into())])]);
+    let wrong =
+        Tap::new(()).graph(|g| g.include(path(TCP, [Test::Is(udp::DST_PORT, 1u16.into())])));
     let refused = pair(registry(), ()).tap(wrong).0.build().err();
     assert_eq!(refused, Some(BuildError::NotOfNode(udp::DST_PORT)));
 }
@@ -817,7 +826,7 @@ fn a_connection_is_skipped_once_all_are_done() {
 #[test]
 fn ends_reach_the_taps_that_saw_the_connection() {
     let (builder, skipping) = pair(registry(), ()).tap(watcher(Some(2)));
-    let (builder, elsewhere) = builder.tap(watcher(None).filter([path(UDP, [])]));
+    let (builder, elsewhere) = builder.tap(watcher(None).graph(|g| g.include(path(UDP, []))));
     let (builder, all) = builder.tap(watcher(None));
     let mut mola = builder.build().unwrap();
     run(&mut mola, &three_pieces());
@@ -843,9 +852,9 @@ fn tunneled_and_not() -> [Vec<u8>; 2] {
 
 /// A tap that notes, for each TCP layer, the labels and what they name.
 fn labelled(graph: Graph) -> Tap<Vec<String>> {
-    Tap::new(Vec::new())
-        .filter([graph])
-        .on(tcp::LAYER, |log: &mut Vec<String>, layer| {
+    Tap::new(Vec::new()).graph(|g| g.include(graph)).on(
+        tcp::LAYER,
+        |log: &mut Vec<String>, layer| {
             let labels: Vec<_> = layer.labels().collect();
             let src = |label| layer.value_at(label, ipv4::SRC).map(|v| v.to_string());
             let named = layer.layer_at("tcp").map(|named| named.protocol.name());
@@ -854,7 +863,8 @@ fn labelled(graph: Graph) -> Tap<Vec<String>> {
                 "{} {outer:?} {inner:?} {named:?}",
                 labels.join(",")
             ));
-        })
+        },
+    )
 }
 
 #[test]
@@ -897,7 +907,7 @@ fn labels_name_the_layers_of_the_way_taken() {
     assert_eq!(built.err(), Some(BuildError::Hidden(ipv4::IPV4)));
     let (builder, plain) = builder.tap(labelled(path(TCP, [])));
     let mut mola = builder
-        .filter([path(IP, [])])
+        .graph(|g| g.include(path(IP, [])))
         .on(PACKET, |labels: &mut Vec<usize>, event| {
             labels.push(event.labels().count())
         })
@@ -966,7 +976,7 @@ fn keys_of(graph: Graph, packets: &[Vec<u8>]) -> Vec<(FlowKey, FlowKey)> {
     let mut mola = one(
         Mola::new(registry()),
         Tap::new(Vec::new())
-            .filter([graph])
+            .graph(|g| g.include(graph))
             .on(PACKET, |keys: &mut Vec<_>, packet| {
                 let (outer, inner) = (packet.key_at("outer"), packet.key_at("inner"));
                 assert!(packet.key_at("nowhere").is_none());
@@ -1058,7 +1068,10 @@ fn labels_are_unique() {
             .then(ipv4::IPV4)
             .label("ip");
     });
-    let built = one(Mola::new(registry()), Tap::new(()).filter([twice]));
+    let built = one(
+        Mola::new(registry()),
+        Tap::new(()).graph(|g| g.include(twice)),
+    );
     assert_eq!(built.err(), Some(BuildError::SameLabel("ip")));
 }
 
@@ -1071,7 +1084,7 @@ fn inner_alone(packet: &PacketEvent<'_>) -> FlowKey {
 /// A tap that notes the inner key of each packet that it gets, and then lets `act` do
 /// something with the packet, given how many it got before.
 fn acting(act: fn(usize, &PacketEvent<'_>)) -> Tap<Vec<FlowKey>> {
-    Tap::new(Vec::new()).filter([linked(|g| g)]).on(
+    Tap::new(Vec::new()).graph(|g| g.include(linked(|g| g))).on(
         PACKET,
         move |seen: &mut Vec<FlowKey>, packet| {
             seen.push(packet.key_at("inner").unwrap());
@@ -1148,15 +1161,16 @@ fn every_label_with_rules_is_looked_at() {
 /// that it sees.
 fn dropping(label: &'static str) -> Tap<Vec<FlowKey>> {
     let graph = tunnel_graph(|g| g.start(ethernet::ETHERNET).id());
-    Tap::new(Vec::new())
-        .filter([graph])
-        .on(PACKET, move |seen: &mut Vec<FlowKey>, packet| {
+    Tap::new(Vec::new()).graph(|g| g.include(graph)).on(
+        PACKET,
+        move |seen: &mut Vec<FlowKey>, packet| {
             seen.push(packet.key_at("inner").unwrap());
             assert!(!packet.drop_at("nowhere"));
             if seen.len() == 1 {
                 assert!(packet.drop_at(label));
             }
-        })
+        },
+    )
 }
 
 #[test]
@@ -1169,7 +1183,7 @@ fn taps_drop_flows_at_a_label() {
     ];
     let (builder, inner) = pair(registry(), ()).tap(dropping("inner"));
     let (builder, outer) = builder.tap(dropping("outer"));
-    let counting = Tap::new(0).filter([path(IP, [])]);
+    let counting = Tap::new(0).graph(|g| g.include(path(IP, [])));
     let (builder, all) = builder.tap(counting.on(PACKET, |count: &mut usize, _| *count += 1));
     let mut mola = builder.build().unwrap();
     run(&mut mola, &packets);

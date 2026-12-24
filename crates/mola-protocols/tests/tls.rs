@@ -521,7 +521,7 @@ fn going(stream: Option<ProtocolId>) -> Tap<Log> {
     let note = |log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>| {
         log.push(event.id.to_string());
     };
-    let tap = Tap::new(Log::new()).filter([graph]);
+    let tap = Tap::new(Log::new()).graph(|g| g.include(graph));
     tap.on(tls::CLIENT_HELLO, note)
         .on(mola_protocols::http::REQUEST, note)
 }
@@ -552,7 +552,10 @@ fn stream_nodes_go_by_protocol_alone() {
         let tcp = mola_protocols::over_ip(g, mola_protocols::tcp::TCP);
         tcp.then(tls::TLS).with(tls::VERSION, 0x0303u16);
     });
-    let built = one(Mola::new(registry()), Tap::new(Log::new()).filter([graph]));
+    let built = one(
+        Mola::new(registry()),
+        Tap::new(Log::new()).graph(|g| g.include(graph)),
+    );
     assert_eq!(built.err(), Some(BuildError::StreamField(tls::VERSION)));
 }
 
@@ -568,9 +571,9 @@ fn records_until(label: Option<&'static str>) -> Tap<Log> {
             .then(tls::TLS)
             .label("tls");
     });
-    Tap::new(Log::new())
-        .filter([graph])
-        .on(tls::RECORD, move |log: &mut Log, record| {
+    Tap::new(Log::new()).graph(|g| g.include(graph)).on(
+        tls::RECORD,
+        move |log: &mut Log, record| {
             let labels: Vec<_> = record.labels().collect();
             let src = record.value_at("ip", ipv4::SRC).map(|v| v.to_string());
             let src = src.unwrap_or_default();
@@ -580,7 +583,8 @@ fn records_until(label: Option<&'static str>) -> Tap<Log> {
                     assert!(record.drop_at(label), "{label} {log:?}");
                 }
             }
-        })
+        },
+    )
 }
 
 #[test]
@@ -627,9 +631,9 @@ fn labels_of_stream_nodes_are_found() {
     });
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Log::new())
-            .filter([graph])
-            .on(tls::RECORD, |log: &mut Log, record| {
+        Tap::new(Log::new()).graph(|g| g.include(graph)).on(
+            tls::RECORD,
+            |log: &mut Log, record| {
                 let stack = record.stack();
                 let found = |label| match stack.find_label(label) {
                     Some(StackLayer::Packet(layer)) => format!("packet {}", layer.protocol),
@@ -645,7 +649,8 @@ fn labels_of_stream_nodes_are_found() {
                     found("tls"),
                     found("nowhere")
                 ));
-            }),
+            },
+        ),
     )
     .unwrap();
     talk(&mut mola, PORT, &full(), 1000);
