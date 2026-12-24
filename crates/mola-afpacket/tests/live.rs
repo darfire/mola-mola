@@ -18,7 +18,7 @@ use mola_core::{
     CONNECTION_END, Capture, Captured, Checksums, ConnectionLimits, EndReason, LinkType, Mola,
     PacketBlock, Tap, Until,
 };
-use mola_protocols::{tcp, udp};
+use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4, tcp, udp};
 
 #[cfg(target_env = "musl")]
 type Request = c_int;
@@ -251,6 +251,9 @@ fn workers_follow_connections_until_stopped() {
             Instant::now()
         });
         let tap = Tap::per_worker(|_| (0, Vec::new()))
+            .graph(|g| {
+                g.start(Ethernet).then(Ipv4).then(tcp::Tcp);
+            })
             .on(tcp::LAYER, |found: &mut (usize, Vec<EndReason>), _| {
                 found.0 += 1;
             })
@@ -286,9 +289,15 @@ fn fragments_are_put_together() {
     let from = UdpSocket::bind("127.0.0.1:0").unwrap();
     from.send_to(&[7; 65_507], to.local_addr().unwrap())
         .unwrap();
-    let tap = Tap::new(Vec::new()).on(udp::LAYER, |found: &mut Vec<(u64, usize)>, layer| {
-        found.push((layer.packet, layer.len));
-    });
+    let udp = |g: &mola_core::GraphBuilder<Vec<(u64, usize)>>| {
+        g.start(Ethernet).then(Ipv4).then(udp::Udp);
+    };
+    let tap =
+        Tap::new(Vec::new())
+            .graph(udp)
+            .on(udp::LAYER, |found: &mut Vec<(u64, usize)>, layer| {
+                found.push((layer.packet, layer.len));
+            });
     let (builder, found) = Mola::new(mola_protocols::registry()).tap(tap);
     let mut mola = builder.build().unwrap();
     while mola.state_of(found).is_empty() {
@@ -342,7 +351,11 @@ fn the_kernel_says_which_checksums_are_unfinished() {
     // SAFETY: opened above, and not used again.
     unsafe { close(raw) };
 
-    let tap = Tap::new(0).on(udp::BAD_CHECKSUM, |found: &mut usize, _| *found += 1);
+    let tap = Tap::new(0)
+        .graph(|g| {
+            g.start(Ethernet).then(Ipv4).then(udp::Udp);
+        })
+        .on(udp::BAD_CHECKSUM, |found: &mut usize, _| *found += 1);
     let (builder, found) = Mola::new(mola_protocols::registry()).tap(tap);
     let mut mola = builder.build().unwrap();
     mola.process(&packet);

@@ -26,8 +26,9 @@ mod linux {
     use std::time::Duration;
 
     use mola_afpacket::AfPacket;
-    use mola_core::{FieldId, Metrics, Mola, Notice, ProtocolEvent, Tap, Until};
-    use mola_protocols::{dns, registry, tls};
+    use mola_core::{FieldId, GraphBuilder, Metrics, Mola, Notice, ProtocolEvent, Tap, Until};
+    use mola_protocols::sll::{Sll, v2::Sll2};
+    use mola_protocols::{dns, ethernet, ipv4, ipv6, registry, tcp, tls, udp, vlan};
 
     const WORKERS: usize = 2;
 
@@ -66,6 +67,7 @@ mod linux {
         let mut capture = Until::new(capture, stop);
         // Nothing to keep: each name is shown as it comes.
         let names = Tap::per_worker(|_| ())
+            .graph(graph)
             .on(dns::QUERY, |(), query| {
                 show(query, "dns", dns::QUESTION_NAME);
             })
@@ -85,6 +87,21 @@ mod linux {
         let run = parallel.run(&mut capture)?;
         report(&metrics);
         run.error.map_or(Ok(()), |error| Err(error.into()))
+    }
+
+    /// DNS, and TLS, over IP in the frames of any interface, maybe in a VLAN.
+    fn graph<C>(g: &GraphBuilder<C>) {
+        let frames = [g.start(ethernet::Ethernet), g.start(Sll), g.start(Sll2)];
+        let tagged = g.join(frames).maybe(vlan::Vlan);
+        for ip in [
+            tagged.branch().then(ipv4::Ipv4),
+            tagged.branch().then(ipv6::Ipv6),
+        ] {
+            ip.branch().then(udp::Udp).then(dns::Dns);
+            let tcp = ip.branch().then(tcp::Tcp);
+            tcp.branch().then(dns::Dns::over_stream());
+            tcp.branch().then(tls::Tls::new());
+        }
     }
 
     /// What a daemon would show on a status page.

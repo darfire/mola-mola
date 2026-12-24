@@ -42,11 +42,13 @@ mod linux {
     use mola_afpacket::{AfPacket, Settings};
     use mola_core::{
         BuildError, CONNECTION_END, Capture, CaptureStats, Captured, Connection, ConnectionId,
-        Direction, Mola, Notice, Origin, Parallel, ProtocolEvent, Tap, Timestamp, Value,
+        Direction, GraphBuilder, Mola, Notice, Origin, Parallel, ProtocolEvent, Tap, Timestamp,
+        Value,
     };
     use mola_protocols::keys::KeyLog;
+    use mola_protocols::sll::{Sll, v2::Sll2};
     use mola_protocols::x509::{Certificate, Name};
-    use mola_protocols::{http, quic, registry, tls};
+    use mola_protocols::{ethernet, http, ipv4, ipv6, quic, registry, tcp, tls, udp, vlan};
 
     /// How long packets wait for their keys.
     const WAIT: Duration = Duration::from_millis(500);
@@ -161,12 +163,28 @@ mod linux {
     /// Websites to remember the authority of.
     const MAX_SITES: usize = 100_000;
 
+    /// HTTP, plain or in TLS, and QUIC, over IP in the frames of any interface, maybe in
+    /// a VLAN; TLS and QUIC with the keys.
+    fn graph(g: &GraphBuilder<Log>, keys: &Arc<KeyLog>) {
+        let frames = [g.start(ethernet::Ethernet), g.start(Sll), g.start(Sll2)];
+        let tagged = g.join(frames).maybe(vlan::Vlan);
+        for ip in [
+            tagged.branch().then(ipv4::Ipv4),
+            tagged.branch().then(ipv6::Ipv6),
+        ] {
+            let tcp = ip.branch().then(tcp::Tcp);
+            tcp.branch().then(http::Http::new());
+            let tls = tcp.branch().then(tls::Tls::with_keys(Arc::clone(keys)));
+            tls.then(http::Http::new());
+            let udp = ip.branch().then(udp::Udp);
+            udp.then(quic::Quic::with_keys(Arc::clone(keys)));
+        }
+    }
+
     fn logger(keys: KeyLog) -> Result<Parallel, BuildError> {
-        let mut registry = registry();
         let keys = Arc::new(keys);
-        registry.register_stream(tls::Tls::with_keys(Arc::clone(&keys)));
-        registry.register_stream(quic::Quic::with_keys(keys));
         let log = Tap::per_worker(|_| Log::default())
+            .graph(|g| graph(g, &keys))
             .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
                 if let Some(id) = hello.connection_id() {
                     let name = hello.value(tls::SERVER_NAME);
@@ -202,7 +220,7 @@ mod linux {
                 }
             });
         // Each line is shown as it comes, so nothing is taken back at the end.
-        let (builder, _) = Mola::new(registry).tap(log);
+        let (builder, _) = Mola::new(registry()).tap(log);
         // With more workers, each would only know the authorities that it saw itself.
         builder.parallel(1, distribution_keys())
     }

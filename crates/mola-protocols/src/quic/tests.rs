@@ -47,6 +47,10 @@ fn hello(name: &str) -> Vec<u8> {
 /// The names that these datagrams ask for, each with the packet's type.
 fn names(datagrams: &[Vec<u8>]) -> Vec<String> {
     let tap = Tap::new(Vec::new())
+        .graph(|g| {
+            let udp = g.start(crate::ipv4::Ipv4).then(crate::udp::Udp);
+            udp.then(Quic::new());
+        })
         .on(PACKET, |log: &mut Vec<String>, packet| {
             log.extend(packet.value(PACKET_TYPE).map(|kind| kind.to_string()));
         })
@@ -276,8 +280,7 @@ type Log = Vec<String>;
 
 /// Notes everything that takes secrets.
 fn events(keys: Known) -> (Builder, Tap<Log>) {
-    let mut registry = crate::registry();
-    registry.register_stream(Quic::with_keys(keys));
+    let registry = crate::registry();
     let side = |direction| match direction {
         Direction::FromInitiator => '>',
         Direction::FromResponder => '<',
@@ -286,13 +289,19 @@ fn events(keys: Known) -> (Builder, Tap<Log>) {
         let stream = notice.stream_id().map(|id| format!(" {id}"));
         stream.unwrap_or_default()
     }
-    let mut tap = Tap::new(Log::new()).on(STREAM_DATA, move |log: &mut Log, data| {
-        let text = match data.bytes.len() {
-            ..20 => String::from_utf8_lossy(&data.bytes).into_owned(),
-            len => format!("{len} bytes"),
-        };
-        log.push(format!("{}{} {text}", side(data.direction), stream(data)));
-    });
+    let quic = move |g: &mola_core::GraphBuilder<Log>| {
+        let udp = g.start(crate::ipv4::Ipv4).then(crate::udp::Udp);
+        udp.then(Quic::with_keys(keys));
+    };
+    let mut tap = Tap::new(Log::new())
+        .graph(quic)
+        .on(STREAM_DATA, move |log: &mut Log, data| {
+            let text = match data.bytes.len() {
+                ..20 => String::from_utf8_lossy(&data.bytes).into_owned(),
+                len => format!("{len} bytes"),
+            };
+            log.push(format!("{}{} {text}", side(data.direction), stream(data)));
+        });
     for event in [
         super::ENCRYPTED_EXTENSIONS,
         super::CERTIFICATE,

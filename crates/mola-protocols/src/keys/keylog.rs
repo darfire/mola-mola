@@ -10,11 +10,13 @@ use super::{KeySource, Secret, SecretKind};
 /// others write, and that `openssl s_client -keylogfile` does.
 ///
 /// ```no_run
-/// use mola_protocols::{keys::KeyLog, registry, tls::Tls};
+/// use mola_core::Tap;
+/// use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4, keys::KeyLog, tcp::Tcp, tls::Tls};
 ///
 /// let keys = KeyLog::open("/tmp/keys.log")?;
-/// let mut registry = registry();
-/// registry.register_stream(Tls::with_keys(keys));
+/// let tap = Tap::new(()).graph(|g| {
+///     g.start(Ethernet).then(Ipv4).then(Tcp).then(Tls::with_keys(keys));
+/// });
 /// # std::io::Result::Ok(())
 /// ```
 ///
