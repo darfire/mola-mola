@@ -106,8 +106,75 @@ fields! {
     pub const HEADER_VALUE = FieldId::new(HTTP, "header_value", unfolded);
 }
 
-/// The value of the first header with this name, in a message or after its body.
-/// Upper and lower case mean the same.
+/// The fields that HTTP/1.1, HTTP/2 and HTTP/3 have alike, each in its own form, in
+/// this order.
+pub(crate) const MESSAGE_FIELDS: [FieldId; 6] =
+    [METHOD, TARGET, VERSION, STATUS, HEADER_NAME, HEADER_VALUE];
+
+/// Those fields of the protocol of this layer, if it is a version of HTTP.
+fn message_fields_of(protocol: ProtocolId) -> Option<&'static [FieldId; 6]> {
+    VERSIONS
+        .iter()
+        .find_map(|(of, _, fields)| (*of == protocol).then_some(*fields))
+}
+
+/// Each version of HTTP, with the events and fields of its messages.
+type Version = (ProtocolId, [EventId; 4], &'static [FieldId; 6]);
+
+const VERSIONS: &[Version] = &[
+    (HTTP, [REQUEST, RESPONSE, BODY, END], &MESSAGE_FIELDS),
+    (
+        crate::http2::HTTP2,
+        crate::http2::MESSAGE_EVENTS,
+        &crate::http2::MESSAGE_FIELDS,
+    ),
+    #[cfg(feature = "decrypt")]
+    (
+        crate::http3::HTTP3,
+        crate::http3::MESSAGE_EVENTS,
+        &crate::http3::MESSAGE_FIELDS,
+    ),
+];
+
+/// The same event in each version of HTTP: of HTTP/1.1, HTTP/2 and, with the `decrypt`
+/// feature, HTTP/3. Gives [`REQUEST`], [`RESPONSE`], [`BODY`] or [`END`] of any of
+/// them; another event alone.
+///
+/// ```
+/// use mola_core::Mola;
+/// use mola_protocols::{http, registry};
+///
+/// let mut builder = Mola::new(registry());
+/// for request in http::every_version(http::REQUEST) {
+///     builder = builder.on(request, |methods: &mut Vec<String>, request| {
+///         methods.extend(http::value(request, http::METHOD).map(|m| m.to_string()));
+///     });
+/// }
+/// ```
+pub fn every_version(event: EventId) -> Vec<EventId> {
+    let mut events = VERSIONS.iter().map(|(_, events, _)| events);
+    match events.find_map(|events| events.iter().position(|e| *e == event)) {
+        Some(at) => VERSIONS.iter().map(|(_, events, _)| events[at]).collect(),
+        None => vec![event],
+    }
+}
+
+/// A field of a message of any version of HTTP, named as HTTP/1.1's: [`METHOD`],
+/// [`TARGET`], [`VERSION`], [`STATUS`], [`HEADER_NAME`] or [`HEADER_VALUE`]. Reads
+/// the same field of HTTP/2 or HTTP/3 in their messages.
+pub fn value<'a>(message: &'a Layer<'_>, field: FieldId) -> Option<Value<'a>> {
+    message.value(same_field(message, field))
+}
+
+/// The field of the message's version that is the same as this one of HTTP/1.1.
+fn same_field(message: &Layer<'_>, field: FieldId) -> FieldId {
+    let at = MESSAGE_FIELDS.iter().position(|f| *f == field);
+    let fields = message_fields_of(message.protocol);
+    at.zip(fields).map_or(field, |(at, fields)| fields[at])
+}
+
+/// The value of the first header with this name, in a message or after its body, of any
+/// version of HTTP. Upper and lower case mean the same.
 ///
 /// ```
 /// use mola_core::Mola;
@@ -122,13 +189,17 @@ fields! {
 pub fn header<'a>(message: &'a Layer<'_>, name: &str) -> Option<Value<'a>> {
     let mut found = None;
     let mut here = false;
+    let (header_name, header_value) = (
+        same_field(message, HEADER_NAME),
+        same_field(message, HEADER_VALUE),
+    );
     message.visit_fields(|field| {
         if found.is_some() {
             return;
         }
-        if field.id() == HEADER_NAME {
+        if field.id() == header_name {
             here = matches!(field.value().borrowed(), Value::Text(text) if text.eq_ignore_ascii_case(name));
-        } else if here && field.id() == HEADER_VALUE {
+        } else if here && field.id() == header_value {
             found = Some(field.into_value());
         }
     });
@@ -136,7 +207,7 @@ pub fn header<'a>(message: &'a Layer<'_>, name: &str) -> Option<Value<'a>> {
 }
 
 /// A number in decimal digits.
-fn decimal(data: &[u8], range: Range<usize>) -> Value<'_> {
+pub(crate) fn decimal(data: &[u8], range: Range<usize>) -> Value<'_> {
     match number(&data[range.clone()]) {
         Some(number) => number.into(),
         None => decode::text(data, range),
@@ -144,7 +215,7 @@ fn decimal(data: &[u8], range: Range<usize>) -> Value<'_> {
 }
 
 /// Text that may go on in the next line, in an old way of writing long headers.
-fn unfolded(data: &[u8], range: Range<usize>) -> Value<'_> {
+pub(crate) fn unfolded(data: &[u8], range: Range<usize>) -> Value<'_> {
     let bytes = &data[range.clone()];
     if !bytes.contains(&b'\n') {
         return decode::text(data, range);

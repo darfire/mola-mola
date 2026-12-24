@@ -324,7 +324,7 @@ fn calls() -> Builder<Log> {
         .on(grpc::MESSAGE, log)
         .on(grpc::COMPRESSED, log)
         .on(grpc::TOO_LONG, log)
-        .on(http::END, |found: &mut Log, end| {
+        .on(http2::END, |found: &mut Log, end| {
             let status = http::header(end, "grpc-status");
             found.extend(status.map(|status| format!("status {status}")));
         })

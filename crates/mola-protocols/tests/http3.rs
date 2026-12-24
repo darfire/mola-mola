@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use mola_core::*;
 use mola_protocols::keys::KeyLog;
-use mola_protocols::{grpc, http, http3, quic, registry, tls};
+use mola_protocols::{grpc, http, http3, quic, registry};
 
 /// Whether the server sent it, and what.
 type Part = (bool, Vec<u8>);
@@ -56,9 +56,9 @@ fn from_server<T>(notice: &Notice<'_, T>) -> bool {
 fn headers(event: &Notice<'_, ProtocolEvent<'_>>) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     event.visit_fields(|field| {
-        if field.id() == http::HEADER_NAME {
+        if field.id() == http3::HEADER_NAME {
             lines.push(field.value().to_string());
-        } else if field.id() == http::HEADER_VALUE {
+        } else if field.id() == http3::HEADER_VALUE {
             let line = lines.last_mut().unwrap();
             *line += &format!(": {}", field.value());
         }
@@ -116,35 +116,32 @@ mod recorded {
         keys.add(include_str!("data/http3_keys.txt"));
         let mut registry = registry();
         registry.register_stream(quic::Quic::with_keys(keys));
-        let mut builder = Mola::new(registry).on(tls::DECRYPTED, move |_: &mut All, inside| {
-            assert_eq!(
-                inside.stack().from_connection().to_string(),
-                "udp > quic > tls"
-            );
+        let mut builder = Mola::new(registry).on(quic::DECRYPTED, move |_: &mut All, inside| {
+            assert_eq!(inside.stack().from_connection().to_string(), "udp > quic");
             // If the server's answer is missing, it could also be the other one.
-            let chosen = inside.value(tls::ALPN);
+            let chosen = inside.value(quic::ALPN);
             assert!(chosen == Some("h3".into()) || chosen.is_none() && how != Guess);
-            let name = inside.value(tls::SERVER_NAME).unwrap().to_string();
+            let name = inside.value(quic::SERVER_NAME).unwrap().to_string();
             assert_eq!(name, "host13.example.org");
             inside.read_as(how);
         });
-        for event in [http::REQUEST, http::RESPONSE, http::END] {
+        for event in [http3::REQUEST, http3::RESPONSE, http3::END] {
             builder = builder.on(event, move |all, notice| {
                 let id = notice.stream_id().unwrap();
-                let path = format!("udp > quic > http3 > http3[{id}] > http");
+                let path = format!("udp > quic > http3 > http3[{id}]");
                 assert_eq!(notice.stack().from_connection().to_string(), path);
                 let found = all.entry((id, from_server(notice))).or_default();
                 let mut lines = headers(notice);
                 lines.sort();
                 let value = |id| notice.value(id).unwrap().to_string();
-                if event == http::REQUEST {
+                if event == http3::REQUEST {
                     lines.insert(
                         0,
-                        format!("{} {}", value(http::METHOD), value(http::TARGET)),
+                        format!("{} {}", value(http3::METHOD), value(http3::TARGET)),
                     );
-                } else if event == http::RESPONSE {
-                    assert_eq!(value(http::VERSION), "3");
-                    lines.insert(0, value(http::STATUS));
+                } else if event == http3::RESPONSE {
+                    assert_eq!(value(http3::VERSION), "3");
+                    lines.insert(0, value(http3::STATUS));
                 } else if found.lines[0] == "103" && found.lines.len() == 2 || !lines.is_empty() {
                     found.ended = !lines.is_empty();
                     lines.insert(0, "END".into());
@@ -154,7 +151,7 @@ mod recorded {
                 found.lines.extend(lines);
             });
         }
-        let builder = builder.on(http::BODY, |all, body| {
+        let builder = builder.on(http3::BODY, |all, body| {
             let key = (body.stream_id().unwrap(), from_server(body));
             all.get_mut(&key).unwrap().body += body.bytes.len();
         });
@@ -187,7 +184,9 @@ mod recorded {
             seen.entry(id).or_default().push(what.to_owned());
         };
         let builder = Mola::new(registry)
-            .on(tls::DECRYPTED, |_: &mut Seen, inside| inside.read_as(Guess))
+            .on(quic::DECRYPTED, |_: &mut Seen, inside| {
+                inside.read_as(Guess)
+            })
             .on(http3::STREAM_START, move |seen, start| {
                 let id = start.stream_id().unwrap();
                 note(seen, id, "start");
@@ -195,7 +194,7 @@ mod recorded {
                     start.stream().unwrap().skip();
                 }
             })
-            .on(http::RESPONSE, move |seen, response| {
+            .on(http3::RESPONSE, move |seen, response| {
                 note(seen, response.stream_id().unwrap(), "response");
             })
             // So that the streams are followed.
@@ -332,18 +331,18 @@ fn messages() -> Builder<Log> {
     let mut builder = bundled();
     for event in [
         http3::STREAM_START,
-        http::REQUEST,
-        http::RESPONSE,
-        http::BODY,
-        http::END,
+        http3::REQUEST,
+        http3::RESPONSE,
+        http3::BODY,
+        http3::END,
         http3::STREAM_END,
     ] {
         builder = builder.on(event, move |log: &mut Log, notice| {
             let mut line = name(event, notice);
-            if event == http::BODY {
+            if event == http3::BODY {
                 line += &format!(" {}", String::from_utf8_lossy(notice.bytes));
             }
-            let first = [http::METHOD, http::TARGET, http::STATUS];
+            let first = [http3::METHOD, http3::TARGET, http3::STATUS];
             for value in first.into_iter().filter_map(|id| notice.value(id)) {
                 line += &format!(" {value}");
             }

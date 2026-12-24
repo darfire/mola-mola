@@ -102,12 +102,13 @@ graph LR
 | Structure | In a phrase |
 |---|---|
 | `EventId`, `EventType` | Names an event, global (`PACKET`, `CONNECTION_START`) or a protocol's (`tls::CLIENT_HELLO`), and what its callbacks get. |
+| Own events | Every event is of the protocol that reports it, and sits on its layer. HTTP/2 and HTTP/3 have their own `REQUEST`, `RESPONSE`, `BODY` and `END`, with fields of their own (`http2 > http2[1]`, no `http` layer); QUIC has its own TLS-like handshake events (`quic::CLIENT_HELLO`, `quic::DECRYPTED`, …) and fields. The parsers are shared: `FieldList::renaming` lists one protocol's fields as another's. For code that does not care which, `http::every_version`, `http::value`, `http::header`, `tls::everywhere` and `tls::value`. |
 | `Callbacks<S>`, `Callback` (internal) | Every registered callback, by event, each marked with its tap's bit. |
 | `States<S>` (internal) | The application's state, a slot for each tap's, and the bits of the taps that the current event is for. |
 | `Notice<'a, T>` | What a callback gets: the event, with its packet, stack, connection, stream, fields and values. |
 | `PacketEvent` | What `PACKET` callbacks get: the packet, whose layers are found as they are asked for. |
 | `Layer`, `Field`, `Value` | A layer found in a packet, one of its fields, and that field's value. |
-| `Stack` | The protocols an event sits on, outermost first, in two parts: the packet's layers up to the event's own or its connection's, then the layers of streams on that connection, such as `ethernet > ipv4 > tcp > tls > http2 > http2[5] > http`; and the connection between them. |
+| `Stack` | The protocols an event sits on, outermost first, in two parts: the packet's layers up to the event's own or its connection's, then the layers of streams on that connection, such as `ethernet > ipv4 > tcp > tls > http2 > http2[5]`; and the connection between them. |
 | `PacketLayer` | A layer of the packet in a stack: the `Layer` with its fields, whether it carries the connection, and the calling tap's label for it, with the `FlowKey` up to it and `drop`/`drop_key` for that flow or a changed key, with or without a filter. |
 | `StackLayer` | A layer of either kind, as `Stack::find_protocol` (innermost) and `Stack::find_label` (packet layers and stream nodes) find it, with `label`, `key`, `drop` and `drop_key` for both. |
 | `StreamLayer` | A layer of a stream in a stack: a protocol, or a stream that it numbers. `id` names it within the run; `skip` skips it and what is inside; `skip_stream(n)` on a protocol's layer skips another of its streams; `key` gives its `FlowKey`; `drop`, `drop_key` make rules that skip matching streams on any connection, also those already open, at their next event. |

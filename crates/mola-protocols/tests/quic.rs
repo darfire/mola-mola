@@ -185,21 +185,21 @@ mod hellos {
 
     fn hellos() -> Builder<Log> {
         Mola::new(registry())
-            .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
+            .on(quic::CLIENT_HELLO, |log: &mut Log, hello| {
                 let path: Vec<_> = hello
                     .stack()
                     .from_connection()
                     .protocols()
                     .map(|p| p.protocol.name())
                     .collect();
-                assert_eq!(path, ["udp", "quic", "tls"]);
-                let name = hello.value(tls::SERVER_NAME).unwrap().to_string();
+                assert_eq!(path, ["udp", "quic"]);
+                let name = hello.value(quic::SERVER_NAME).unwrap().to_string();
                 let mut offers = 0;
-                hello.visit_fields(|field| offers += usize::from(field.id() == tls::ALPN));
+                hello.visit_fields(|field| offers += usize::from(field.id() == quic::ALPN));
                 log.push(format!("{} {offers}", name.trim_start_matches('x')));
             })
-            .on(tls::SERVER_HELLO, |log, hello| {
-                let again = hello.value(tls::RANDOM) == Some(tls::RETRY_RANDOM[..].into());
+            .on(quic::SERVER_HELLO, |log, hello| {
+                let again = hello.value(quic::RANDOM) == Some(tls::RETRY_RANDOM[..].into());
                 log.push(if again { "again" } else { "server" }.into());
             })
     }
@@ -288,7 +288,6 @@ mod streams {
     use std::collections::BTreeMap;
 
     use mola_protocols::keys::KeyLog;
-    use mola_protocols::tls;
 
     use super::*;
 
@@ -317,9 +316,9 @@ mod streams {
             quic::STREAM_LOST,
             quic::RESET,
             quic::CLOSE,
-            tls::CERTIFICATE,
-            tls::ENCRYPTED_EXTENSIONS,
-            tls::KEYS_MISSING,
+            quic::CERTIFICATE,
+            quic::ENCRYPTED_EXTENSIONS,
+            quic::KEYS_MISSING,
         ] {
             builder = builder.on(event, move |found: &mut Found, notice| {
                 let id = notice.stream_id().map(|id| format!(" {id}"));

@@ -21,7 +21,7 @@ use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
 ///   such as TLS, HTTP/2 and HTTP. A stream that a protocol numbers is a layer of its
 ///   own, after its protocol's: `http2 > http2[5]`.
 ///
-/// Shown as `ethernet > ipv4 > tcp > tls > http2 > http2[5] > http`. What no packet
+/// Shown as `ethernet > ipv4 > tcp > tls > http2 > http2[5]`. What no packet
 /// caused, such as a connection that timed out, has no packet layers, and is shown from
 /// the connection's protocol on. Packet layers further in than the event are not looked
 /// for: [`PACKET`](crate::PACKET) has them all.

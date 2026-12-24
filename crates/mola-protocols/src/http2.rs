@@ -9,8 +9,9 @@
 //!   it. Callbacks can also [skip](mola_core::Stream::skip) a stream: then its data is left
 //!   alone once nobody wants it, while its headers are still read, as later ones may
 //!   refer to them.
-//! - Messages: [`http::REQUEST`], [`http::RESPONSE`], [`http::BODY`] and [`http::END`],
-//!   the same as for HTTP/1.1.
+//! - Messages: [`REQUEST`], [`RESPONSE`], [`BODY`] and [`END`], like HTTP/1.1's, with
+//!   fields of their own. [`http::every_version`], [`http::value`] and [`http::header`]
+//!   work with those of every version.
 //!
 //! [`Notice::stream_id`](mola_core::Notice::stream_id) says which stream an event is
 //! about. It is `None` for what concerns the whole connection,
@@ -77,13 +78,55 @@ pub const STREAM_END: EventId = EventId::new(HTTP2, "stream_end");
 /// The next bytes that one side sent in a stream, such as the body of a message.
 pub const STREAM_DATA: OnStreamData = OnStreamData::new(HTTP2);
 
-const EVENTS: &[EventId] = &[FRAME, SETTINGS, RESET, GOAWAY, STREAM_START, STREAM_END];
+/// A client asks for something, as [`http::REQUEST`] does in HTTP/1.1, with the same
+/// fields in HTTP/2's: the event's bytes are the head of the message, written as
+/// HTTP/1.1 writes it.
+pub const REQUEST: EventId = EventId::new(HTTP2, "request");
+/// A server answers, as [`http::RESPONSE`] does in HTTP/1.1. The event's bytes are as
+/// for [`REQUEST`].
+pub const RESPONSE: EventId = EventId::new(HTTP2, "response");
+/// The next piece of a message's body, as the event's bytes. Has no fields.
+pub const BODY: EventId = EventId::new(HTTP2, "body");
+/// A message is complete, with its body. The event's bytes are its trailing headers, if
+/// any.
+pub const END: EventId = EventId::new(HTTP2, "end");
 
-const SHARED: &[EventId] = &[http::REQUEST, http::RESPONSE, http::BODY, http::END];
+/// The events of messages, in the order of [`http::every_version`].
+pub(crate) const MESSAGE_EVENTS: [EventId; 4] = [REQUEST, RESPONSE, BODY, END];
+
+/// The fields of messages, in the order of HTTP's.
+pub(crate) const MESSAGE_FIELDS: [FieldId; 6] =
+    [METHOD, TARGET, VERSION, STATUS, HEADER_NAME, HEADER_VALUE];
+
+const EVENTS: &[EventId] = &[
+    FRAME,
+    SETTINGS,
+    RESET,
+    GOAWAY,
+    STREAM_START,
+    STREAM_END,
+    REQUEST,
+    RESPONSE,
+    BODY,
+    END,
+];
 
 fields! {
     /// Every field of HTTP/2.
     pub const FIELDS;
+
+    /// What a request wants done, such as `GET`: its `:method`.
+    pub const METHOD = FieldId::new(HTTP2, "method", decode::text);
+    /// What a request is about: its `:path`, or for a tunnel its `:authority`.
+    pub const TARGET = FieldId::new(HTTP2, "target", decode::text);
+    /// The version: `2`.
+    pub const VERSION = FieldId::new(HTTP2, "version", decode::text);
+    /// How it went, such as 200 if well: the `:status`.
+    pub const STATUS = FieldId::new(HTTP2, "status", http::decimal);
+    /// The name of a header. Those that say what is asked for start with a colon.
+    pub const HEADER_NAME = FieldId::new(HTTP2, "header_name", decode::text);
+    /// The value of the header just before.
+    pub const HEADER_VALUE = FieldId::new(HTTP2, "header_value", http::unfolded);
 
     /// How long a frame is, without its header.
     pub const LENGTH = FieldId::new(HTTP2, "length", decode::unsigned);
@@ -133,10 +176,6 @@ impl StreamProtocol for Http2 {
         EVENTS
     }
 
-    fn shared_events(&self) -> &'static [EventId] {
-        SHARED
-    }
-
     fn has_inner(&self) -> bool {
         true
     }
@@ -179,9 +218,14 @@ impl StreamProtocol for Http2 {
                 list.add(DEBUG_DATA, 8..data.len());
             }
         } else if event == STREAM_START {
-            header_fields(data, list);
-        } else if event != http::BODY {
-            message_fields(event, data, list);
+            list.renaming(&http::MESSAGE_FIELDS, &MESSAGE_FIELDS, |list| {
+                header_fields(data, list)
+            });
+        } else if event != BODY {
+            let http = http::every_version(event)[0];
+            list.renaming(&http::MESSAGE_FIELDS, &MESSAGE_FIELDS, |list| {
+                message_fields(http, data, list);
+            });
         }
     }
 }
@@ -438,7 +482,7 @@ impl Conversation {
     fn follows_streams(context: &StreamContext<'_>) -> bool {
         context.wants_opened(STREAM_START)
             || context.wants(STREAM_END)
-            || SHARED.iter().any(|event| context.wants(*event))
+            || MESSAGE_EVENTS.iter().any(|event| context.wants(*event))
     }
 
     /// Reads the next part. Returns how long it is.
@@ -595,7 +639,7 @@ impl Conversation {
                 context.inner().extend_from_slice(&data[start..end]);
                 context.pass_on_inner();
             }
-            context.event(http::BODY, start..end);
+            context.event(BODY, start..end);
         }
         frame.left -= len;
         if frame.left > padding {
@@ -604,7 +648,7 @@ impl Conversation {
         }
         self.sides[at].state = State::Header;
         if open && frame.has(END_STREAM) {
-            context.event(http::END, end..end);
+            context.event(END, end..end);
             self.finish(frame.stream, at, end, context);
         }
         // The rest only fills it up.
@@ -704,8 +748,8 @@ impl Conversation {
         let end = range.end;
         // Others come after the body.
         let event = match (&headers.method, &headers.status) {
-            (Some(_), _) => Some(http::REQUEST),
-            (None, Some(_)) => Some(http::RESPONSE),
+            (Some(_), _) => Some(REQUEST),
+            (None, Some(_)) => Some(RESPONSE),
             (None, None) => None,
         };
         if let Some(event) = event.filter(|event| context.wants(*event)) {
@@ -715,9 +759,9 @@ impl Conversation {
         let interim = headers.status.is_some() && headers.get(&headers.status).starts_with(b"1");
         if block.last || block.pushed || interim {
             if event.is_some() {
-                context.event(http::END, end..end);
-            } else if context.wants(http::END) {
-                context.event_about(http::END, &headers.message(b"HTTP/2"), range);
+                context.event(END, end..end);
+            } else if context.wants(END) {
+                context.event_about(END, &headers.message(b"HTTP/2"), range);
             }
         }
         if block.last {

@@ -216,7 +216,7 @@ impl<'a, T> Notice<'a, T> {
     /// ```
     /// # use mola_core::*;
     /// # fn example(registry: Registry, request: EventId) -> Builder<Vec<String>> {
-    /// // Such as "ethernet > ipv4 > tcp > tls > http2 > http2[5] > http".
+    /// // Such as "ethernet > ipv4 > tcp > tls > http2 > http2[5]".
     /// Mola::new(registry).on(request, |log: &mut Vec<String>, event| {
     ///     log.push(event.stack().to_string());
     /// })

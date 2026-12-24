@@ -50,9 +50,9 @@ fn names(datagrams: &[Vec<u8>]) -> Vec<String> {
         .on(PACKET, |log: &mut Vec<String>, packet| {
             log.extend(packet.value(PACKET_TYPE).map(|kind| kind.to_string()));
         })
-        .on(tls::CLIENT_HELLO, |log, hello| {
+        .on(super::CLIENT_HELLO, |log, hello| {
             assert!(hello.stack().from_connection().contains(QUIC));
-            log.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
+            log.extend(hello.value(super::SERVER_NAME).map(|name| name.to_string()));
         })
         .build(Vec::new())
         .unwrap();
@@ -294,9 +294,9 @@ fn events(keys: Known) -> Builder<Log> {
         log.push(format!("{}{} {text}", side(data.direction), stream(data)));
     });
     for event in [
-        tls::ENCRYPTED_EXTENSIONS,
-        tls::CERTIFICATE,
-        tls::KEYS_MISSING,
+        super::ENCRYPTED_EXTENSIONS,
+        super::CERTIFICATE,
+        super::KEYS_MISSING,
         STREAM_START,
         STREAM_END,
         STREAM_LOST,
@@ -310,9 +310,9 @@ fn events(keys: Known) -> Builder<Log> {
             };
             let mut line = format!("{}{} {}", side(direction), stream(notice), event.name());
             for id in [
-                tls::ALPN,
-                tls::CERTIFICATE_DER,
-                tls::SERVER_NAME,
+                super::ALPN,
+                super::CERTIFICATE_DER,
+                super::SERVER_NAME,
                 STREAM_TYPE,
                 ERROR_CODE,
                 APPLICATION_ERROR,
@@ -598,8 +598,8 @@ fn one_after_another() {
     let keys = PacketKeys::initial(V1, &id).unwrap();
     let second = (false, keys[0].seal(&header, &frames));
     let mut builder = events(FAKE.known(0));
-    builder = builder.on(tls::CLIENT_HELLO, |log, hello| {
-        log.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
+    builder = builder.on(super::CLIENT_HELLO, |log, hello| {
+        log.extend(hello.value(super::SERVER_NAME).map(|name| name.to_string()));
     });
     let (log, _) = run(builder, &[&first[..], &[second]].concat());
     assert_eq!(

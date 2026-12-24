@@ -40,7 +40,7 @@ pub const RECORD: EventId = EventId::new(TLS, "record");
 ///
 /// TLS in a proxy's tunnel is only looked at if a callback for
 /// [`http::TUNNEL`](crate::http::TUNNEL) asks for it.
-/// QUIC has this event too, with the `decrypt` feature: see [`quic`](crate::quic).
+/// QUIC has one like it, with the `decrypt` feature: see [`everywhere`].
 pub const CLIENT_HELLO: EventId = EventId::new(TLS, "client_hello");
 /// The server answers, perhaps to ask for another client hello. See
 /// [`RETRY_RANDOM`].
@@ -57,7 +57,7 @@ pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
 /// was missed. It has the fields of [`CLIENT_HELLO`], except that [`ALPN`] is the
 /// server's choice, if it made one.
 ///
-/// QUIC has this event too, and its streams are then read together: see
+/// QUIC has one like it, and its streams are then read together: see
 /// [`quic`](crate::quic).
 ///
 /// Its callbacks say how to read what is inside; see
@@ -293,6 +293,75 @@ impl StreamProtocol for Tls {
             }
         }
     }
+}
+
+/// Its events of the handshake that QUIC has too, each in its own form.
+#[cfg(feature = "decrypt")]
+pub(crate) const HANDSHAKE_EVENTS: [EventId; 6] = [
+    DECRYPTED,
+    CLIENT_HELLO,
+    SERVER_HELLO,
+    ENCRYPTED_EXTENSIONS,
+    CERTIFICATE,
+    KEYS_MISSING,
+];
+
+/// Its fields of the handshake that QUIC has too.
+pub(crate) const HANDSHAKE_FIELDS: [FieldId; 12] = [
+    VERSION,
+    RANDOM,
+    SESSION_ID,
+    CIPHER_SUITE,
+    EXTENSION,
+    SERVER_NAME,
+    ALPN,
+    SUPPORTED_VERSION,
+    SUPPORTED_GROUP,
+    POINT_FORMAT,
+    SIGNATURE_ALGORITHM,
+    CERTIFICATE_DER,
+];
+
+/// The same event of the handshake in TLS and, with the `decrypt` feature, in QUIC,
+/// which has the handshake of TLS: `CLIENT_HELLO`, `SERVER_HELLO`,
+/// `ENCRYPTED_EXTENSIONS`, `CERTIFICATE`, `KEYS_MISSING` or `DECRYPTED` of either.
+/// Another event alone.
+///
+/// ```
+/// use mola_core::Mola;
+/// use mola_protocols::{registry, tls};
+///
+/// let mut builder = Mola::new(registry());
+/// for hello in tls::everywhere(tls::CLIENT_HELLO) {
+///     builder = builder.on(hello, |names: &mut Vec<String>, hello| {
+///         names.extend(tls::value(hello, tls::SERVER_NAME).map(|name| name.to_string()));
+///     });
+/// }
+/// ```
+pub fn everywhere(event: EventId) -> Vec<EventId> {
+    #[cfg(feature = "decrypt")]
+    {
+        let quic = &crate::quic::HANDSHAKE_EVENTS;
+        let at = HANDSHAKE_EVENTS.iter().position(|e| *e == event);
+        if let Some(at) = at.or_else(|| quic.iter().position(|e| *e == event)) {
+            return vec![HANDSHAKE_EVENTS[at], quic[at]];
+        }
+    }
+    vec![event]
+}
+
+/// A field of the handshake, named as TLS's, of TLS or of QUIC: reads QUIC's own in its
+/// events.
+pub fn value<'a>(
+    message: &'a mola_core::Layer<'_>,
+    field: FieldId,
+) -> Option<mola_core::Value<'a>> {
+    let at = HANDSHAKE_FIELDS.iter().position(|f| *f == field);
+    let field = match at {
+        Some(at) if message.protocol == crate::quic::QUIC => crate::quic::HANDSHAKE_FIELDS[at],
+        _ => field,
+    };
+    message.value(field)
 }
 
 /// The content type and length of the record at the start of `data`, if it looks

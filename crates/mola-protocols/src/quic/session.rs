@@ -10,12 +10,14 @@ use super::assembly::Assembly;
 use super::frame::Frame;
 use super::keys::{DataKeys, Opened, PacketKeys};
 use super::streams::Streams;
+use super::{
+    CERTIFICATE, CLIENT_HELLO, DECRYPTED, ENCRYPTED_EXTENSIONS, KEYS_MISSING, SERVER_HELLO,
+};
 use super::{CLOSE, Header, Kind, RESET, STOP_SENDING, STREAM_END, STREAM_LOST, STREAM_START};
 use crate::keys::{KeySource, SecretKind};
 use crate::tls::cipher::Suite;
 use crate::tls::{
-    self, CERTIFICATE, CERTIFICATES, CLIENT, CLIENT_HELLO, DECRYPTED, ENCRYPTED_EXTENSIONS,
-    ENCRYPTED_EXTENSIONS_MESSAGE, KEYS_MISSING, MESSAGE_HEADER, RETRY_RANDOM, SERVER, SERVER_HELLO,
+    self, CERTIFICATES, CLIENT, ENCRYPTED_EXTENSIONS_MESSAGE, MESSAGE_HEADER, RETRY_RANDOM, SERVER,
 };
 
 /// Another handshake message type.

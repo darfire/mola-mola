@@ -8,7 +8,7 @@ use std::sync::Arc;
 use mola_core::*;
 use mola_protocols::keys::KeyLog;
 use mola_protocols::tls::{self, Tls};
-use mola_protocols::{http, registry};
+use mola_protocols::{http, http2, registry};
 
 /// The secrets, then what each side sent.
 struct Recording {
@@ -412,8 +412,8 @@ fn http2_inside() {
     let recording = recording(include_str!("data/http2_tls.txt"));
     let builder = knowing(&recording.keys)
         .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
-        .on(http::REQUEST, |log: &mut Log, request| {
-            let target = request.value(http::TARGET).unwrap();
+        .on(http2::REQUEST, |log: &mut Log, request| {
+            let target = http::value(request, http::TARGET).unwrap();
             log.push(format!("{} {target}", request.stack().from_connection()));
         });
     let (found, stats) = run(builder, &recording, 1400);
@@ -430,6 +430,6 @@ fn http2_inside() {
     ];
     let expected = (0..).zip(paths);
     let expected =
-        expected.map(|(i, path)| format!("tcp > tls > http2 > http2[{}] > http {path}", 2 * i + 1));
+        expected.map(|(i, path)| format!("tcp > tls > http2 > http2[{}] {path}", 2 * i + 1));
     assert_eq!(found, expected.collect::<Vec<_>>());
 }

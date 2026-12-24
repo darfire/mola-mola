@@ -2,24 +2,23 @@
 //! [QUIC](crate::quic).
 //!
 //! All of it is encrypted, so it takes the connection's secrets, and a callback for
-//! [`tls::DECRYPTED`] that asks for it:
+//! [`quic::DECRYPTED`](crate::quic::DECRYPTED) that asks for it:
 //!
 //! ```
 //! use std::sync::Arc;
 //!
 //! use mola_core::{Guess, Mola};
 //! use mola_protocols::keys::KeyLog;
-//! use mola_protocols::{http, quic, registry, tls};
+//! use mola_protocols::{http3, quic, registry, tls};
 //!
 //! let keys = Arc::new(KeyLog::new());
 //! let mut registry = registry();
 //! registry.register_stream(tls::Tls::with_keys(Arc::clone(&keys)));
 //! registry.register_stream(quic::Quic::with_keys(keys));
 //! Mola::new(registry)
-//!     // HTTP/1.1 and HTTP/2 over TLS too.
-//!     .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
-//!     .on(http::REQUEST, |paths: &mut Vec<String>, request| {
-//!         paths.extend(request.value(http::TARGET).map(|path| path.to_string()));
+//!     .on(quic::DECRYPTED, |_, inside| inside.read_as(Guess))
+//!     .on(http3::REQUEST, |paths: &mut Vec<String>, request| {
+//!         paths.extend(request.value(http3::TARGET).map(|path| path.to_string()));
 //!     });
 //! ```
 //!
@@ -31,8 +30,9 @@
 //!   Callbacks for the first can say how to [read](mola_core::Notice::read_as) it. Callbacks
 //!   can also [skip](mola_core::Stream::skip) a stream: then its data is left alone once
 //!   nobody wants it.
-//! - Messages: [`http::REQUEST`], [`http::RESPONSE`], [`http::BODY`] and [`http::END`], the
-//!   same as for HTTP/1.1.
+//! - Messages: [`REQUEST`], [`RESPONSE`], [`BODY`] and [`END`], like HTTP/1.1's, with
+//!   fields of their own. [`http::every_version`], [`http::value`] and [`http::header`]
+//!   work with those of every version.
 //!
 //! [`Notice::stream_id`](mola_core::Notice::stream_id) says which of QUIC's streams an event is
 //! about. That of one that is cut off comes from there: see
@@ -48,7 +48,7 @@ use std::ops::Range;
 
 use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Form, Layer, OnStreamData, ProtocolId,
-    Rest, StreamContext, StreamDissector, StreamProtocol, fields,
+    Rest, StreamContext, StreamDissector, StreamProtocol, decode, fields,
 };
 
 use crate::headers::{Headers, MAX_HEADERS, header_fields, message_fields};
@@ -76,13 +76,54 @@ pub const STREAM_END: EventId = EventId::new(HTTP3, "stream_end");
 /// The next bytes that one side sent in a stream, such as the body of a message.
 pub const STREAM_DATA: OnStreamData = OnStreamData::new(HTTP3);
 
-const EVENTS: &[EventId] = &[FRAME, SETTINGS, GOAWAY, STREAM_START, STREAM_END];
+/// A client asks for something, as [`http::REQUEST`] does in HTTP/1.1, with the same
+/// fields in HTTP/3's: the event's bytes are the head of the message, written as
+/// HTTP/1.1 writes it.
+pub const REQUEST: EventId = EventId::new(HTTP3, "request");
+/// A server answers, as [`http::RESPONSE`] does in HTTP/1.1. The event's bytes are as
+/// for [`REQUEST`].
+pub const RESPONSE: EventId = EventId::new(HTTP3, "response");
+/// The next piece of a message's body, as the event's bytes. Has no fields.
+pub const BODY: EventId = EventId::new(HTTP3, "body");
+/// A message is complete, with its body. The event's bytes are its trailing headers, if
+/// any.
+pub const END: EventId = EventId::new(HTTP3, "end");
 
-const SHARED: &[EventId] = &[http::REQUEST, http::RESPONSE, http::BODY, http::END];
+/// The events of messages, in the order of [`http::every_version`].
+pub(crate) const MESSAGE_EVENTS: [EventId; 4] = [REQUEST, RESPONSE, BODY, END];
+
+/// The fields of messages, in the order of HTTP's.
+pub(crate) const MESSAGE_FIELDS: [FieldId; 6] =
+    [METHOD, TARGET, VERSION, STATUS, HEADER_NAME, HEADER_VALUE];
+
+const EVENTS: &[EventId] = &[
+    FRAME,
+    SETTINGS,
+    GOAWAY,
+    STREAM_START,
+    STREAM_END,
+    REQUEST,
+    RESPONSE,
+    BODY,
+    END,
+];
 
 fields! {
     /// Every field of HTTP/3.
     pub const FIELDS;
+
+    /// What a request wants done, such as `GET`: its `:method`.
+    pub const METHOD = FieldId::new(HTTP3, "method", decode::text);
+    /// What a request is about: its `:path`, or for a tunnel its `:authority`.
+    pub const TARGET = FieldId::new(HTTP3, "target", decode::text);
+    /// The version: `3`.
+    pub const VERSION = FieldId::new(HTTP3, "version", decode::text);
+    /// How it went, such as 200 if well: the `:status`.
+    pub const STATUS = FieldId::new(HTTP3, "status", http::decimal);
+    /// The name of a header. Those that say what is asked for start with a colon.
+    pub const HEADER_NAME = FieldId::new(HTTP3, "header_name", decode::text);
+    /// The value of the header just before.
+    pub const HEADER_VALUE = FieldId::new(HTTP3, "header_value", http::unfolded);
 
     /// What kind of frame it is. Some have no meaning, so that nobody gets used to only the
     /// known ones.
@@ -115,10 +156,6 @@ impl StreamProtocol for Http3 {
         EVENTS
     }
 
-    fn shared_events(&self) -> &'static [EventId] {
-        SHARED
-    }
-
     fn form(&self) -> Form {
         Form::MultiStream
     }
@@ -133,7 +170,7 @@ impl StreamProtocol for Http3 {
 
     /// Goes by the protocol that both sides agreed on. Drafts had names such as `h3-29`.
     fn open_inside(&self, opening: &Layer<'_>) -> Option<Box<dyn StreamDissector>> {
-        let name = opening.value(tls::ALPN)?.to_string();
+        let name = tls::value(opening, tls::ALPN)?.to_string();
         (name == "h3" || name.starts_with("h3-")).then(|| self.open())
     }
 
@@ -155,9 +192,14 @@ impl StreamProtocol for Http3 {
         } else if event == GOAWAY {
             list.add(LAST_STREAM, next().unwrap_or(0..0));
         } else if event == STREAM_START {
-            header_fields(data, list);
-        } else if event != http::BODY && event != STREAM_END {
-            message_fields(event, data, list);
+            list.renaming(&http::MESSAGE_FIELDS, &MESSAGE_FIELDS, |list| {
+                header_fields(data, list)
+            });
+        } else if event != BODY && event != STREAM_END {
+            let http = http::every_version(event)[0];
+            list.renaming(&http::MESSAGE_FIELDS, &MESSAGE_FIELDS, |list| {
+                message_fields(http, data, list);
+            });
         }
     }
 }
@@ -276,7 +318,7 @@ impl Shared {
             changed: [false; 2],
             follows: context.wants_opened(STREAM_START)
                 || context.wants(STREAM_END)
-                || SHARED.iter().any(|event| context.wants(*event)),
+                || MESSAGE_EVENTS.iter().any(|event| context.wants(*event)),
             reserved: 0,
         }
     }
@@ -627,7 +669,7 @@ impl Stream {
                         context.inner().extend_from_slice(&rest[..len]);
                         context.pass_on_inner();
                     }
-                    context.event_about(http::BODY, &rest[..len], place(from..from + len, old));
+                    context.event_about(BODY, &rest[..len], place(from..from + len, old));
                 }
                 return Ok(Some(len));
             }
@@ -697,12 +739,12 @@ impl Stream {
         }
         let half = &mut self.halves[at];
         let event = match (&headers.method, &headers.status) {
-            (Some(_), _) => http::REQUEST,
-            (None, Some(_)) => http::RESPONSE,
-            (None, None) => http::END,
+            (Some(_), _) => REQUEST,
+            (None, Some(_)) => RESPONSE,
+            (None, None) => END,
         };
         // Other headers can only come after the body.
-        let fits = match event == http::END {
+        let fits = match event == END {
             true => half.progress == Progress::Body,
             false => half.progress == Progress::Waiting,
         };
@@ -713,7 +755,7 @@ impl Stream {
         }
         // Another answer follows those.
         let interim = headers.get(&headers.status).starts_with(b"1");
-        half.progress = match event == http::END {
+        half.progress = match event == END {
             true => Progress::Trailers,
             false if interim => Progress::Waiting,
             false => Progress::Body,
@@ -730,7 +772,7 @@ impl Stream {
             context.event_about(event, &headers.message(b"HTTP/3"), place.clone());
         }
         if interim {
-            context.event_about(http::END, &[], place.end..place.end);
+            context.event_about(END, &[], place.end..place.end);
         }
         true
     }
@@ -744,7 +786,7 @@ impl Stream {
         }
         let whole = half.left.is_empty() && matches!(half.state, State::Header);
         match half.progress {
-            Progress::Body if whole => context.event_about(http::END, &[], end..end),
+            Progress::Body if whole => context.event_about(END, &[], end..end),
             Progress::Trailers if whole => {}
             Progress::Lost | Progress::Done => return,
             Progress::Waiting if whole => return self.miss(at, context),

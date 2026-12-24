@@ -324,10 +324,8 @@ fn builder(limit: usize) -> Builder<()> {
         .on(veil::OPENED, |_, opened| opened.read_as(http::HTTP))
         .on(CONNECTION_PACKET, |(), _| {})
         .on(tcp::STREAM_DATA, |_, _| {})
-        .on(http::REQUEST, |_, request| {
-            if request.stack().from_connection().contains(http2::HTTP2) {
-                HTTP2.fetch_add(1, Ordering::Relaxed);
-            }
+        .on(http2::REQUEST, |_, _| {
+            HTTP2.fetch_add(1, Ordering::Relaxed);
         })
         .on(http2::STREAM_START, |_, stream| stream.read_as(http::HTTP))
         .defragment()

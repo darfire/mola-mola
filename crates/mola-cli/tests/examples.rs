@@ -345,7 +345,9 @@ fn flows(args: &[&str]) -> String {
 
 /// The targets of the requests that it printed.
 fn targets(output: &str) -> Vec<&str> {
-    let requests = output.lines().filter(|line| line.contains(" > http  "));
+    let requests = output
+        .lines()
+        .filter(|line| !line.starts_with(" ") && line.contains("]  "));
     requests
         .filter_map(|line| line.rsplit(' ').next())
         .collect()
@@ -354,7 +356,7 @@ fn targets(output: &str) -> Vec<&str> {
 #[test]
 fn flows_through_every_layer() {
     let all = flows(&[]);
-    let listed: Vec<_> = all.lines().skip(1).take(12).map(str::trim).collect();
+    let listed: Vec<_> = all.lines().skip(1).take(11).map(str::trim).collect();
     assert_eq!(
         listed,
         [
@@ -368,14 +370,13 @@ fn flows_through_every_layer() {
             "tcp        + tcp src_port=40000 dst_port=80",
             "http2      + http2",
             "http2[]    + http2[1] (instead of http2)",
-            "http       + http",
             "innermost IPv6 source fd01::1",
         ]
     );
     let requests = ["b.example:443", "/out-3", "/in-1", "/in-3", "/out-5"];
     let others = ["/port-40001", "/vlan-20"];
     assert_eq!(targets(&all), [&requests[..], &others].concat());
-    assert!(all.contains("http2 > http2[1] > http2 > http2[3] > http  /in-3"));
+    assert!(all.contains("http2 > http2[1] > http2 > http2[3]  /in-3"));
     // The inner HTTP/2, the outer, and those from port 40001 and on VLAN 20.
     let summary = all
         .lines()

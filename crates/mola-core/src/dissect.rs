@@ -520,6 +520,29 @@ impl FieldList<'_> {
         }
     }
 
+    /// Lists what `list` lists, with each field of `from` given as the one at the same
+    /// place in `to`: for a protocol that reads the same as another, such as QUIC's
+    /// handshake, which is TLS's, but has fields of its own.
+    pub fn renaming(
+        &mut self,
+        from: &[FieldId],
+        to: &[FieldId],
+        list: impl FnOnce(&mut FieldList<'_>),
+    ) {
+        debug_assert_eq!(from.len(), to.len());
+        let visit = &mut *self.visit;
+        let mut renamed = |id: &FieldId, range: Range<usize>| {
+            let at = from.iter().position(|field| field == id);
+            visit(at.map_or(id, |at| &to[at]), range)
+        };
+        let mut inner = FieldList {
+            visit: &mut renamed,
+            done: self.done,
+        };
+        list(&mut inner);
+        self.done = inner.done;
+    }
+
     /// Whether nobody needs any more fields. Check this now and then if finding
     /// them takes work.
     pub fn is_done(&self) -> bool {
@@ -626,14 +649,6 @@ pub trait StreamProtocol: Send + Sync {
     /// The events that the protocol declares.
     fn events(&self) -> &'static [EventId];
 
-    /// Events of other protocols that this one reports as well, since it carries the
-    /// same thing in another form: HTTP/2 has requests like HTTP/1.1, for example. Their
-    /// callbacks then do not need to know the difference.
-    /// [`parse_fields`](Self::parse_fields) finds their fields too.
-    fn shared_events(&self) -> &'static [EventId] {
-        &[]
-    }
-
     /// Judges whether a stream whose next bytes are `data` is this protocol.
     /// The stream may have been picked up in the middle, by either side. Asked
     /// once per connection, about the first piece of data seen.
@@ -673,9 +688,9 @@ pub trait StreamProtocol: Send + Sync {
     fn parse_fields(&self, _event: EventId, _data: &[u8], _list: &mut FieldList<'_>) {}
 }
 
-/// Whether this protocol reports such events, its own or others'.
+/// Whether this protocol reports such events.
 pub(crate) fn reports(protocol: &dyn StreamProtocol, event: EventId) -> bool {
-    protocol.events().contains(&event) || protocol.shared_events().contains(&event)
+    protocol.events().contains(&event)
 }
 
 /// Follows one connection, both directions included.
@@ -787,22 +802,12 @@ impl<'a> StreamContext<'a> {
         }
     }
 
-    /// Another protocol, on top of this one, if the event is of that.
-    fn shared<'n>(&self, event: EventId, node: &'n Node<'n>) -> Option<Node<'n>> {
-        (event.protocol() != node.protocol).then(|| Node {
-            protocol: event.protocol(),
-            stream: None,
-            within: StreamStack::node(node),
-        })
-    }
-
     /// Reports an event about bytes of this side.
     fn emit(&mut self, event: EventId, bytes: &[u8], place: Range<u64>) {
         let node = self.node();
-        let shared = self.shared(event, &node);
         (self.out)(Message {
             direction: self.direction,
-            path: StreamStack::node(shared.as_ref().unwrap_or(&node)),
+            path: StreamStack::node(&node),
             inner: self.within.is_inner(),
             what: Told::Event {
                 protocol: self.protocols.get(self.index),
@@ -842,10 +847,9 @@ impl<'a> StreamContext<'a> {
         };
         self.choice.set(None);
         let node = self.node();
-        let shared = self.shared(event, &node);
         (self.out)(Message {
             direction: from.unwrap_or(self.direction),
-            path: StreamStack::node(shared.as_ref().unwrap_or(&node)),
+            path: StreamStack::node(&node),
             inner: self.within.is_inner(),
             what: Told::Event {
                 protocol: self.protocols.get(self.index),

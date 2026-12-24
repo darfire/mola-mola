@@ -2,13 +2,14 @@
 //!
 //! Almost everything in it is encrypted. What can be read without secrets are the headers
 //! of its packets, and, with the `decrypt` feature, the first messages of the handshake:
-//! those are encrypted with a key that anyone can compute. They are the same as in TLS, and
-//! so are their events, such as [`CLIENT_HELLO`](crate::tls::CLIENT_HELLO) with the
-//! name of the server. With the connection's secrets, everything else can be read too: see
-//! `Quic::with_keys`.
+//! those are encrypted with a key that anyone can compute. They are those of TLS, and its
+//! events are like TLS's, with fields like TLS's of its own, such as `CLIENT_HELLO` with
+//! `SERVER_NAME`. [`everywhere`](crate::tls::everywhere) and
+//! [`value`](crate::tls::value) of TLS work with both. With the connection's secrets,
+//! everything else can be read too: see `Quic::with_keys`.
 //!
 //! What the streams carry is up to the application, as for TLS: callbacks for
-//! `tls::DECRYPTED` can ask for a protocol that reads all of them, such as HTTP/3, and those for
+//! `DECRYPTED` can ask for a protocol that reads all of them, such as HTTP/3, and those for
 //! `STREAM_START` for one that reads a single one.
 //!
 //! Packets with short headers do not say whose they are. They count to the connection
@@ -105,17 +106,69 @@ const EVENTS: &[EventId] = &[
     STREAM_LOST,
     #[cfg(feature = "decrypt")]
     CLOSE,
+    #[cfg(feature = "decrypt")]
+    DECRYPTED,
+    #[cfg(feature = "decrypt")]
+    CLIENT_HELLO,
+    #[cfg(feature = "decrypt")]
+    SERVER_HELLO,
+    #[cfg(feature = "decrypt")]
+    ENCRYPTED_EXTENSIONS,
+    #[cfg(feature = "decrypt")]
+    CERTIFICATE,
+    #[cfg(feature = "decrypt")]
+    KEYS_MISSING,
 ];
 
-/// Events of TLS that it also has.
+/// The client starts the handshake, as [`tls::CLIENT_HELLO`] does in TLS, with the
+/// same fields in QUIC's. Can be read without secrets.
 #[cfg(feature = "decrypt")]
-const SHARED: &[EventId] = &[
-    tls::DECRYPTED,
-    tls::CLIENT_HELLO,
-    tls::SERVER_HELLO,
-    tls::ENCRYPTED_EXTENSIONS,
-    tls::CERTIFICATE,
-    tls::KEYS_MISSING,
+pub const CLIENT_HELLO: EventId = EventId::new(QUIC, "client_hello");
+/// The server answers, as [`tls::SERVER_HELLO`].
+#[cfg(feature = "decrypt")]
+pub const SERVER_HELLO: EventId = EventId::new(QUIC, "server_hello");
+/// What the server tells once it encrypts, as [`tls::ENCRYPTED_EXTENSIONS`]. Takes the
+/// connection's secrets.
+#[cfg(feature = "decrypt")]
+pub const ENCRYPTED_EXTENSIONS: EventId = EventId::new(QUIC, "encrypted_extensions");
+/// One side sends its certificates, as [`tls::CERTIFICATE`]. Takes the connection's
+/// secrets.
+#[cfg(feature = "decrypt")]
+pub const CERTIFICATE: EventId = EventId::new(QUIC, "certificate");
+/// The connection's secrets are not known, as [`tls::KEYS_MISSING`].
+#[cfg(feature = "decrypt")]
+pub const KEYS_MISSING: EventId = EventId::new(QUIC, "keys_missing");
+/// What the connection carries can be read from now on, as with
+/// [`tls::DECRYPTED`], whose fields it has. Its callbacks say how to read the streams,
+/// all of them together, such as HTTP/3; see [`Notice::read_as`](mola_core::Notice::read_as).
+#[cfg(feature = "decrypt")]
+pub const DECRYPTED: EventId = EventId::new(QUIC, "decrypted");
+
+/// Its events of the handshake, in the order of [`tls::HANDSHAKE_EVENTS`].
+#[cfg(feature = "decrypt")]
+pub(crate) const HANDSHAKE_EVENTS: [EventId; 6] = [
+    DECRYPTED,
+    CLIENT_HELLO,
+    SERVER_HELLO,
+    ENCRYPTED_EXTENSIONS,
+    CERTIFICATE,
+    KEYS_MISSING,
+];
+
+/// Its fields of the handshake, in the order of [`tls::HANDSHAKE_FIELDS`].
+pub(crate) const HANDSHAKE_FIELDS: [FieldId; 12] = [
+    TLS_VERSION,
+    RANDOM,
+    SESSION_ID,
+    CIPHER_SUITE,
+    EXTENSION,
+    SERVER_NAME,
+    ALPN,
+    TLS_SUPPORTED_VERSION,
+    SUPPORTED_GROUP,
+    POINT_FORMAT,
+    SIGNATURE_ALGORITHM,
+    CERTIFICATE_DER,
 ];
 
 fields! {
@@ -154,6 +207,37 @@ fields! {
     pub const FINAL_SIZE = FieldId::new(QUIC, "final_size", number);
     /// More about why the connection ends, for whoever looks into it.
     pub const REASON = FieldId::new(QUIC, "reason", decode::text);
+
+    // Those of the handshake, the same as TLS's.
+    /// A hello's version, such as 0x0303 for TLS 1.2. For TLS 1.3, see
+    /// [`TLS_SUPPORTED_VERSION`].
+    pub const TLS_VERSION = FieldId::new(QUIC, "tls_version", decode::unsigned).names(&names::TLS_VERSIONS);
+    /// A hello's random bytes.
+    pub const RANDOM = FieldId::new(QUIC, "random", decode::bytes).detail();
+    /// A hello's session identifier.
+    pub const SESSION_ID = FieldId::new(QUIC, "session_id", decode::bytes).detail();
+    /// A cipher suite. Repeated in a client hello. The server's is its choice.
+    pub const CIPHER_SUITE = FieldId::new(QUIC, "cipher_suite", decode::unsigned).names(&names::TLS_CIPHER_SUITES);
+    /// The type of an extension. Repeated, in the order sent.
+    pub const EXTENSION = FieldId::new(QUIC, "extension", decode::unsigned).detail().names(&names::TLS_EXTENSIONS);
+    /// The name of the server that the client wants.
+    pub const SERVER_NAME = FieldId::new(QUIC, "server_name", decode::text);
+    /// An application protocol, such as `h2`. Repeated in a client hello.
+    pub const ALPN = FieldId::new(QUIC, "alpn", decode::text);
+    /// A version from the extension that TLS 1.3 uses. Repeated in a client hello.
+    /// The server's is its choice.
+    pub const TLS_SUPPORTED_VERSION = FieldId::new(QUIC, "tls_supported_version", decode::unsigned).names(&names::TLS_VERSIONS);
+    /// A key exchange group that the client supports. Repeated.
+    pub const SUPPORTED_GROUP =
+        FieldId::new(QUIC, "supported_group", decode::unsigned).detail().names(&names::TLS_GROUPS);
+    /// An elliptic curve point format. Repeated.
+    pub const POINT_FORMAT = FieldId::new(QUIC, "point_format", decode::unsigned).detail().names(&names::TLS_POINT_FORMATS);
+    /// A signature algorithm that the client supports. Repeated.
+    pub const SIGNATURE_ALGORITHM =
+        FieldId::new(QUIC, "signature_algorithm", decode::unsigned).detail().names(&names::TLS_SIGNATURES);
+    /// A certificate, in DER. Repeated: the sender's own comes first, usually
+    /// followed by those of the authorities that vouch for it.
+    pub const CERTIFICATE_DER = FieldId::new(QUIC, "certificate_der", decode::bytes);
 }
 
 pub(crate) const V1: u32 = 1;
@@ -353,8 +437,8 @@ impl Quic {
     /// [TLS](crate::tls::Tls::with_keys). Register it in place of the usual one.
     ///
     /// Then there are events about the rest of the handshake, such as
-    /// [`CERTIFICATE`](crate::tls::CERTIFICATE), and about streams, such as
-    /// [`STREAM_DATA`]. [`DECRYPTED`](crate::tls::DECRYPTED) comes before the first of those. Only what is of use for the registered ones is decrypted.
+    /// [`CERTIFICATE`], and about streams, such as
+    /// [`STREAM_DATA`]. [`DECRYPTED`] comes before the first of those. Only what is of use for the registered ones is decrypted.
     ///
     /// The start of the connection must have been seen. Secrets can come a little later than
     /// what they are for: the first packets of each side are kept, within
@@ -391,11 +475,6 @@ impl StreamProtocol for Quic {
     }
 
     #[cfg(feature = "decrypt")]
-    fn shared_events(&self) -> &'static [EventId] {
-        SHARED
-    }
-
-    #[cfg(feature = "decrypt")]
     fn has_inner(&self) -> bool {
         true
     }
@@ -427,11 +506,14 @@ impl StreamProtocol for Quic {
 
     fn parse_fields(&self, event: EventId, data: &[u8], list: &mut FieldList<'_>) {
         #[cfg(feature = "decrypt")]
-        if event.protocol() == tls::TLS {
-            return tls::Tls::new().parse_fields(event, data, list);
+        if let Some(at) = HANDSHAKE_EVENTS.iter().position(|e| *e == event) {
+            let tls = tls::HANDSHAKE_EVENTS[at];
+            return list.renaming(&tls::HANDSHAKE_FIELDS, &HANDSHAKE_FIELDS, |list| {
+                tls::Tls::new().parse_fields(tls, data, list);
+            });
         }
         #[cfg(feature = "decrypt")]
-        if EVENTS[3..].contains(&event) {
+        if EVENTS[3..9].contains(&event) {
             let _ = frame_fields(event, data, list);
             return;
         }

@@ -19,7 +19,7 @@
 //!             calls.push(format!("{method}: {} bytes", message.bytes.len()));
 //!         }
 //!     })
-//!     .on(http::END, |calls, end| {
+//!     .on(http2::END, |calls, end| {
 //!         calls.extend(http::header(end, "grpc-status").map(|status| status.to_string()));
 //!     });
 //! ```

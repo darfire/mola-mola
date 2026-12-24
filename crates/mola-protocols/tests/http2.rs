@@ -184,9 +184,9 @@ fn start<T>(event: &Notice<'_, T>) -> String {
 fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     let mut line = format!("{} {}", start(event), event.id.name());
     for id in [
-        http::METHOD,
-        http::TARGET,
-        http::STATUS,
+        http2::METHOD,
+        http2::TARGET,
+        http2::STATUS,
         http2::TYPE,
         http2::SETTING,
         http2::SETTING_VALUE,
@@ -198,7 +198,7 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
             line += &format!(" {}", field.value());
         }
     }
-    if event.id == http::BODY {
+    if event.id == http2::BODY {
         line += &format!(" {}", String::from_utf8_lossy(event.bytes));
     }
     log.push(line);
@@ -220,20 +220,20 @@ fn streams() -> Builder<Log> {
 
 fn messages() -> Builder<Log> {
     Mola::new(registry())
-        .on(http::REQUEST, log)
-        .on(http::RESPONSE, log)
-        .on(http::BODY, log)
-        .on(http::END, log)
+        .on(http2::REQUEST, log)
+        .on(http2::RESPONSE, log)
+        .on(http2::BODY, log)
+        .on(http2::END, log)
 }
 
 fn everything() -> Builder<Log> {
     streams()
         .on(http2::FRAME, log)
         .on(http2::SETTINGS, log)
-        .on(http::REQUEST, log)
-        .on(http::RESPONSE, log)
-        .on(http::BODY, log)
-        .on(http::END, log)
+        .on(http2::REQUEST, log)
+        .on(http2::RESPONSE, log)
+        .on(http2::BODY, log)
+        .on(http2::END, log)
 }
 
 /// A request and its answer, with what came before.
@@ -285,19 +285,19 @@ fn paths_and_fields() {
             assert_eq!(header(event, ":authority").unwrap(), "a.example");
             *count += 1;
         })
-        .on(http::REQUEST, move |count, event| {
-            check(event, "tcp > http2 > http2[1] > http");
+        .on(http2::REQUEST, move |count, event| {
+            check(event, "tcp > http2 > http2[1]");
             let head = b"GET /a HTTP/2\r\nhost: a.example\r\n\r\n";
             assert_eq!(event.bytes, head);
-            assert_eq!(event.value(http::VERSION).unwrap().to_string(), "2");
+            assert_eq!(event.value(http2::VERSION).unwrap().to_string(), "2");
             assert_eq!(header(event, "Host").unwrap(), "a.example");
-            assert_eq!(event.protocol, http::HTTP);
+            assert_eq!(event.protocol, http2::HTTP2);
             *count += 1;
         })
-        .on(http::RESPONSE, move |count, event| {
-            check(event, "tcp > http2 > http2[1] > http");
+        .on(http2::RESPONSE, move |count, event| {
+            check(event, "tcp > http2 > http2[1]");
             assert_eq!(event.bytes, b"HTTP/2 200\r\n\r\n");
-            assert_eq!(event.value(http::VERSION).unwrap().to_string(), "2");
+            assert_eq!(event.value(http2::VERSION).unwrap().to_string(), "2");
             *count += 1;
         });
     let mut mola = builder.build(0).unwrap();
@@ -329,22 +329,22 @@ fn collect() -> Builder<BTreeMap<u64, Seen>> {
         all.entry(event.stream_id().unwrap_or(0)).or_default()
     }
     Mola::new(registry())
-        .on(http::REQUEST, |all, event| {
-            let (method, target) = (event.value(http::METHOD), event.value(http::TARGET));
+        .on(http2::REQUEST, |all, event| {
+            let (method, target) = (event.value(http2::METHOD), event.value(http2::TARGET));
             let head = format!("{} {}", method.unwrap(), target.unwrap());
             of(all, event).heads += &head;
         })
-        .on(http::RESPONSE, |all, event| {
-            of(all, event).heads += &format!(" {}", event.value(http::STATUS).unwrap());
+        .on(http2::RESPONSE, |all, event| {
+            of(all, event).heads += &format!(" {}", event.value(http2::STATUS).unwrap());
         })
-        .on(http::BODY, |all, event| {
+        .on(http2::BODY, |all, event| {
             let Origin::Stream { direction, .. } = event.origin else {
                 panic!("{:?}", event.origin);
             };
             let body = usize::from(direction == Direction::FromResponder);
             of(all, event).bodies[body].extend(event.bytes);
         })
-        .on(http::END, |all, event| {
+        .on(http2::END, |all, event| {
             let trailer = http::header(event, "x-sum").map(|value| value.to_string());
             let seen = of(all, event);
             seen.ends += 1;
@@ -585,20 +585,15 @@ fn streams_are_read_as_asked() {
         frame(DATA, 0, 1, &inside[9..]),
     ]));
     let builder = || {
-        Mola::new(registry())
-            .on(http2::STREAM_START, |_, stream| {
-                if http::header(stream, ":method") == Some("CONNECT".into()) {
-                    stream.read_as(Guess);
-                }
-            })
-            .on(http::REQUEST, |log: &mut Log, request| {
-                let target = request.value(http::TARGET).unwrap();
-                log.push(format!("{} {target}", request.stack().from_connection()));
-            })
+        requests(tunnels(), |log: &mut Log, request| {
+            let target = http::value(request, http::TARGET).unwrap();
+            log.push(format!("{} {target}", request.stack().from_connection()));
+        })
     };
+    // Requests of HTTP/2 are its own; HTTP/1.1 in the tunnel is on top of the stream.
     let expected = [
-        "tcp > http2 > http2[1] > http b.example:80",
-        "tcp > http2 > http2[3] > http /not-a-tunnel",
+        "tcp > http2 > http2[1] b.example:80",
+        "tcp > http2 > http2[3] /not-a-tunnel",
         "tcp > http2 > http2[1] > http /inside",
     ];
     assert_eq!(run(builder, &parts), expected);
@@ -618,6 +613,20 @@ fn tunnel_parts() -> Vec<Part> {
     parts
 }
 
+/// Calls `callback` on requests of HTTP/2, and of HTTP/1.1 in its tunnels.
+fn requests<S>(
+    builder: Builder<S>,
+    callback: impl for<'a, 'b> Fn(&'b mut S, &'b mut Notice<'a, ProtocolEvent<'a>>)
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) -> Builder<S> {
+    builder
+        .on(http2::REQUEST, callback.clone())
+        .on(http::REQUEST, callback)
+}
+
 fn tunnels() -> Builder<Log> {
     Mola::new(registry()).on(http2::STREAM_START, |_, stream| {
         if http::header(stream, ":method") == Some("CONNECT".into()) {
@@ -629,7 +638,7 @@ fn tunnels() -> Builder<Log> {
 #[test]
 fn stream_layers_have_keys() {
     let builder = || {
-        tunnels().on(http::REQUEST, |log: &mut Log, request| {
+        requests(tunnels(), |log: &mut Log, request| {
             let keys: Vec<_> = request
                 .stack()
                 .streams()
@@ -643,9 +652,10 @@ fn stream_layers_have_keys() {
         })
     };
     let expected = [
-        "http2=http2 http2[1]=http2,http2[1] http=http2,http2[1],http",
+        "http2=http2 http2[1]=http2,http2[1]",
         // The same HTTP/2, another stream.
-        "http2=http2 http2[3]=http2,http2[3] http=http2,http2[3],http",
+        "http2=http2 http2[3]=http2,http2[3]",
+        // HTTP/1.1 in the tunnel.
         "http2=http2 http2[1]=http2,http2[1] http=http2,http2[1],http",
     ];
     assert_eq!(run(builder, &tunnel_parts()), expected);
@@ -656,8 +666,8 @@ fn any_stream_layer_can_be_skipped() {
     // At the CONNECT, the layer that skip() is called on.
     let skipping = |which: &'static str| {
         move || {
-            tunnels().on(http::REQUEST, move |log: &mut Log, request| {
-                let target = request.value(http::TARGET).unwrap();
+            requests(tunnels(), move |log: &mut Log, request| {
+                let target = http::value(request, http::TARGET).unwrap();
                 log.push(target.to_string());
                 if target.to_string() == "b.example:80" {
                     let stack = request.stack();
@@ -671,8 +681,6 @@ fn any_stream_layer_can_be_skipped() {
     // Its stream: what goes through the tunnel, but not stream 3.
     let stream = ["b.example:80", "/not-a-tunnel"];
     assert_eq!(run(skipping("http2[1]"), &parts), stream);
-    // A protocol in a stream: the stream that it is in.
-    assert_eq!(run(skipping("http"), &parts), stream);
     // A protocol in no stream: the whole connection.
     assert_eq!(run(skipping("http2"), &parts), ["b.example:80"]);
 }
@@ -795,7 +803,7 @@ fn headers_stay_apart() {
         *count += 1;
     };
     let mut mola = Mola::new(registry())
-        .on(http::REQUEST, check)
+        .on(http2::REQUEST, check)
         .on(http2::STREAM_START, check)
         .build(0)
         .unwrap();
@@ -813,7 +821,7 @@ fn headers_that_expand() {
     let mut parts = opening().to_vec();
     parts.push(client(&[frame(HEADERS, LAST, 1, &block)]));
     parts.push(client(&[frame(HEADERS, LAST, 3, &get("/next"))]));
-    let builder = Mola::new(registry()).on(http::REQUEST, |log: &mut Log, request| {
+    let builder = Mola::new(registry()).on(http2::REQUEST, |log: &mut Log, request| {
         log.push((request.bytes.len() < 60_000).to_string());
     });
     let (found, stats) = run_in(builder, &parts, 1400);
@@ -1013,8 +1021,8 @@ fn stream_of<'a>(request: &Notice<'a, ProtocolEvent<'a>>) -> StreamLayer<'a> {
 /// Logs each request's target; `act` decides what to do at the CONNECT.
 fn acting_at_connect(act: fn(&Notice<'_, ProtocolEvent<'_>>) -> bool) -> impl Fn() -> Builder<Log> {
     move || {
-        tunnels().on(http::REQUEST, move |log: &mut Log, request| {
-            let target = request.value(http::TARGET).unwrap().to_string();
+        requests(tunnels(), move |log: &mut Log, request| {
+            let target = http::value(request, http::TARGET).unwrap().to_string();
             if target == "b.example:80" {
                 assert!(act(request));
             }
@@ -1060,8 +1068,8 @@ fn stream_rules_reach_streams_in_progress() {
 fn stream_rules_reach_other_connections() {
     let parts = tunnel_parts();
     let run_on = |act: fn(&Notice<'_, ProtocolEvent<'_>>) -> bool, ports: &[u16]| {
-        let builder = tunnels().on(http::REQUEST, move |log: &mut Log, request| {
-            let target = request.value(http::TARGET).unwrap().to_string();
+        let builder = requests(tunnels(), move |log: &mut Log, request| {
+            let target = http::value(request, http::TARGET).unwrap().to_string();
             log.push(format!(
                 "{} {target}",
                 request.connection().unwrap().responder().port().unwrap()
@@ -1160,10 +1168,10 @@ fn layers_of_either_kind_drop_alike() {
 
 /// Logs each request's target, after `act` at the CONNECT.
 fn tunnels_acting(
-    act: impl Fn(&Notice<'_, ProtocolEvent<'_>>) -> bool + Send + Sync + 'static,
+    act: impl Fn(&Notice<'_, ProtocolEvent<'_>>) -> bool + Clone + Send + Sync + 'static,
 ) -> Builder<Log> {
-    tunnels().on(http::REQUEST, move |log: &mut Log, request| {
-        let target = request.value(http::TARGET).unwrap().to_string();
+    requests(tunnels(), move |log: &mut Log, request| {
+        let target = http::value(request, http::TARGET).unwrap().to_string();
         if target == "b.example:80" {
             assert!(act(request));
         }

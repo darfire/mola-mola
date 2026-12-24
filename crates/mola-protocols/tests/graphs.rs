@@ -2,7 +2,7 @@
 //! nodes took.
 
 use mola_core::*;
-use mola_protocols::{dns, ethernet, ipv4, registry, tcp, udp, vlan, vxlan};
+use mola_protocols::{dns, ethernet, http, http2, ipv4, registry, tcp, udp, vlan, vxlan};
 
 const A: [u8; 4] = [10, 0, 0, 1];
 const B: [u8; 4] = [10, 0, 0, 2];
@@ -233,6 +233,25 @@ fn stream_events_on_the_node_that_took_the_stream() {
     let mut log = run(builder, Log::new(), &datas);
     log.sort();
     assert_eq!(log, ["inner in", "outer out"]);
+}
+
+#[test]
+fn each_version_of_http_has_its_own_requests() {
+    let build = |graph: fn(&GraphBuilder<usize>)| Mola::new(registry()).graph(graph).build(0).err();
+    let own = build(|g| {
+        g.start(ethernet::ETHERNET)
+            .then(ipv4::IPV4)
+            .then(tcp::TCP)
+            .then_with(http2::HTTP2, |n| n.on(http2::REQUEST, |_, _| {}));
+    });
+    assert_eq!(own, None);
+    let of_http = build(|g| {
+        g.start(ethernet::ETHERNET)
+            .then(ipv4::IPV4)
+            .then(tcp::TCP)
+            .then_with(http2::HTTP2, |n| n.on(http::REQUEST, |_, _| {}));
+    });
+    assert_eq!(of_http, Some(BuildError::NotAtNode(http2::HTTP2)));
 }
 
 #[test]

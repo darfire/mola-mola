@@ -169,10 +169,6 @@ impl StreamProtocol for CaughtStream {
         self.0.events()
     }
 
-    fn shared_events(&self) -> &'static [EventId] {
-        self.0.shared_events()
-    }
-
     fn form(&self) -> Form {
         self.0.form()
     }

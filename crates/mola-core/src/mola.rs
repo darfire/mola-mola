@@ -546,8 +546,7 @@ impl<S> Builder<S> {
             })
             .collect();
         let stream_protocols = self.registry.streams().iter().map(|dissector| {
-            let declared = dissector.events().iter();
-            let declared = declared.chain(dissector.shared_events()).copied();
+            let declared = dissector.events().iter().copied();
             let wanted = declared.filter(|id| needs.events.contains(id));
             let events: Vec<_> = wanted.collect();
             let inner = needs.inner.contains(&dissector.protocol());

@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! ethernet > vlan > ipv6 > udp > vxlan > ethernet > ipv6 > tcp > tls > http2 >
-//!     http2[3] (a CONNECT) > http2 > http2[1] > http
+//!     http2[3] (a CONNECT) > http2 > http2[1]
 //! ```
 //!
 //! ```text
@@ -103,10 +103,10 @@ fn walk(file: &Path, drop_at: Option<String>) -> Result<(), Box<dyn Error>> {
                 stream.read_as(Guess);
             }
         })
-        .on(http::REQUEST, |seen: &mut Seen, request| {
+        .on(http2::REQUEST, |seen: &mut Seen, request| {
             let stack = request.stack();
             let layers = layers(&stack);
-            let target = request.value(http::TARGET).map(|v| v.to_string());
+            let target = http::value(request, http::TARGET).map(|v| v.to_string());
             seen.lines
                 .push(format!("{stack}  {}", target.unwrap_or_default()));
             if !seen.listed {
