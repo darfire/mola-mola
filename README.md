@@ -76,7 +76,7 @@ QUIC handshakes, which need none.
 | `mola-protocols` | The built-in dissectors, and `registry()`, which registers them all. |
 | `mola-io` | pcap and pcapng readers. |
 | `mola-afpacket` | Live capture on Linux, through packet sockets. |
-| `mola-cli` | The `mola` tool and the examples. |
+| `mola-cli` | The `mola` tool and the examples; off until its redesign, outside the workspace. |
 
 The crates are not on crates.io yet; depend on them by path or git.
 
@@ -217,6 +217,9 @@ cargo run --release --example server_names -- capture.pcap [workers]
 | `site_log` (mola-afpacket) | The websites that programs on this machine visit, and who vouches for each. |
 
 ## The `mola` tool
+
+Off for now: it is outside the workspace until it is redesigned for graphs, and what
+follows describes it as it was.
 
 A thin demo and test tool over the library:
 

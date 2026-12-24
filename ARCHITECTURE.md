@@ -24,7 +24,7 @@ graph LR
 - **mola-protocols**: the dissectors (Ethernet, IP, TCP, TLS, HTTP/1-3, QUIC, DNS, ...),
   written against mola-core's traits, and `registry()`, which registers them all.
 - **mola-io**, **mola-afpacket**: packet sources, as `Capture`s.
-- **mola-cli**: the `mola` tool and the examples.
+- **mola-cli**: the `mola` tool and the examples; off until its redesign, outside the workspace.
 
 ## The main structures
 

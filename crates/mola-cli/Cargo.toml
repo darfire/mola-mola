@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 mola-core.workspace = true
-mola-io.workspace = true
+mola-io = { path = "../mola-io" }
 mola-protocols.workspace = true
 
 [[bin]]

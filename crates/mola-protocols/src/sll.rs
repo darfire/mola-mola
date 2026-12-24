@@ -72,6 +72,12 @@ pub mod v2 {
         }
     }
 
+    impl mola_core::Protocol for Sll2 {
+        fn dissector(self) -> mola_core::Dissector {
+            mola_core::Dissector::packet(self)
+        }
+    }
+
     impl PacketDissector for Sll2 {
         fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
             crate::ethernet::NEXT

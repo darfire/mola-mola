@@ -205,15 +205,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mola-cli"
-version = "0.1.0"
-dependencies = [
- "mola-core",
- "mola-io",
- "mola-protocols",
-]
-
-[[package]]
 name = "mola-core"
 version = "0.1.0"
 

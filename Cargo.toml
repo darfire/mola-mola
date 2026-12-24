@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The tool is off until its redesign, for graphs.
+exclude = ["crates/mola-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,7 +14,6 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 mola-core = { path = "crates/mola-core" }
 mola-protocols = { path = "crates/mola-protocols" }
-mola-io = { path = "crates/mola-io" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
