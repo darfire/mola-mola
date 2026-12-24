@@ -417,10 +417,12 @@ fn a_panicking_worker_ends_the_run_with_an_error() {
     let frames = traffic();
     let packets = packets(&frames);
     let workers = pair(mola_protocols::registry(), ())
-        .on(PACKET, |_, event| {
-            if event.packet.number == 101 {
-                panic!("on purpose");
-            }
+        .inspect(|i| {
+            i.packets(|_, event| {
+                if event.packet.number == 101 {
+                    panic!("on purpose");
+                }
+            })
         })
         .parallel(3, common::distribution_keys())
         .unwrap()
@@ -712,8 +714,10 @@ fn stack_keys_that_cannot_compile_are_refused() {
 /// at fixed offsets.
 fn distributed(filter: &[Graph], packets: &[Packet<'_>], fast: bool) -> Vec<u64> {
     let states = pair(mola_protocols::registry(), Default::default())
-        .on(PACKET, |seen: &mut Vec<u64>, event| {
-            seen.push(event.packet.number);
+        .inspect(|i| {
+            i.packets(|seen: &mut Vec<u64>, event| {
+                seen.push(event.packet.number);
+            })
         })
         .parallel(3, common::distribution_keys())
         .unwrap()
@@ -931,7 +935,7 @@ fn packets_that_no_tap_takes_are_not_distributed() {
         let web = noting(ip(&[tcp::TCP], [tcp::port(443)]));
         let (mut builder, _) = Mola::new(mola_protocols::registry()).tap(web);
         if everything {
-            let count = Tap::per_worker(|_| 0u64).on(PACKET, |count, _| *count += 1);
+            let count = Tap::per_worker(|_| 0u64).inspect(|i| i.packets(|count, _| *count += 1));
             builder = builder.tap(count).0;
         }
         let parallel = builder.parallel(2, common::distribution_keys()).unwrap();

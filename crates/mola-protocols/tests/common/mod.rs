@@ -41,8 +41,11 @@ fn keep<T>(events: &mut Vec<Event>, notice: &Notice<'_, T>, kind: EventKind) {
 
 /// Keeps what is found in packets: layers, leftovers and discarded payloads.
 pub fn keep_layers(registry: Registry) -> Pair<Vec<Event>> {
-    let mut tap = pair(registry.clone(), Vec::new())
-        .on(UNDISSECTED, |events: &mut Vec<Event>, e| {
+    pair(registry, Vec::new()).inspect(|i| {
+        i.layers(|events: &mut Vec<Event>, e| {
+            keep(events, e, EventKind::Layer(e.what.clone().into_owned()));
+        })
+        .leftovers(|events, e| {
             let Undissected {
                 reason,
                 offset,
@@ -55,15 +58,10 @@ pub fn keep_layers(registry: Registry) -> Pair<Vec<Event>> {
             };
             keep(events, e, kind);
         })
-        .on(DISCARDED, |events, e| {
+        .discards(|events, e| {
             keep(events, e, EventKind::Discarded(e.what));
-        });
-    for protocol in registry.protocols() {
-        tap = tap.on(OnLayer::new(protocol), |events, e| {
-            keep(events, e, EventKind::Layer(e.what.clone().into_owned()));
-        });
-    }
-    tap
+        })
+    })
 }
 
 /// Keeps what happens to connections.
@@ -284,6 +282,11 @@ impl<C: Send + 'static, T> Pair<C, T> {
         + 'static,
     ) -> Self {
         self.tap = self.tap.on(event, callback);
+        self
+    }
+
+    pub fn inspect(mut self, inspect: impl FnOnce(Inspect<C>) -> Inspect<C>) -> Self {
+        self.tap = self.tap.inspect(inspect);
         self
     }
 

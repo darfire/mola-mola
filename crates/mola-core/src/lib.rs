@@ -82,4 +82,4 @@ pub use stack::{LayerId, PacketLayer, Stack, StackLayer, StreamLayer};
 pub use stats::{Metrics, RunStats, Stats};
 pub use stream_stack::StackEntry;
 pub use streams::Segment;
-pub use tap::{MAX_TAPS, OneThread, PerWorker, Tap, TapHandle, Threads};
+pub use tap::{Inspect, MAX_TAPS, OneThread, PerWorker, Tap, TapHandle, Threads};

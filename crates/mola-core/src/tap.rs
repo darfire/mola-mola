@@ -3,11 +3,20 @@
 use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::events::{Callback, Callbacks};
 use crate::graph_builder::{Finished, NodeDissector};
-use crate::{EventType, Graph};
+use crate::{
+    DISCARDED, Discard, EventType, Graph, Layer, Notice, OnLayer, ProtocolId, UNDISSECTED,
+    Undissected,
+};
+
+/// A callback on every layer, registered for each protocol when the engine is built.
+type EveryLayer = Box<dyn Fn(&mut Callbacks<()>, ProtocolId) + Send>;
+
+/// A callback of a tap's state on every layer.
+type OnEveryLayer<C> = dyn for<'a, 'b> Fn(&'b mut C, &'b mut Notice<'a, Layer<'a>>) + Send + Sync;
 
 /// A tap's graph: the graphs of the traffic it wants, any of which may match, and the
 /// one whose nodes have callbacks.
@@ -23,8 +32,8 @@ pub const MAX_TAPS: usize = 63;
 /// ```
 /// # use mola_core::*;
 /// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
-/// let sizes = Tap::new(0usize).on(PACKET, |bytes, event| *bytes += event.packet.data.len());
-/// let count = Tap::new(0u64).on(PACKET, |count, _| *count += 1);
+/// let sizes = Tap::new(0usize).inspect(|i| i.packets(|bytes, event| *bytes += event.packet.data.len()));
+/// let count = Tap::new(0u64).inspect(|i| i.packets(|count, _| *count += 1));
 /// let (builder, bytes) = Mola::new(registry).tap(sizes);
 /// let (builder, packets_seen) = builder.tap(count);
 /// let mut mola = builder.build()?;
@@ -54,6 +63,66 @@ pub struct Tap<C, K = OneThread> {
     /// The dissectors that its graph's nodes brought.
     dissectors: Vec<NodeDissector>,
     callbacks: Callbacks<()>,
+    /// Callbacks on every layer, of [`inspect`](Self::inspect).
+    every_layer: Vec<EveryLayer>,
+}
+
+/// What a tap [inspects](Tap::inspect): every packet and every layer, what no dissector
+/// took, and what the engine discarded, in each packet that the tap gets. For tests and tools that
+/// look at whole packets, rather than at the nodes of a graph.
+pub struct Inspect<C> {
+    callbacks: Callbacks<()>,
+    every_layer: Vec<Arc<OnEveryLayer<C>>>,
+}
+
+impl<C: 'static> Inspect<C> {
+    /// Calls `callback` on each packet, after its other events, as on
+    /// [`PACKET`](crate::PACKET).
+    pub fn packets(
+        mut self,
+        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut crate::PacketEvent<'a>) + Send + Sync + 'static,
+    ) -> Self {
+        let callback = Callback::<(), crate::global::OnPacket>::of_tap(callback);
+        crate::PACKET.register(callback, &mut self.callbacks);
+        self
+    }
+
+    /// Calls `callback` on each layer of every registered protocol.
+    pub fn layers(
+        mut self,
+        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut Notice<'a, Layer<'a>>) + Send + Sync + 'static,
+    ) -> Self {
+        self.every_layer.push(Arc::new(callback));
+        self
+    }
+
+    /// Calls `callback` on what no dissector took: the [`UNDISSECTED`] bytes of a
+    /// packet.
+    pub fn leftovers(
+        mut self,
+        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut Notice<'a, Undissected>)
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        UNDISSECTED.register(
+            Callback::<(), crate::global::OnUndissected>::of_tap(callback),
+            &mut self.callbacks,
+        );
+        self
+    }
+
+    /// Calls `callback` on what the engine [`DISCARDED`].
+    pub fn discards(
+        mut self,
+        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut Notice<'a, Discard>) + Send + Sync + 'static,
+    ) -> Self {
+        DISCARDED.register(
+            Callback::<(), crate::global::OnDiscarded>::of_tap(callback),
+            &mut self.callbacks,
+        );
+        self
+    }
 }
 
 /// What a tap starts with.
@@ -106,7 +175,7 @@ impl<C: Send + 'static> Tap<C, PerWorker> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// let counts = Tap::per_worker(|_worker| 0u64).on(PACKET, |count, _| *count += 1);
+    /// let counts = Tap::per_worker(|_worker| 0u64).inspect(|i| i.packets(|count, _| *count += 1));
     /// ```
     pub fn per_worker(make: impl Fn(usize) -> C + Send + Sync + 'static) -> Self {
         Self::starting(Start::PerWorker(Box::new(make)))
@@ -122,7 +191,36 @@ impl<C: Send + 'static, K> Tap<C, K> {
             nodes: None,
             dissectors: Vec::new(),
             callbacks: Callbacks::default(),
+            every_layer: Vec::new(),
         }
+    }
+
+    /// Inspects the packets that the tap gets, as `inspect` sets up: every layer, what
+    /// no dissector took and what the engine discarded; see [`Inspect`]. Without a
+    /// [graph](Self::graph), that is every packet.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// let tap = Tap::new(Vec::new()).inspect(|i| {
+    ///     i.layers(|names: &mut Vec<String>, layer| names.push(layer.what.protocol.to_string()))
+    ///         .leftovers(|names, _| names.push("?".into()))
+    /// });
+    /// ```
+    pub fn inspect(mut self, inspect: impl FnOnce(Inspect<C>) -> Inspect<C>) -> Self {
+        let inspect = inspect(Inspect {
+            callbacks: Callbacks::default(),
+            every_layer: Vec::new(),
+        });
+        self.callbacks.append(inspect.callbacks);
+        for callback in inspect.every_layer {
+            self.every_layer.push(Box::new(move |callbacks, protocol| {
+                let callback = Arc::clone(&callback);
+                let callback =
+                    Callback::of_tap(move |state: &mut C, layer: &mut _| callback(state, layer));
+                OnLayer::new(protocol).register(callback, callbacks);
+            }));
+        }
+        self
     }
 
     /// Gives this tap a graph, built by `build`: the traffic it wants, as which
@@ -172,7 +270,16 @@ impl<C: Send + 'static, K> Tap<C, K> {
     }
 
     /// Its parts, as the builder keeps them.
-    pub(crate) fn into_parts(self) -> (Source, Graphs, Callbacks<()>, Vec<NodeDissector>) {
+    pub(crate) fn into_parts(
+        self,
+        protocols: impl Iterator<Item = ProtocolId>,
+    ) -> (Source, Graphs, Callbacks<()>, Vec<NodeDissector>) {
+        let mut callbacks = self.callbacks;
+        for protocol in protocols {
+            for every_layer in &self.every_layer {
+                every_layer(&mut callbacks, protocol);
+            }
+        }
         let source = match self.state {
             Start::State(state) => Source::State(Mutex::new(Some(Box::new(state)))),
             Start::PerWorker(make) => Source::PerWorker(Box::new(move |worker| {
@@ -181,7 +288,7 @@ impl<C: Send + 'static, K> Tap<C, K> {
             })),
         };
         let parts = (self.graphs, self.nodes);
-        (source, parts, self.callbacks, self.dissectors)
+        (source, parts, callbacks, self.dissectors)
     }
 }
 

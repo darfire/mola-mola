@@ -149,8 +149,10 @@ fn services_are_found_by_port() {
         };
         let mut mola = one(
             Mola::new(registry),
-            Tap::new(None).on(PACKET, |last, packet| {
-                *last = packet.packet_layers().last().map(|layer| layer.protocol);
+            Tap::new(None).inspect(|i| {
+                i.packets(|last, packet| {
+                    *last = packet.packet_layers().last().map(|layer| layer.protocol);
+                })
             }),
         )
         .unwrap();

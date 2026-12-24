@@ -125,12 +125,10 @@ fn mola() -> Tap<Vec<Found>> {
         assert_eq!(layer.packet, 7);
         found.push(Found::Layer(layer.what.clone().into_owned()));
     };
-    Tap::new(Vec::new())
-        .on(OnLayer::new(OUTER), keep)
-        .on(OnLayer::new(INNER), keep)
-        .on(UNDISSECTED, |found, rest| {
-            found.push(Found::Rest(rest.what))
-        })
+    Tap::new(Vec::new()).inspect(|i| {
+        i.layers(keep)
+            .leftovers(|found, rest| found.push(Found::Rest(rest.what)))
+    })
 }
 
 fn run_with<C: Clone + Send + 'static>(builder: Builder, tap: Tap<C>, data: &[u8]) -> C {

@@ -55,7 +55,7 @@ pub const MAX_LAYERS: usize = 32;
 /// ```
 /// # use mola_core::*;
 /// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
-/// let sizes = Tap::new(0usize).on(PACKET, |bytes, event| *bytes += event.packet.data.len());
+/// let sizes = Tap::new(0usize).inspect(|i| i.packets(|bytes, event| *bytes += event.packet.data.len()));
 /// let (builder, bytes) = Mola::new(registry).tap(sizes);
 /// let mut mola = builder.build()?;
 /// for packet in packets {
@@ -287,7 +287,8 @@ impl<T> Builder<T> {
         tap: Tap<C, K>,
     ) -> (Builder<K::With<T>>, TapHandle<C>) {
         let index = self.taps.len();
-        let (initial, (graphs, graph), callbacks, dissectors) = tap.into_parts();
+        let (initial, (graphs, graph), callbacks, dissectors) =
+            tap.into_parts(self.registry.protocols());
         self.dissectors.extend(dissectors);
         self.taps.push(initial);
         self.tap_filters.push(graphs);
@@ -686,7 +687,7 @@ impl Mola {
     /// ```
     /// # use mola_core::*;
     /// # fn example(registry: Registry, packets: Vec<Packet<'_>>) -> Result<(), BuildError> {
-    /// let (builder, count) = Mola::new(registry).tap(Tap::new(0u64).on(PACKET, |count, _| *count += 1));
+    /// let (builder, count) = Mola::new(registry).tap(Tap::new(0u64).inspect(|i| i.packets(|count, _| *count += 1)));
     /// let mut mola = builder.build()?;
     /// let Ok(()) = mola.run(&mut MemoryCapture::new(packets));
     /// println!("{} packets", mola.finish().take(count));

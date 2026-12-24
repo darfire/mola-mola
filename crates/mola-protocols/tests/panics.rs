@@ -193,7 +193,7 @@ fn logged(builder: Pair<Log>, datas: &[Vec<u8>]) -> Log {
 fn panics_go_on_unless_wanted() {
     let mut mola = one(
         Mola::new(with_bad()),
-        Tap::new(()).on(PACKET, |(), _| panic!("on purpose")),
+        Tap::new(()).inspect(|i| i.packets(|(), _| panic!("on purpose"))),
     )
     .unwrap();
     let datas = [datagram(1, b"x")];

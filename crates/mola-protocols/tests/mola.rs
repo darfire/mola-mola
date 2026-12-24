@@ -377,7 +377,7 @@ fn packets_alone_are_not_put_together_unless_asked() {
     };
     let mut alone = one(
         Mola::new(registry()),
-        Tap::new(Vec::new()).on(PACKET, count),
+        Tap::new(Vec::new()).inspect(|i| i.packets(count)),
     )
     .unwrap();
     run(&mut alone, &fragmented());
@@ -386,7 +386,7 @@ fn packets_alone_are_not_put_together_unless_asked() {
     assert_eq!(alone.finish(), [3, 2, 2, 3, 2, 2]);
     let mut whole = one(
         Mola::new(registry()).defragment(),
-        Tap::new(Vec::new()).on(PACKET, count),
+        Tap::new(Vec::new()).inspect(|i| i.packets(count)),
     )
     .unwrap();
     run(&mut whole, &fragmented());
@@ -547,13 +547,14 @@ fn filtered_packets_never_join_a_connection() {
 fn leftovers_are_reported() {
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Vec::new())
-            .on(UNDISSECTED, |log: &mut Vec<String>, rest| {
+        Tap::new(Vec::new()).inspect(|i| {
+            i.leftovers(|log: &mut Vec<String>, rest| {
                 log.push(format!("{} {}", rest.reason, rest.len));
             })
-            .on(DISCARDED, |log, discard| {
+            .discards(|log, discard| {
                 log.push(discard.reason.to_string());
-            }),
+            })
+        }),
     )
     .unwrap();
     run(&mut mola, &[over_ip(17, &udp(1, 2, b"abc"))]);
@@ -693,8 +694,10 @@ fn each_worker_has_a_copy_of_each_tap() {
 
 /// A tap that notes the numbers of the packets it sees.
 fn numbers(filter: Option<Vec<Graph>>) -> Tap<Vec<u64>> {
-    let tap = Tap::new(Vec::new()).on(PACKET, |seen: &mut Vec<u64>, event| {
-        seen.push(event.packet.number);
+    let tap = Tap::new(Vec::new()).inspect(|i| {
+        i.packets(|seen: &mut Vec<u64>, event| {
+            seen.push(event.packet.number);
+        })
     });
     match filter {
         Some(graphs) => tap.graph(|g| graphs.into_iter().for_each(|graph| g.include(graph))),

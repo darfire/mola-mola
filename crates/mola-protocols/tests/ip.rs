@@ -133,9 +133,8 @@ fn a_packet_alone_shows_what_its_first_fragment_starts_with() {
         let data = v4(4, fragment, &[], &v4(UNUSED, 0, &[], b"part"));
         let mut mola = one(
             Mola::new(mola_protocols::registry()),
-            Tap::new(0).on(PACKET, |count, packet| {
-                *count = packet.packet_layers().count()
-            }),
+            Tap::new(0)
+                .inspect(|i| i.packets(|count, packet| *count = packet.packet_layers().count())),
         )
         .unwrap();
         mola.process(&Packet {

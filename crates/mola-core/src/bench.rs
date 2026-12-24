@@ -13,7 +13,7 @@
 //!     checksums: Checksums::Unknown,
 //!     data: b"abc",
 //! }];
-//! let layers = Tap::new(0usize).on(PACKET, |layers, packet| *layers += packet.packet_layers().count());
+//! let layers = Tap::new(0usize).inspect(|i| i.packets(|layers, packet| *layers += packet.packet_layers().count()));
 //! let (builder, _) = Mola::new(Registry::new()).tap(layers);
 //! let mut mola = builder.build()?;
 //! # let quick = std::time::Duration::from_millis(1);
