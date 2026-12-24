@@ -38,9 +38,19 @@ pub fn address(address: [u8; 6]) -> Test {
 
 /// Selects a payload by its type. Every protocol that uses Ethernet's types
 /// shares these.
-pub fn ether_type(number: u16) -> Selector {
-    Selector::Protocol(ETHERNET, number.into())
+pub const fn ether_type(number: u16) -> Selector {
+    Selector::Protocol(ETHERNET, number as u64)
 }
+
+/// The protocols that Ethernet's types name, for every protocol that uses them.
+pub(crate) const NEXT: &[(Selector, mola_core::ProtocolId)] = &[
+    (ether_type(0x0800), crate::ipv4::IPV4),
+    (ether_type(0x86dd), crate::ipv6::IPV6),
+    (ether_type(0x0806), crate::arp::ARP),
+    (ether_type(0x8100), crate::vlan::VLAN),
+    (ether_type(0x88a8), crate::vlan::VLAN),
+    (ether_type(0x9100), crate::vlan::VLAN),
+];
 
 /// The Ethernet dissector. Expects frames without preamble.
 #[derive(Debug, Clone, Copy, Default)]
@@ -60,6 +70,14 @@ impl Protocol for Ethernet {
 }
 
 impl PacketDissector for Ethernet {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        NEXT
+    }
+
+    fn link_types(&self) -> &'static [mola_core::LinkType] {
+        &[mola_core::LinkType::ETHERNET]
+    }
+
     fn protocol(&self) -> ProtocolId {
         ETHERNET
     }

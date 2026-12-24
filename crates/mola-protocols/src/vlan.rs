@@ -53,6 +53,10 @@ impl Protocol for Vlan {
 }
 
 impl PacketDissector for Vlan {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        crate::ethernet::NEXT
+    }
+
     fn protocol(&self) -> ProtocolId {
         VLAN
     }

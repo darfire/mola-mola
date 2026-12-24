@@ -80,6 +80,14 @@ impl Protocol for Ipv4 {
 }
 
 impl PacketDissector for Ipv4 {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        crate::ip::NEXT
+    }
+
+    fn link_types(&self) -> &'static [mola_core::LinkType] {
+        &[mola_core::LinkType::IPV4]
+    }
+
     fn protocol(&self) -> ProtocolId {
         IPV4
     }

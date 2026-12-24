@@ -50,9 +50,20 @@ pub fn port(port: u16) -> Test {
 
 /// Selects a payload by the port that its service uses, on either side. If both
 /// ports have a protocol, the lower one decides.
-pub fn service(port: u16) -> Selector {
-    Selector::Protocol(UDP, port.into())
+pub const fn service(port: u16) -> Selector {
+    Selector::Protocol(UDP, port as u64)
 }
+
+/// The protocols that ports hint at.
+const NEXT: &[(Selector, mola_core::ProtocolId)] = &[
+    (service(53), crate::dns::DNS),
+    (service(67), crate::dhcp::DHCP),
+    (service(68), crate::dhcp::DHCP),
+    (service(546), crate::dhcpv6::DHCPV6),
+    (service(547), crate::dhcpv6::DHCPV6),
+    (service(crate::vxlan::PORT), crate::vxlan::VXLAN),
+    (service(443), crate::quic::QUIC),
+];
 
 /// The UDP dissector.
 #[derive(Debug, Clone, Copy, Default)]
@@ -72,6 +83,10 @@ impl Protocol for Udp {
 }
 
 impl PacketDissector for Udp {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        NEXT
+    }
+
     fn protocol(&self) -> ProtocolId {
         UDP
     }

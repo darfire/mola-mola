@@ -383,6 +383,11 @@ impl Protocol for Dhcpv6 {
 }
 
 impl PacketDissector for Dhcpv6 {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        const NEXT: &[(mola_core::Selector, ProtocolId)] = &[(relayed(), DHCPV6)];
+        NEXT
+    }
+
     fn protocol(&self) -> ProtocolId {
         DHCPV6
     }
@@ -445,6 +450,6 @@ impl PacketDissector for Dhcpv6 {
 }
 
 /// Selects DHCP for a message in a relay's.
-pub fn relayed() -> Selector {
-    Selector::Protocol(DHCPV6, code::RELAYED.into())
+pub const fn relayed() -> Selector {
+    Selector::Protocol(DHCPV6, code::RELAYED as u64)
 }

@@ -138,6 +138,10 @@ impl Protocol for Ipv6Options {
 }
 
 impl PacketDissector for Ipv6Options {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        crate::ip::NEXT
+    }
+
     fn protocol(&self) -> ProtocolId {
         IPV6_OPTIONS
     }
@@ -187,6 +191,10 @@ impl Protocol for Ipv6Routing {
 }
 
 impl PacketDissector for Ipv6Routing {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        crate::ip::NEXT
+    }
+
     fn protocol(&self) -> ProtocolId {
         IPV6_ROUTING
     }
@@ -236,6 +244,10 @@ impl Protocol for Ipv6Fragment {
 }
 
 impl PacketDissector for Ipv6Fragment {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        crate::ip::NEXT
+    }
+
     fn protocol(&self) -> ProtocolId {
         IPV6_FRAGMENT
     }

@@ -245,6 +245,20 @@ pub trait PacketDissector: Send + Sync {
         false
     }
 
+    /// The protocols that it names itself, by what it [selects](LayerContext::select):
+    /// IPv4 for Ethernet's type 0x0800, TCP for IP's protocol 6. For a port of TCP or UDP,
+    /// a strong hint: HTTP for 80. Selecting another number leaves the payload to
+    /// [probing](Self::probe), or to a protocol [bound](crate::Registry::bind) to it.
+    fn next_protocols(&self) -> &'static [(Selector, ProtocolId)] {
+        &[]
+    }
+
+    /// The link types whose packets start with a layer of it, such as
+    /// [`LinkType::ETHERNET`] for Ethernet.
+    fn link_types(&self) -> &'static [LinkType] {
+        &[]
+    }
+
     /// The events that the protocol declares, such as a query in DNS. Report them
     /// from [`parse_frame`](Self::parse_frame), with [`LayerContext::event`].
     fn events(&self) -> &'static [EventId] {

@@ -132,9 +132,17 @@ pub fn port(port: u16) -> Test {
 
 /// Selects a payload by the port that its service uses, on either side. If both
 /// ports have a protocol, the lower one decides.
-pub fn service(port: u16) -> Selector {
-    Selector::Protocol(TCP, port.into())
+pub const fn service(port: u16) -> Selector {
+    Selector::Protocol(TCP, port as u64)
 }
+
+/// The protocols that ports hint at.
+const NEXT: &[(Selector, mola_core::ProtocolId)] = &[
+    (service(80), crate::http::HTTP),
+    (service(443), crate::tls::TLS),
+    (service(22), crate::ssh::SSH),
+    (service(53), crate::dns::DNS),
+];
 
 /// The TCP dissector. Treats each segment on its own.
 #[derive(Debug, Clone, Copy, Default)]
@@ -154,6 +162,10 @@ impl Protocol for Tcp {
 }
 
 impl PacketDissector for Tcp {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        NEXT
+    }
+
     fn protocol(&self) -> ProtocolId {
         TCP
     }

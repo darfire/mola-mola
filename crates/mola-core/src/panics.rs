@@ -148,6 +148,14 @@ impl PacketDissector for CaughtPacket {
         self.0.adds_connection()
     }
 
+    fn next_protocols(&self) -> &'static [(crate::Selector, ProtocolId)] {
+        self.0.next_protocols()
+    }
+
+    fn link_types(&self) -> &'static [crate::LinkType] {
+        self.0.link_types()
+    }
+
     fn connection(&self) -> Option<Connections> {
         self.0.connection()
     }

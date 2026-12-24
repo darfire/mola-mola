@@ -24,9 +24,23 @@ pub fn address(address: IpAddr) -> Test {
 }
 
 /// Selects a payload by its IP protocol number, such as 6 for TCP.
-pub fn protocol(number: u8) -> Selector {
-    Selector::Protocol(IP, number.into())
+pub const fn protocol(number: u8) -> Selector {
+    Selector::Protocol(IP, number as u64)
 }
+
+/// The protocols that IP's protocol numbers name, for IPv4, IPv6 and its extensions.
+pub(crate) const NEXT: &[(Selector, mola_core::ProtocolId)] = &[
+    (protocol(6), crate::tcp::TCP),
+    (protocol(17), crate::udp::UDP),
+    (protocol(1), crate::icmp::ICMP),
+    (protocol(58), crate::icmpv6::ICMPV6),
+    (protocol(4), crate::ipv4::IPV4),
+    (protocol(41), crate::ipv6::IPV6),
+    (protocol(0), crate::ipv6_ext::IPV6_OPTIONS),
+    (protocol(60), crate::ipv6_ext::IPV6_OPTIONS),
+    (protocol(43), crate::ipv6_ext::IPV6_ROUTING),
+    (protocol(44), crate::ipv6_ext::IPV6_FRAGMENT),
+];
 
 /// Where a fragment belongs in the payload it was split from.
 pub(crate) struct Piece {

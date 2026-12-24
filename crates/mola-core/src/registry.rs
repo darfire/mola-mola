@@ -70,7 +70,10 @@ impl Registry {
         Self::default()
     }
 
-    /// Adds a dissector, replacing any other for the same protocol.
+    /// Adds a dissector, replacing any other for the same protocol. The protocols that it
+    /// [names](PacketDissector::next_protocols) are bound to what it selects for them, and
+    /// it to its [link types](PacketDissector::link_types), unless something else already
+    /// is.
     ///
     /// # Panics
     ///
@@ -112,6 +115,14 @@ impl Registry {
         }
         let events = dissector.events();
         check_events(protocol, events);
+        for (selector, next) in dissector.next_protocols() {
+            self.bindings.entry(*selector).or_insert(*next);
+        }
+        for link in dissector.link_types() {
+            self.bindings
+                .entry(Selector::LinkType(*link))
+                .or_insert(protocol);
+        }
         let entry = Entry {
             protocol,
             endpoints,
@@ -217,7 +228,7 @@ impl Registry {
     }
 
     /// Sends payloads marked with `selector` to `protocol`, replacing any
-    /// earlier binding. Has no effect while that protocol is unregistered. A protocol
+    /// earlier binding, such as one that a dissector [named](PacketDissector::next_protocols). Has no effect while that protocol is unregistered. A protocol
     /// bound to what a stream carries, such as a TCP port, needs a
     /// [stream protocol](StreamProtocol): building refuses one that only reads packets.
     pub fn bind(&mut self, selector: Selector, protocol: ProtocolId) -> &mut Self {

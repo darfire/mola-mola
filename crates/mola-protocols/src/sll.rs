@@ -73,6 +73,14 @@ pub mod v2 {
     }
 
     impl PacketDissector for Sll2 {
+        fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+            crate::ethernet::NEXT
+        }
+
+        fn link_types(&self) -> &'static [mola_core::LinkType] {
+            &[mola_core::LinkType::LINUX_SLL2]
+        }
+
         fn protocol(&self) -> ProtocolId {
             SLL2
         }
@@ -123,6 +131,14 @@ impl Protocol for Sll {
 }
 
 impl PacketDissector for Sll {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        crate::ethernet::NEXT
+    }
+
+    fn link_types(&self) -> &'static [mola_core::LinkType] {
+        &[mola_core::LinkType::LINUX_SLL]
+    }
+
     fn protocol(&self) -> ProtocolId {
         SLL
     }

@@ -229,6 +229,26 @@ fn connection_events_on_the_node_that_took_the_connection() {
 }
 
 #[test]
+fn carriers_name_what_they_carry() {
+    // No bindings: Ethernet names IPv4, IPv4 names UDP, and UDP's port 53 DNS.
+    let mut registry = Registry::new();
+    registry
+        .register(ethernet::Ethernet)
+        .register(ipv4::Ipv4)
+        .register(udp::Udp)
+        .register(dns::Dns);
+    let builder = pair(registry, Default::default()).graph(|g| {
+        g.start(ethernet::ETHERNET)
+            .then(ipv4::IPV4)
+            .then(udp::UDP)
+            .then_with(dns::DNS, |n| {
+                n.on(dns::LAYER, |log: &mut Log, _| log.push("dns".into()))
+            });
+    });
+    assert_eq!(run(builder, &[frame(None, &dns_query())]), ["dns"]);
+}
+
+#[test]
 fn each_stateful_node_has_its_own_connections() {
     // Room for one connection: each UDP node has room for its own.
     let limits = ConnectionLimits {

@@ -61,6 +61,14 @@ impl Protocol for Ipv6 {
 }
 
 impl PacketDissector for Ipv6 {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        crate::ip::NEXT
+    }
+
+    fn link_types(&self) -> &'static [mola_core::LinkType] {
+        &[mola_core::LinkType::IPV6]
+    }
+
     fn protocol(&self) -> ProtocolId {
         IPV6
     }

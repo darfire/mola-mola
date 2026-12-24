@@ -79,7 +79,7 @@ graph LR
 | `PacketDissector` + `LayerContext` | Parses one layer of a packet: its fields, its events, and what comes next (`Next`). |
 | `StreamProtocol`, `StreamDissector` + `StreamContext` | Parses the bytes of a reassembled stream (TLS, HTTP); can open inner streams (HTTP/2, QUIC). |
 | `Probe` + `ProbeContext` | Guesses a protocol from its first bytes, when ports do not tell. |
-| `Selector` | What leads to the next protocol, such as TCP port 443; the registry looks it up. |
+| `Selector` | What leads to the next protocol, such as Ethernet type 0x0800 or TCP port 443. Each carrier names the protocols of its numbers (`next_protocols()`; for a port, a strong hint that probing can overrule) and each link-layer protocol its link types (`link_types()`); the registry looks them up, and `Registry::bind` overrides one. |
 
 ### Connections and streams
 

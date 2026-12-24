@@ -47,6 +47,13 @@ impl Protocol for Vxlan {
 }
 
 impl PacketDissector for Vxlan {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        &[(
+            mola_core::Selector::LinkType(mola_core::LinkType::ETHERNET),
+            crate::ethernet::ETHERNET,
+        )]
+    }
+
     fn protocol(&self) -> ProtocolId {
         VXLAN
     }
@@ -99,6 +106,6 @@ impl PacketDissector for Vxlan {
 }
 
 /// Selects VXLAN for a UDP payload on its port.
-pub fn selector() -> Selector {
+pub const fn selector() -> Selector {
     udp::service(PORT)
 }

@@ -26,9 +26,19 @@ fields! {
 }
 
 /// Selects a payload by its address family.
-pub fn address_family(number: u32) -> Selector {
-    Selector::Protocol(LOOPBACK, number.into())
+pub const fn address_family(number: u32) -> Selector {
+    Selector::Protocol(LOOPBACK, number as u64)
 }
+
+/// The protocols that address families name: IPv6 by those of Windows, NetBSD and
+/// OpenBSD, FreeBSD, and macOS.
+const NEXT: &[(Selector, mola_core::ProtocolId)] = &[
+    (address_family(2), crate::ipv4::IPV4),
+    (address_family(23), crate::ipv6::IPV6),
+    (address_family(24), crate::ipv6::IPV6),
+    (address_family(28), crate::ipv6::IPV6),
+    (address_family(30), crate::ipv6::IPV6),
+];
 
 /// Reads the family, which is in the byte order of the machine that captured, or
 /// in network byte order. They are all small, so it shows which.
@@ -64,6 +74,14 @@ impl Protocol for Loopback {
 }
 
 impl PacketDissector for Loopback {
+    fn next_protocols(&self) -> &'static [(mola_core::Selector, mola_core::ProtocolId)] {
+        NEXT
+    }
+
+    fn link_types(&self) -> &'static [mola_core::LinkType] {
+        &[mola_core::LinkType::BSD_NULL, mola_core::LinkType::BSD_LOOP]
+    }
+
     fn protocol(&self) -> ProtocolId {
         LOOPBACK
     }
