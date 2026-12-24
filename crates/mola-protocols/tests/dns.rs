@@ -138,7 +138,7 @@ fn analyze(events: &[EventId], packets: &[Vec<u8>]) -> Seen {
     mola.finish()
 }
 
-const BOTH: &[EventId] = &[dns::QUERY, dns::RESPONSE];
+const BOTH: &[EventId] = &[dns::QUERY.id(), dns::RESPONSE.id()];
 
 #[test]
 fn fields_of_a_response() {
@@ -317,7 +317,7 @@ fn events_over_udp() {
         ("response", "www.example.org".to_owned()),
     ];
     assert_eq!(analyze(BOTH, &packets), expected);
-    assert_eq!(analyze(&[dns::RESPONSE], &packets), expected[1..]);
+    assert_eq!(analyze(&[dns::RESPONSE.id()], &packets), expected[1..]);
 }
 
 #[test]
@@ -350,8 +350,8 @@ fn events_over_tcp() {
             }
         }
         assert_eq!(analyze(BOTH, &packets), expected, "{size}");
-        assert_eq!(analyze(&[dns::QUERY], &packets), expected[..2]);
-        assert_eq!(analyze(&[dns::RESPONSE], &packets), expected[2..]);
+        assert_eq!(analyze(&[dns::QUERY.id()], &packets), expected[..2]);
+        assert_eq!(analyze(&[dns::RESPONSE.id()], &packets), expected[2..]);
     }
 }
 

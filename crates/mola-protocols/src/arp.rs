@@ -12,7 +12,7 @@ use mola_core::{Dissector, Protocol};
 pub const ARP: ProtocolId = ProtocolId::new("arp");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(ARP);
+pub const LAYER: OnLayer<Arp> = OnLayer::of(ARP);
 
 fields! {
     /// Every field of ARP.
@@ -65,6 +65,8 @@ impl Arp {
 }
 
 impl Protocol for Arp {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

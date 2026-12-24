@@ -448,7 +448,7 @@ fn tls_names_the_agreed_protocol() {
         (recording(include_str!("data/http2_tls.txt")), http2::HTTP2),
     ] {
         let builder = knowing(&recording.keys).on(tls::DECRYPTED, |log: &mut Log, inside| {
-            let named = Tls::new().handed_over(tls::DECRYPTED, &inside.layer);
+            let named = Tls::new().handed_over(tls::DECRYPTED.id(), &inside.layer);
             log.push(format!("{named:?}"));
         });
         let found = run(builder, &recording, 1400).0;

@@ -59,9 +59,9 @@ pub use event::{
 };
 pub use events::{
     CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, ConnectionStart, DISCARDED, EngineEvent,
-    EventType, Notice, OnLayer, OnStreamConflict, OnStreamData, OnStreamEnd, OnStreamGap,
-    OnStreamOutOfOrder, OnStreamRetransmission, PACKET, PANICKED, ProtocolEvent,
-    STREAM_UNRECOGNIZED, UNDISSECTED, Undissected, global,
+    Event, EventOf, EventType, IntoEvent, Notice, OnLayer, OnStreamConflict, OnStreamData,
+    OnStreamEnd, OnStreamGap, OnStreamOutOfOrder, OnStreamRetransmission, PACKET, PANICKED,
+    ProtocolEvent, STREAM_UNRECOGNIZED, Stateful, UNDISSECTED, Undissected, Untyped, global,
 };
 pub use graph::{Graph, NodeId, NodeMut, Test};
 pub use graph_builder::{

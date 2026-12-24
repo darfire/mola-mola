@@ -12,7 +12,7 @@ use crate::{ethernet, udp};
 pub const VXLAN: ProtocolId = ProtocolId::new("vxlan");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(VXLAN);
+pub const LAYER: OnLayer<Vxlan> = OnLayer::of(VXLAN);
 
 fields! {
     /// Every field of VXLAN.
@@ -41,6 +41,8 @@ impl Vxlan {
 }
 
 impl Protocol for Vxlan {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

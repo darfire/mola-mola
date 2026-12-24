@@ -45,6 +45,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use mola_core::Event;
 use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Form, Layer, OnStreamData, ProtocolId,
     Rest, StreamContext, StreamDissector, StreamProtocol, decode, fields,
@@ -61,51 +62,51 @@ pub const HTTP3: ProtocolId = ProtocolId::new("http3");
 
 /// Happens for each frame, as soon as its header is there. The event's bytes are that
 /// header.
-pub const FRAME: EventId = EventId::new(HTTP3, "frame");
+pub const FRAME: Event<Http3> = Event::new(HTTP3, "frame");
 /// One side says what it can take. The event's bytes are those settings.
-pub const SETTINGS: EventId = EventId::new(HTTP3, "settings");
+pub const SETTINGS: Event<Http3> = Event::new(HTTP3, "settings");
 /// One side is about to close the connection: see [`LAST_STREAM`].
-pub const GOAWAY: EventId = EventId::new(HTTP3, "goaway");
+pub const GOAWAY: Event<Http3> = Event::new(HTTP3, "goaway");
 /// A stream opens for a request. The event's bytes are its headers, as for
 /// [HTTP/2](crate::http2::STREAM_START). A callback can say how to read what the stream
 /// carries in the same way, for example if it is gRPC.
-pub const STREAM_START: EventId = EventId::new(HTTP3, "stream_start");
+pub const STREAM_START: Event<Http3> = Event::new(HTTP3, "stream_start");
 /// A stream is over: both sides sent all they had. Does not happen if one of them cut it off,
 /// or if bytes went missing.
-pub const STREAM_END: EventId = EventId::new(HTTP3, "stream_end");
+pub const STREAM_END: Event<Http3> = Event::new(HTTP3, "stream_end");
 /// The next bytes that one side sent in a stream, such as the body of a message.
-pub const STREAM_DATA: OnStreamData = OnStreamData::new(HTTP3);
+pub const STREAM_DATA: OnStreamData<Http3> = OnStreamData::of(HTTP3);
 
 /// A client asks for something, as [`http::REQUEST`] does in HTTP/1.1, with the same
 /// fields in HTTP/3's: the event's bytes are the head of the message, written as
 /// HTTP/1.1 writes it.
-pub const REQUEST: EventId = EventId::new(HTTP3, "request");
+pub const REQUEST: Event<Http3> = Event::new(HTTP3, "request");
 /// A server answers, as [`http::RESPONSE`] does in HTTP/1.1. The event's bytes are as
 /// for [`REQUEST`].
-pub const RESPONSE: EventId = EventId::new(HTTP3, "response");
+pub const RESPONSE: Event<Http3> = Event::new(HTTP3, "response");
 /// The next piece of a message's body, as the event's bytes. Has no fields.
-pub const BODY: EventId = EventId::new(HTTP3, "body");
+pub const BODY: Event<Http3> = Event::new(HTTP3, "body");
 /// A message is complete, with its body. The event's bytes are its trailing headers, if
 /// any.
-pub const END: EventId = EventId::new(HTTP3, "end");
+pub const END: Event<Http3> = Event::new(HTTP3, "end");
 
 /// The events of messages, in the order of [`http::every_version`].
-pub(crate) const MESSAGE_EVENTS: [EventId; 4] = [REQUEST, RESPONSE, BODY, END];
+pub(crate) const MESSAGE_EVENTS: [EventId; 4] = [REQUEST.id(), RESPONSE.id(), BODY.id(), END.id()];
 
 /// The fields of messages, in the order of HTTP's.
 pub(crate) const MESSAGE_FIELDS: [FieldId; 6] =
     [METHOD, TARGET, VERSION, STATUS, HEADER_NAME, HEADER_VALUE];
 
 const EVENTS: &[EventId] = &[
-    FRAME,
-    SETTINGS,
-    GOAWAY,
-    STREAM_START,
-    STREAM_END,
-    REQUEST,
-    RESPONSE,
-    BODY,
-    END,
+    FRAME.id(),
+    SETTINGS.id(),
+    GOAWAY.id(),
+    STREAM_START.id(),
+    STREAM_END.id(),
+    REQUEST.id(),
+    RESPONSE.id(),
+    BODY.id(),
+    END.id(),
 ];
 
 fields! {
@@ -160,6 +161,8 @@ impl Http3 {
 }
 
 impl Protocol for Http3 {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }
@@ -187,18 +190,18 @@ impl StreamProtocol for Http3 {
     }
 
     fn opening_events(&self) -> &'static [EventId] {
-        &[STREAM_START]
+        mola_core::events![STREAM_START]
     }
 
     fn follows(&self) -> &'static [EventId] {
         match self.streams {
-            true => &[STREAM_START],
+            true => mola_core::events![STREAM_START],
             false => &[],
         }
     }
 
     fn raw_openings(&self) -> &'static [EventId] {
-        &[STREAM_START]
+        mola_core::events![STREAM_START]
     }
 
     /// WebSocket or gRPC, for a stream whose headers say so.

@@ -447,7 +447,8 @@ impl<'p> LayerContext<'_, 'p> {
 
     /// Whether the application registered this event. Skip any work that only
     /// serves events that nobody wants.
-    pub fn wants(&self, event: EventId) -> bool {
+    pub fn wants(&self, event: impl Into<EventId>) -> bool {
+        let event: EventId = event.into();
         self.wanted.contains(&event)
     }
 
@@ -455,7 +456,8 @@ impl<'p> LayerContext<'_, 'p> {
     /// these bytes, as a range of those given to the dissector. Can be called
     /// several times, also for the same event. Does nothing if nobody wants it,
     /// if the range does not fit.
-    pub fn event(&mut self, event: EventId, range: Range<usize>) {
+    pub fn event(&mut self, event: impl Into<EventId>, range: Range<usize>) {
+        let event: EventId = event.into();
         debug_assert!(
             self.declared_events.contains(&event),
             "`{event}` is not a listed event"
@@ -831,13 +833,15 @@ impl<'a> StreamContext<'a> {
 
     /// Whether the application registered this event. Skip any work that only
     /// serves events that nobody wants.
-    pub fn wants(&self, event: EventId) -> bool {
+    pub fn wants(&self, event: impl Into<EventId>) -> bool {
+        let event: EventId = event.into();
         self.protocols.wanted(self.index).contains(&event)
     }
 
     /// Reports an event about some of the data. Does nothing if nobody wants it, or
     /// if the range does not fit.
-    pub fn event(&mut self, event: EventId, range: Range<usize>) {
+    pub fn event(&mut self, event: impl Into<EventId>, range: Range<usize>) {
+        let event: EventId = event.into();
         self.check(event);
         let place = self.place(range.clone());
         if let (true, Some(bytes)) = (self.wants(event), self.data.get(range)) {
@@ -874,7 +878,8 @@ impl<'a> StreamContext<'a> {
 
     /// Reports an event about bytes that come from `range` in the data but are not the
     /// same, for example since they were encrypted there.
-    pub fn event_about(&mut self, event: EventId, bytes: &[u8], range: Range<usize>) {
+    pub fn event_about(&mut self, event: impl Into<EventId>, bytes: &[u8], range: Range<usize>) {
+        let event: EventId = event.into();
         self.check(event);
         if self.wants(event) {
             self.emit(event, bytes, self.place(range));
@@ -961,7 +966,8 @@ impl<'a> StreamContext<'a> {
     }
 
     /// Reports an event about everything that was [remembered](Self::remember).
-    pub fn event_remembered(&mut self, event: EventId) {
+    pub fn event_remembered(&mut self, event: impl Into<EventId>) {
+        let event: EventId = event.into();
         self.ask(event, true);
     }
 
@@ -997,7 +1003,8 @@ impl<'a> StreamContext<'a> {
     }
 
     /// Reports an event about everything that was kept from this side.
-    pub fn event_kept(&mut self, event: EventId) {
+    pub fn event_kept(&mut self, event: impl Into<EventId>) {
+        let event: EventId = event.into();
         self.ask(event, false);
     }
 
@@ -1037,7 +1044,8 @@ impl<'a> StreamContext<'a> {
     /// The other protocol starts after the length that
     /// [`data`](StreamDissector::data) then returns, and on the other side with
     /// whatever was not read yet.
-    pub fn hand_over(&mut self, event: EventId) {
+    pub fn hand_over(&mut self, event: impl Into<EventId>) {
+        let event: EventId = event.into();
         *self.stopped = true;
         *self.turned = self.ask(event, true);
     }
@@ -1083,7 +1091,8 @@ impl<'a> StreamContext<'a> {
     /// [left out](crate::ConnectionStats::inner_refused).
     ///
     /// The protocol has to [declare](StreamProtocol::has_inner) that it does this.
-    pub fn open_inner(&mut self, event: EventId) {
+    pub fn open_inner(&mut self, event: impl Into<EventId>) {
+        let event: EventId = event.into();
         debug_assert!(self.protocols.get(self.index).has_inner());
         if self.inner.get(self.selected).is_none() {
             let choice = self.ask(event, true);
@@ -1093,7 +1102,8 @@ impl<'a> StreamContext<'a> {
 
     /// Whether anybody may read an inner stream that this event opens. If not, there is
     /// no need to open it.
-    pub fn wants_opened(&self, event: EventId) -> bool {
+    pub fn wants_opened(&self, event: impl Into<EventId>) -> bool {
+        let event: EventId = event.into();
         self.wants(event) || self.protocols.wants_inner(self.index)
     }
 
@@ -1104,7 +1114,8 @@ impl<'a> StreamContext<'a> {
     /// [selected](Self::select) stream goes there too, open or not.
     ///
     /// The protocol has to [declare](StreamProtocol::has_inner) that it has streams.
-    pub fn open_streams(&mut self, event: EventId) {
+    pub fn open_streams(&mut self, event: impl Into<EventId>) {
+        let event: EventId = event.into();
         debug_assert!(self.protocols.get(self.index).has_inner());
         if let Some(choice) = self.ask(event, true) {
             self.start_together(event, choice);

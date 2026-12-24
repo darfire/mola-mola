@@ -21,6 +21,7 @@
 
 use std::ops::Range;
 
+use mola_core::Event;
 use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Probe, ProtocolId, StreamContext,
     StreamDissector, StreamProtocol, Value, decode, fields,
@@ -34,22 +35,28 @@ use crate::sha256::sha256;
 pub const SSH: ProtocolId = ProtocolId::new("ssh");
 
 /// One side says what it runs. The event's bytes are that line, without its end.
-pub const VERSION: EventId = EventId::new(SSH, "version");
+pub const VERSION: Event<Ssh> = Event::new(SSH, "version");
 /// One side says which algorithms it can use, the ones it prefers first. The event's bytes
 /// are that message. [`agreed`] tells which of them both sides use.
-pub const ALGORITHMS: EventId = EventId::new(SSH, "algorithms");
+pub const ALGORITHMS: Event<Ssh> = Event::new(SSH, "algorithms");
 /// The server shows its key. The event's bytes are the key, in the form that
 /// `known_hosts` has in Base64. Does not happen for old ways to exchange keys through RSA,
 /// or through Kerberos.
-pub const HOST_KEY: EventId = EventId::new(SSH, "host_key");
+pub const HOST_KEY: Event<Ssh> = Event::new(SSH, "host_key");
 /// One side encrypts whatever it sends from here on. The event's bytes are the message
 /// that says so.
-pub const ENCRYPTED: EventId = EventId::new(SSH, "encrypted");
+pub const ENCRYPTED: Event<Ssh> = Event::new(SSH, "encrypted");
 /// One side gives up before anything is encrypted, for example as no algorithm suits both.
 /// The event's bytes are that message.
-pub const DISCONNECT: EventId = EventId::new(SSH, "disconnect");
+pub const DISCONNECT: Event<Ssh> = Event::new(SSH, "disconnect");
 
-const EVENTS: &[EventId] = &[VERSION, ALGORITHMS, HOST_KEY, ENCRYPTED, DISCONNECT];
+const EVENTS: &[EventId] = &[
+    VERSION.id(),
+    ALGORITHMS.id(),
+    HOST_KEY.id(),
+    ENCRYPTED.id(),
+    DISCONNECT.id(),
+];
 
 fields! {
     /// Every field of SSH. Those with algorithms have all their names, separated by commas.
@@ -180,6 +187,8 @@ fn key_type(key: &[u8]) -> Option<Range<usize>> {
 }
 
 impl Protocol for Ssh {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }

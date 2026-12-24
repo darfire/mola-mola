@@ -12,7 +12,7 @@ use crate::{be16, names};
 pub const ETHERNET: ProtocolId = ProtocolId::new("ethernet");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(ETHERNET);
+pub const LAYER: OnLayer<Ethernet> = OnLayer::of(ETHERNET);
 
 fields! {
     /// Every field of Ethernet.
@@ -64,6 +64,8 @@ impl Ethernet {
 }
 
 impl Protocol for Ethernet {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

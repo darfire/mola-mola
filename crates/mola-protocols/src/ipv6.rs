@@ -14,7 +14,7 @@ use crate::{be16, ipv6_ext, names};
 pub const IPV6: ProtocolId = ProtocolId::new("ipv6");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(IPV6);
+pub const LAYER: OnLayer<Ipv6> = OnLayer::of(IPV6);
 
 fields! {
     /// Every field of IPv6.
@@ -55,6 +55,8 @@ impl Ipv6 {
 }
 
 impl Protocol for Ipv6 {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

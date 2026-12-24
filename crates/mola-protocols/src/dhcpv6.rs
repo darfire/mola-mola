@@ -22,6 +22,7 @@
 use std::net::Ipv6Addr;
 use std::ops::Range;
 
+use mola_core::Event;
 use mola_core::{
     Carries, DissectError, EventId, FieldId, FieldList, LayerContext, Next, OnLayer,
     PacketDissector, ProtocolId, Selector, Value, decode, fields,
@@ -35,44 +36,44 @@ pub const DHCPV6: ProtocolId = ProtocolId::new("dhcpv6");
 
 /// Happens for each layer of this protocol: each message, and each time that a relay
 /// passed it on.
-pub const LAYER: OnLayer = OnLayer::new(DHCPV6);
+pub const LAYER: OnLayer<Dhcpv6> = OnLayer::of(DHCPV6);
 
 /// A machine looks for servers. The event's bytes are the message, as for the others.
-pub const SOLICIT: EventId = EventId::new(DHCPV6, "solicit");
+pub const SOLICIT: Event<Dhcpv6> = Event::new(DHCPV6, "solicit");
 /// A server offers addresses.
-pub const ADVERTISE: EventId = EventId::new(DHCPV6, "advertise");
+pub const ADVERTISE: Event<Dhcpv6> = Event::new(DHCPV6, "advertise");
 /// A machine asks for the addresses that it was offered.
-pub const REQUEST: EventId = EventId::new(DHCPV6, "request");
+pub const REQUEST: Event<Dhcpv6> = Event::new(DHCPV6, "request");
 /// A machine asks whether its addresses still fit, after it was moved.
-pub const CONFIRM: EventId = EventId::new(DHCPV6, "confirm");
+pub const CONFIRM: Event<Dhcpv6> = Event::new(DHCPV6, "confirm");
 /// A machine asks its server for more time.
-pub const RENEW: EventId = EventId::new(DHCPV6, "renew");
+pub const RENEW: Event<Dhcpv6> = Event::new(DHCPV6, "renew");
 /// A machine asks any server for more time.
-pub const REBIND: EventId = EventId::new(DHCPV6, "rebind");
+pub const REBIND: Event<Dhcpv6> = Event::new(DHCPV6, "rebind");
 /// A server answers: with addresses, settings, or only how it went.
-pub const REPLY: EventId = EventId::new(DHCPV6, "reply");
+pub const REPLY: Event<Dhcpv6> = Event::new(DHCPV6, "reply");
 /// A machine gives its addresses back.
-pub const RELEASE: EventId = EventId::new(DHCPV6, "release");
+pub const RELEASE: Event<Dhcpv6> = Event::new(DHCPV6, "release");
 /// A machine refuses addresses, since others use them.
-pub const DECLINE: EventId = EventId::new(DHCPV6, "decline");
+pub const DECLINE: Event<Dhcpv6> = Event::new(DHCPV6, "decline");
 /// A server tells a machine to ask again.
-pub const RECONFIGURE: EventId = EventId::new(DHCPV6, "reconfigure");
+pub const RECONFIGURE: Event<Dhcpv6> = Event::new(DHCPV6, "reconfigure");
 /// A machine asks for settings only.
-pub const INFORMATION_REQUEST: EventId = EventId::new(DHCPV6, "information_request");
+pub const INFORMATION_REQUEST: Event<Dhcpv6> = Event::new(DHCPV6, "information_request");
 
 /// In the order of their numbers, from 1.
 const EVENTS: &[EventId] = &[
-    SOLICIT,
-    ADVERTISE,
-    REQUEST,
-    CONFIRM,
-    RENEW,
-    REBIND,
-    REPLY,
-    RELEASE,
-    DECLINE,
-    RECONFIGURE,
-    INFORMATION_REQUEST,
+    SOLICIT.id(),
+    ADVERTISE.id(),
+    REQUEST.id(),
+    CONFIRM.id(),
+    RENEW.id(),
+    REBIND.id(),
+    REPLY.id(),
+    RELEASE.id(),
+    DECLINE.id(),
+    RECONFIGURE.id(),
+    INFORMATION_REQUEST.id(),
 ];
 
 fields! {
@@ -377,6 +378,8 @@ impl Dhcpv6 {
 }
 
 impl Protocol for Dhcpv6 {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

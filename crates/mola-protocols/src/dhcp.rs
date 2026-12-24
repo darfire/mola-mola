@@ -26,6 +26,7 @@ use std::fmt::Write;
 use std::net::Ipv4Addr;
 use std::ops::Range;
 
+use mola_core::Event;
 use mola_core::{
     Carries, DissectError, EventId, FieldId, FieldList, LayerContext, Next, OnLayer,
     PacketDissector, ProtocolId, Value, decode, fields,
@@ -38,28 +39,37 @@ use crate::{dns, names};
 pub const DHCP: ProtocolId = ProtocolId::new("dhcp");
 
 /// Happens for each layer of this protocol: each message.
-pub const LAYER: OnLayer = OnLayer::new(DHCP);
+pub const LAYER: OnLayer<Dhcp> = OnLayer::of(DHCP);
 
 /// A machine looks for servers. The event's bytes are the message, as for the others.
-pub const DISCOVER: EventId = EventId::new(DHCP, "discover");
+pub const DISCOVER: Event<Dhcp> = Event::new(DHCP, "discover");
 /// A server offers an address.
-pub const OFFER: EventId = EventId::new(DHCP, "offer");
+pub const OFFER: Event<Dhcp> = Event::new(DHCP, "offer");
 /// A machine asks for an address that it was offered, or to keep the one it has.
-pub const REQUEST: EventId = EventId::new(DHCP, "request");
+pub const REQUEST: Event<Dhcp> = Event::new(DHCP, "request");
 /// A machine refuses an address, since another one uses it.
-pub const DECLINE: EventId = EventId::new(DHCP, "decline");
+pub const DECLINE: Event<Dhcp> = Event::new(DHCP, "decline");
 /// A server gives an address, or only settings in answer to [`INFORM`]. Then
 /// [`YOUR_IP`] is 0.0.0.0.
-pub const ACK: EventId = EventId::new(DHCP, "ack");
+pub const ACK: Event<Dhcp> = Event::new(DHCP, "ack");
 /// A server refuses what a machine asked for.
-pub const NAK: EventId = EventId::new(DHCP, "nak");
+pub const NAK: Event<Dhcp> = Event::new(DHCP, "nak");
 /// A machine gives its address back.
-pub const RELEASE: EventId = EventId::new(DHCP, "release");
+pub const RELEASE: Event<Dhcp> = Event::new(DHCP, "release");
 /// A machine that has an address asks for other settings.
-pub const INFORM: EventId = EventId::new(DHCP, "inform");
+pub const INFORM: Event<Dhcp> = Event::new(DHCP, "inform");
 
 /// In the order of their numbers, from 1.
-const EVENTS: &[EventId] = &[DISCOVER, OFFER, REQUEST, DECLINE, ACK, NAK, RELEASE, INFORM];
+const EVENTS: &[EventId] = &[
+    DISCOVER.id(),
+    OFFER.id(),
+    REQUEST.id(),
+    DECLINE.id(),
+    ACK.id(),
+    NAK.id(),
+    RELEASE.id(),
+    INFORM.id(),
+];
 
 fields! {
     /// Every field of DHCP.
@@ -405,6 +415,8 @@ impl Dhcp {
 }
 
 impl Protocol for Dhcp {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

@@ -2,6 +2,40 @@
 //!
 //! Each module has the protocol's identifier, its fields, its dissector, and
 //! shorthands for filters.
+//!
+//! A node of a graph made from a protocol's type waits only for that protocol's events,
+//! and for those of its connections if it has them; anything else does not compile:
+//!
+//! ```
+//! use mola_core::{CONNECTION_START, Tap};
+//! use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4, tcp::{self, Tcp}, tls::{self, Tls}};
+//!
+//! let tap = Tap::new(0u64).graph(|g| {
+//!     g.start(Ethernet)
+//!         .then(Ipv4)
+//!         .then_with(Tcp, |n| n.on(CONNECTION_START, |count, _| *count += 1))
+//!         .then_with(Tls::new(), |n| n.on(tls::CLIENT_HELLO, |count, _| *count += 1));
+//! });
+//! ```
+//!
+//! ```compile_fail
+//! # use mola_core::Tap;
+//! # use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4, tcp::Tcp, tls};
+//! let tap = Tap::new(0u64).graph(|g| {
+//!     g.start(Ethernet)
+//!         .then(Ipv4)
+//!         .then_with(Tcp, |n| n.on(tls::CLIENT_HELLO, |count, _| *count += 1));
+//! });
+//! ```
+//!
+//! ```compile_fail
+//! # use mola_core::{CONNECTION_START, Tap};
+//! # use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4};
+//! let tap = Tap::new(0u64).graph(|g| {
+//!     g.start(Ethernet)
+//!         .then_with(Ipv4, |n| n.on(CONNECTION_START, |count, _| *count += 1));
+//! });
+//! ```
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/darfire/mola-mola/main/assets/logo.svg",

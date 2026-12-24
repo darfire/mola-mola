@@ -166,11 +166,15 @@ mod linux {
     /// HTTP, plain or in TLS, and QUIC, over IP in the frames of any interface, maybe in
     /// a VLAN; TLS and QUIC with the keys.
     fn graph(g: &GraphBuilder<Log>, keys: &Arc<KeyLog>) {
-        let frames = [g.start(ethernet::Ethernet), g.start(Sll), g.start(Sll2)];
+        let frames = [
+            g.start(ethernet::Ethernet).untyped(),
+            g.start(Sll).untyped(),
+            g.start(Sll2).untyped(),
+        ];
         let tagged = g.join(frames).maybe(vlan::Vlan);
         for ip in [
-            tagged.branch().then(ipv4::Ipv4),
-            tagged.branch().then(ipv6::Ipv6),
+            tagged.branch().then(ipv4::Ipv4).untyped(),
+            tagged.branch().then(ipv6::Ipv6).untyped(),
         ] {
             let tcp = ip.branch().then(tcp::Tcp);
             tcp.branch().then(http::Http::new());

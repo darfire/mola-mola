@@ -91,11 +91,15 @@ mod linux {
 
     /// DNS, and TLS, over IP in the frames of any interface, maybe in a VLAN.
     fn graph<C>(g: &GraphBuilder<C>) {
-        let frames = [g.start(ethernet::Ethernet), g.start(Sll), g.start(Sll2)];
+        let frames = [
+            g.start(ethernet::Ethernet).untyped(),
+            g.start(Sll).untyped(),
+            g.start(Sll2).untyped(),
+        ];
         let tagged = g.join(frames).maybe(vlan::Vlan);
         for ip in [
-            tagged.branch().then(ipv4::Ipv4),
-            tagged.branch().then(ipv6::Ipv6),
+            tagged.branch().then(ipv4::Ipv4).untyped(),
+            tagged.branch().then(ipv6::Ipv6).untyped(),
         ] {
             ip.branch().then(udp::Udp).then(dns::Dns);
             let tcp = ip.branch().then(tcp::Tcp);

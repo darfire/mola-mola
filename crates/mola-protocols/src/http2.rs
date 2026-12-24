@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use mola_core::Event;
 use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, OnStreamData, Probe, ProtocolId, Resync,
     StreamContext, StreamDissector, StreamProtocol, Value, decode, fields,
@@ -39,15 +40,15 @@ pub const HTTP2: ProtocolId = ProtocolId::new("http2");
 
 /// Happens for each frame, as soon as its header is there. The event's bytes are that
 /// header. Takes nothing to be decompressed.
-pub const FRAME: EventId = EventId::new(HTTP2, "frame");
+pub const FRAME: Event<Http2> = Event::new(HTTP2, "frame");
 /// One side says what it can take. The event's bytes are those settings. Does not happen
 /// when the other side confirms them.
-pub const SETTINGS: EventId = EventId::new(HTTP2, "settings");
+pub const SETTINGS: Event<Http2> = Event::new(HTTP2, "settings");
 /// One side gave up on a stream, for the reason in [`ERROR_CODE`]. Also happens for
 /// streams that are over.
-pub const RESET: EventId = EventId::new(HTTP2, "reset");
+pub const RESET: Event<Http2> = Event::new(HTTP2, "reset");
 /// One side is about to close the connection: see [`ERROR_CODE`] and [`LAST_STREAM`].
-pub const GOAWAY: EventId = EventId::new(HTTP2, "goaway");
+pub const GOAWAY: Event<Http2> = Event::new(HTTP2, "goaway");
 /// A stream opens. The event's bytes are its first headers, usually those of a request,
 /// as lines of a name, a colon and a value, the way HTTP/1.1 has them. That includes those
 /// that say what is asked for, such as `:path`. [`http::header`] finds them too. They are
@@ -74,26 +75,26 @@ pub const GOAWAY: EventId = EventId::new(HTTP2, "goaway");
 ///     })
 ///     .on(tls::CLIENT_HELLO, |tunneled: &mut usize, _| *tunneled += 1);
 /// ```
-pub const STREAM_START: EventId = EventId::new(HTTP2, "stream_start");
+pub const STREAM_START: Event<Http2> = Event::new(HTTP2, "stream_start");
 /// A stream is over: both sides sent all they had, or one of them gave up on it. Then the
 /// event has an [`ERROR_CODE`]. Does not happen if the connection ended before that, or
 /// if bytes went missing.
-pub const STREAM_END: EventId = EventId::new(HTTP2, "stream_end");
+pub const STREAM_END: Event<Http2> = Event::new(HTTP2, "stream_end");
 /// The next bytes that one side sent in a stream, such as the body of a message.
-pub const STREAM_DATA: OnStreamData = OnStreamData::new(HTTP2);
+pub const STREAM_DATA: OnStreamData<Http2> = OnStreamData::of(HTTP2);
 
 /// A client asks for something, as [`http::REQUEST`] does in HTTP/1.1, with the same
 /// fields in HTTP/2's: the event's bytes are the head of the message, written as
 /// HTTP/1.1 writes it.
-pub const REQUEST: EventId = EventId::new(HTTP2, "request");
+pub const REQUEST: Event<Http2> = Event::new(HTTP2, "request");
 /// A server answers, as [`http::RESPONSE`] does in HTTP/1.1. The event's bytes are as
 /// for [`REQUEST`].
-pub const RESPONSE: EventId = EventId::new(HTTP2, "response");
+pub const RESPONSE: Event<Http2> = Event::new(HTTP2, "response");
 /// The next piece of a message's body, as the event's bytes. Has no fields.
-pub const BODY: EventId = EventId::new(HTTP2, "body");
+pub const BODY: Event<Http2> = Event::new(HTTP2, "body");
 /// A message is complete, with its body. The event's bytes are its trailing headers, if
 /// any.
-pub const END: EventId = EventId::new(HTTP2, "end");
+pub const END: Event<Http2> = Event::new(HTTP2, "end");
 /// A proxy agreed to a `CONNECT` request in a stream, with a status of 2xx, so from now
 /// on the stream carries whatever both sides like, most often TLS. The event's bytes and
 /// fields are those of the request, as for [`REQUEST`], whose [`TARGET`] says where the
@@ -102,27 +103,27 @@ pub const END: EventId = EventId::new(HTTP2, "end");
 /// As for [`http::TUNNEL`], what is in the tunnel is left alone unless a callback asks for
 /// it, or a [graph](mola_core::GraphBuilder) has nodes after HTTP/2. What the client sent
 /// before the answer is not read as the tunnel's.
-pub const TUNNEL: EventId = EventId::new(HTTP2, "tunnel");
+pub const TUNNEL: Event<Http2> = Event::new(HTTP2, "tunnel");
 
 /// The events of messages, in the order of [`http::every_version`].
-pub(crate) const MESSAGE_EVENTS: [EventId; 4] = [REQUEST, RESPONSE, BODY, END];
+pub(crate) const MESSAGE_EVENTS: [EventId; 4] = [REQUEST.id(), RESPONSE.id(), BODY.id(), END.id()];
 
 /// The fields of messages, in the order of HTTP's.
 pub(crate) const MESSAGE_FIELDS: [FieldId; 6] =
     [METHOD, TARGET, VERSION, STATUS, HEADER_NAME, HEADER_VALUE];
 
 const EVENTS: &[EventId] = &[
-    FRAME,
-    SETTINGS,
-    RESET,
-    GOAWAY,
-    STREAM_START,
-    STREAM_END,
-    REQUEST,
-    RESPONSE,
-    BODY,
-    END,
-    TUNNEL,
+    FRAME.id(),
+    SETTINGS.id(),
+    RESET.id(),
+    GOAWAY.id(),
+    STREAM_START.id(),
+    STREAM_END.id(),
+    REQUEST.id(),
+    RESPONSE.id(),
+    BODY.id(),
+    END.id(),
+    TUNNEL.id(),
 ];
 
 /// The longest request that opens a tunnel that is kept until the answer.
@@ -228,6 +229,8 @@ impl Http2 {
 }
 
 impl Protocol for Http2 {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }
@@ -251,20 +254,20 @@ impl StreamProtocol for Http2 {
     }
 
     fn opening_events(&self) -> &'static [EventId] {
-        &[TUNNEL, STREAM_START]
+        mola_core::events![TUNNEL, STREAM_START]
     }
 
     fn follows(&self) -> &'static [EventId] {
         match (self.connect, self.streams) {
-            (true, true) => &[TUNNEL, STREAM_START],
-            (true, false) => &[TUNNEL],
-            (false, true) => &[STREAM_START],
+            (true, true) => mola_core::events![TUNNEL, STREAM_START],
+            (true, false) => mola_core::events![TUNNEL],
+            (false, true) => mola_core::events![STREAM_START],
             (false, false) => &[],
         }
     }
 
     fn raw_openings(&self) -> &'static [EventId] {
-        &[TUNNEL, STREAM_START]
+        mola_core::events![TUNNEL, STREAM_START]
     }
 
     /// WebSocket or gRPC, for a stream whose headers say so.
@@ -317,7 +320,7 @@ impl StreamProtocol for Http2 {
             });
         } else if event != BODY {
             let http = match event == TUNNEL {
-                true => http::REQUEST,
+                true => http::REQUEST.id(),
                 false => http::every_version(event)[0],
             };
             list.renaming(&http::MESSAGE_FIELDS, &MESSAGE_FIELDS, |list| {

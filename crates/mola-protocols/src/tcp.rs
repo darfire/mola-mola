@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::time::Duration;
 
+use mola_core::Event;
 use mola_core::{
     Carries, Connections, DissectError, EventId, FieldId, FieldList, LayerContext, Layout, Next,
     NextProtocol, OnLayer, OnStreamConflict, OnStreamData, OnStreamEnd, OnStreamGap,
@@ -17,7 +18,7 @@ use crate::{be16, checksum};
 pub const TCP: ProtocolId = ProtocolId::new("tcp");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(TCP);
+pub const LAYER: OnLayer<Tcp> = OnLayer::of(TCP);
 
 /// The next bytes that one side sent, in order.
 ///
@@ -29,22 +30,22 @@ pub const LAYER: OnLayer = OnLayer::new(TCP);
 ///     *total += data.bytes.len();
 /// });
 /// ```
-pub const STREAM_DATA: OnStreamData = OnStreamData::new(TCP);
+pub const STREAM_DATA: OnStreamData<Tcp> = OnStreamData::of(TCP);
 /// Bytes of a stream will never be seen.
-pub const STREAM_GAP: OnStreamGap = OnStreamGap::new(TCP);
+pub const STREAM_GAP: OnStreamGap<Tcp> = OnStreamGap::of(TCP);
 /// One side is done sending.
-pub const STREAM_END: OnStreamEnd = OnStreamEnd::new(TCP);
+pub const STREAM_END: OnStreamEnd<Tcp> = OnStreamEnd::of(TCP);
 /// Data arrived again, usually since it was lost on the way. See
 /// [`OnStreamRetransmission`].
-pub const STREAM_RETRANSMISSION: OnStreamRetransmission = OnStreamRetransmission::new(TCP);
+pub const STREAM_RETRANSMISSION: OnStreamRetransmission<Tcp> = OnStreamRetransmission::of(TCP);
 /// A segment arrived before the data that goes before it.
-pub const STREAM_OUT_OF_ORDER: OnStreamOutOfOrder = OnStreamOutOfOrder::new(TCP);
+pub const STREAM_OUT_OF_ORDER: OnStreamOutOfOrder<Tcp> = OnStreamOutOfOrder::of(TCP);
 /// Data arrived again with other contents. See [`OnStreamConflict`].
-pub const STREAM_CONFLICT: OnStreamConflict = OnStreamConflict::new(TCP);
+pub const STREAM_CONFLICT: OnStreamConflict<Tcp> = OnStreamConflict::of(TCP);
 
 /// The receiver has no room: its window is zero, so the other side must wait. Happens
 /// for each such segment, except when it opens, closes or aborts the connection.
-pub const ZERO_WINDOW: EventId = EventId::new(TCP, "zero_window");
+pub const ZERO_WINDOW: Event<Tcp> = Event::new(TCP, "zero_window");
 
 /// The checksum is wrong, so the receiver ignores the segment. The other events about the
 /// connection still count it, unless
@@ -53,7 +54,7 @@ pub const ZERO_WINDOW: EventId = EventId::new(TCP, "zero_window");
 /// Never happens if that is not certain: if bytes are missing, or if the capturing machine
 /// sent the packet before its network card filled in the checksum. Takes reading the whole
 /// message. The event's bytes are the checksum.
-pub const BAD_CHECKSUM: EventId = EventId::new(TCP, "bad_checksum");
+pub const BAD_CHECKSUM: Event<Tcp> = Event::new(TCP, "bad_checksum");
 
 fields! {
     /// Every field of TCP.
@@ -155,7 +156,12 @@ impl Tcp {
     }
 }
 
+/// Its nodes can wait for the start, packets and end of its connections.
+impl mola_core::Stateful for Tcp {}
+
 impl Protocol for Tcp {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -183,7 +189,7 @@ impl PacketDissector for Tcp {
     }
 
     fn events(&self) -> &'static [EventId] {
-        &[ZERO_WINDOW, BAD_CHECKSUM]
+        mola_core::events![ZERO_WINDOW, BAD_CHECKSUM]
     }
 
     fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
@@ -220,7 +226,7 @@ impl PacketDissector for Tcp {
         if data.len() < MIN_HEADER {
             return Err(DissectError::Truncated);
         }
-        checksum::check_transport(BAD_CHECKSUM, data, 16, 6, context)?;
+        checksum::check_transport(BAD_CHECKSUM.id(), data, 16, 6, context)?;
         let header = header_bytes(data[12]);
         if header < MIN_HEADER {
             return Err(DissectError::Invalid("header length is too small"));

@@ -32,6 +32,7 @@ use std::ops::Range;
 #[cfg(feature = "decrypt")]
 use std::sync::Arc;
 
+use mola_core::Event;
 use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Form, Probe, ProtocolId, StreamContext,
     StreamDissector, StreamProtocol, Value, decode, fields,
@@ -49,13 +50,13 @@ pub const QUIC: ProtocolId = ProtocolId::new("quic");
 
 /// Happens for each packet. A datagram can have several. The event's bytes are the packet's
 /// header, as far as it can be read.
-pub const PACKET: EventId = EventId::new(QUIC, "packet");
+pub const PACKET: Event<Quic> = Event::new(QUIC, "packet");
 /// A server does not know the client's version, and says which ones it does. The event's
 /// bytes are the packet, as for [`RETRY`].
-pub const VERSION_NEGOTIATION: EventId = EventId::new(QUIC, "version_negotiation");
+pub const VERSION_NEGOTIATION: Event<Quic> = Event::new(QUIC, "version_negotiation");
 /// A server has the client start again, with a [`TOKEN`], to see that its address is real.
 /// Busy servers do this.
-pub const RETRY: EventId = EventId::new(QUIC, "retry");
+pub const RETRY: Event<Quic> = Event::new(QUIC, "retry");
 
 /// A stream opens. It can go [both ways or only one](STREAM_TYPE).
 /// [`Notice::stream_id`](mola_core::Notice::stream_id) says which one this and the other
@@ -66,95 +67,95 @@ pub const RETRY: EventId = EventId::new(QUIC, "retry");
 /// For this and all that follows, the connection's
 /// secrets must be known: see [`Quic::with_keys`].
 #[cfg(feature = "decrypt")]
-pub const STREAM_START: EventId = EventId::new(QUIC, "stream_start");
+pub const STREAM_START: Event<Quic> = Event::new(QUIC, "stream_start");
 /// A stream is over: whoever could send in it is done. If one side [cut it off](RESET), the
 /// event has the last [`APPLICATION_ERROR`]. Does not happen if the connection ended before
 /// that.
 #[cfg(feature = "decrypt")]
-pub const STREAM_END: EventId = EventId::new(QUIC, "stream_end");
+pub const STREAM_END: Event<Quic> = Event::new(QUIC, "stream_end");
 /// The next bytes that one side sent in a stream.
 #[cfg(feature = "decrypt")]
 pub const STREAM_DATA: mola_core::OnStreamData = mola_core::OnStreamData::new(QUIC);
 /// One side cuts off what it sends in a stream. Some of that may be missing.
 #[cfg(feature = "decrypt")]
-pub const RESET: EventId = EventId::new(QUIC, "reset");
+pub const RESET: Event<Quic> = Event::new(QUIC, "reset");
 /// One side wants no more of what the other sends in a stream.
 #[cfg(feature = "decrypt")]
-pub const STOP_SENDING: EventId = EventId::new(QUIC, "stop_sending");
+pub const STOP_SENDING: Event<Quic> = Event::new(QUIC, "stop_sending");
 /// The rest of what one side sends in a stream is left out. Too much came after bytes that
 /// are missing, which can wait only up to a
 /// [limit](mola_core::ConnectionLimits::stream_buffer). [`STREAM_END`] can still follow.
 #[cfg(feature = "decrypt")]
-pub const STREAM_LOST: EventId = EventId::new(QUIC, "stream_lost");
+pub const STREAM_LOST: Event<Quic> = Event::new(QUIC, "stream_lost");
 /// One side closes the connection, either QUIC itself for the reason in [`ERROR_CODE`],
 /// or the application for that in [`APPLICATION_ERROR`]. Connections can also end
 /// without it, if nobody says anything any more.
 #[cfg(feature = "decrypt")]
-pub const CLOSE: EventId = EventId::new(QUIC, "close");
+pub const CLOSE: Event<Quic> = Event::new(QUIC, "close");
 
 const EVENTS: &[EventId] = &[
-    PACKET,
-    VERSION_NEGOTIATION,
-    RETRY,
+    PACKET.id(),
+    VERSION_NEGOTIATION.id(),
+    RETRY.id(),
     #[cfg(feature = "decrypt")]
-    STREAM_START,
+    STREAM_START.id(),
     #[cfg(feature = "decrypt")]
-    STREAM_END,
+    STREAM_END.id(),
     #[cfg(feature = "decrypt")]
-    RESET,
+    RESET.id(),
     #[cfg(feature = "decrypt")]
-    STOP_SENDING,
+    STOP_SENDING.id(),
     #[cfg(feature = "decrypt")]
-    STREAM_LOST,
+    STREAM_LOST.id(),
     #[cfg(feature = "decrypt")]
-    CLOSE,
+    CLOSE.id(),
     #[cfg(feature = "decrypt")]
-    DECRYPTED,
+    DECRYPTED.id(),
     #[cfg(feature = "decrypt")]
-    CLIENT_HELLO,
+    CLIENT_HELLO.id(),
     #[cfg(feature = "decrypt")]
-    SERVER_HELLO,
+    SERVER_HELLO.id(),
     #[cfg(feature = "decrypt")]
-    ENCRYPTED_EXTENSIONS,
+    ENCRYPTED_EXTENSIONS.id(),
     #[cfg(feature = "decrypt")]
-    CERTIFICATE,
+    CERTIFICATE.id(),
     #[cfg(feature = "decrypt")]
-    KEYS_MISSING,
+    KEYS_MISSING.id(),
 ];
 
 /// The client starts the handshake, as [`tls::CLIENT_HELLO`] does in TLS, with the
 /// same fields in QUIC's. Can be read without secrets.
 #[cfg(feature = "decrypt")]
-pub const CLIENT_HELLO: EventId = EventId::new(QUIC, "client_hello");
+pub const CLIENT_HELLO: Event<Quic> = Event::new(QUIC, "client_hello");
 /// The server answers, as [`tls::SERVER_HELLO`].
 #[cfg(feature = "decrypt")]
-pub const SERVER_HELLO: EventId = EventId::new(QUIC, "server_hello");
+pub const SERVER_HELLO: Event<Quic> = Event::new(QUIC, "server_hello");
 /// What the server tells once it encrypts, as [`tls::ENCRYPTED_EXTENSIONS`]. Takes the
 /// connection's secrets.
 #[cfg(feature = "decrypt")]
-pub const ENCRYPTED_EXTENSIONS: EventId = EventId::new(QUIC, "encrypted_extensions");
+pub const ENCRYPTED_EXTENSIONS: Event<Quic> = Event::new(QUIC, "encrypted_extensions");
 /// One side sends its certificates, as [`tls::CERTIFICATE`]. Takes the connection's
 /// secrets.
 #[cfg(feature = "decrypt")]
-pub const CERTIFICATE: EventId = EventId::new(QUIC, "certificate");
+pub const CERTIFICATE: Event<Quic> = Event::new(QUIC, "certificate");
 /// The connection's secrets are not known, as [`tls::KEYS_MISSING`].
 #[cfg(feature = "decrypt")]
-pub const KEYS_MISSING: EventId = EventId::new(QUIC, "keys_missing");
+pub const KEYS_MISSING: Event<Quic> = Event::new(QUIC, "keys_missing");
 /// What the connection carries can be read from now on, as with
 /// [`tls::DECRYPTED`], whose fields it has. A graph reads the streams, all of them
 /// together, as the node after QUIC's, such as HTTP/3.
 #[cfg(feature = "decrypt")]
-pub const DECRYPTED: EventId = EventId::new(QUIC, "decrypted");
+pub const DECRYPTED: Event<Quic> = Event::new(QUIC, "decrypted");
 
 /// Its events of the handshake, in the order of [`tls::HANDSHAKE_EVENTS`].
 #[cfg(feature = "decrypt")]
 pub(crate) const HANDSHAKE_EVENTS: [EventId; 6] = [
-    DECRYPTED,
-    CLIENT_HELLO,
-    SERVER_HELLO,
-    ENCRYPTED_EXTENSIONS,
-    CERTIFICATE,
-    KEYS_MISSING,
+    DECRYPTED.id(),
+    CLIENT_HELLO.id(),
+    SERVER_HELLO.id(),
+    ENCRYPTED_EXTENSIONS.id(),
+    CERTIFICATE.id(),
+    KEYS_MISSING.id(),
 ];
 
 /// Its fields of the handshake, in the order of [`tls::HANDSHAKE_FIELDS`].
@@ -478,6 +479,8 @@ impl std::fmt::Debug for Quic {
 }
 
 impl Protocol for Quic {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }
@@ -503,12 +506,12 @@ impl StreamProtocol for Quic {
 
     #[cfg(feature = "decrypt")]
     fn opening_events(&self) -> &'static [EventId] {
-        &[DECRYPTED, STREAM_START]
+        mola_core::events![DECRYPTED, STREAM_START]
     }
 
     #[cfg(feature = "decrypt")]
     fn raw_openings(&self) -> &'static [EventId] {
-        &[STREAM_START]
+        mola_core::events![STREAM_START]
     }
 
     /// HTTP/3, as the application protocol that both sides agreed on.
@@ -522,8 +525,8 @@ impl StreamProtocol for Quic {
     #[cfg(feature = "decrypt")]
     fn follows(&self) -> &'static [EventId] {
         match self.streams {
-            true => &[DECRYPTED, STREAM_START],
-            false => &[DECRYPTED],
+            true => mola_core::events![DECRYPTED, STREAM_START],
+            false => mola_core::events![DECRYPTED],
         }
     }
 

@@ -1,5 +1,6 @@
 //! The Internet Protocol, version 4.
 
+use mola_core::Event;
 use mola_core::{
     Carries, DissectError, EventId, FieldId, FieldList, FragmentKey, LayerContext, Layout,
     LinkType, Next, NextProtocol, OnLayer, PacketDissector, Probe, ProbeContext, Probes,
@@ -13,7 +14,7 @@ use crate::{be16, checksum, ip, names};
 pub const IPV4: ProtocolId = ProtocolId::new("ipv4");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(IPV4);
+pub const LAYER: OnLayer<Ipv4> = OnLayer::of(IPV4);
 
 /// The checksum of the header is wrong, so routers and the receiver ignore the packet. Any
 /// layers inside are still analyzed, unless
@@ -21,7 +22,7 @@ pub const LAYER: OnLayer = OnLayer::new(IPV4);
 ///
 /// Does not happen if there is only zero, unless the source knows better: some systems leave
 /// it to the network card. The event's bytes are the checksum.
-pub const BAD_CHECKSUM: EventId = EventId::new(IPV4, "bad_checksum");
+pub const BAD_CHECKSUM: Event<Ipv4> = Event::new(IPV4, "bad_checksum");
 
 fields! {
     /// Every field of IPv4.
@@ -74,6 +75,8 @@ impl Ipv4 {
 }
 
 impl Protocol for Ipv4 {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -105,7 +108,7 @@ impl PacketDissector for Ipv4 {
     }
 
     fn events(&self) -> &'static [EventId] {
-        &[BAD_CHECKSUM]
+        mola_core::events![BAD_CHECKSUM]
     }
 
     fn keys(&self) -> &'static [FieldId] {
@@ -169,7 +172,7 @@ impl PacketDissector for Ipv4 {
             return Err(DissectError::Invalid("header length is too small"));
         }
         if let Some(header) = data.get(..header) {
-            checksum::check_header(BAD_CHECKSUM, header, context)?;
+            checksum::check_header(BAD_CHECKSUM.id(), header, context)?;
             if is_on_a_detour(&header[MIN_HEADER..]) {
                 context.not_verifiable();
             }

@@ -433,6 +433,8 @@ fn a_node_goes_on_one_way() {
 struct CountingIpv4(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
 impl Protocol for CountingIpv4 {
+    type Kind = ipv4::Ipv4;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -514,6 +516,8 @@ fn nodes_bring_their_own_dissectors() {
 struct CountingDns(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
 impl Protocol for CountingDns {
+    type Kind = dns::Dns;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }
@@ -579,6 +583,8 @@ fn stream_nodes_bring_their_own_protocols() {
 struct Bare;
 
 impl Protocol for Bare {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

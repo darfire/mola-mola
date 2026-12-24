@@ -326,7 +326,7 @@ fn messages() -> Pair<Log> {
         http3::STREAM_END,
     ] {
         builder = builder.on(event, move |log: &mut Log, notice| {
-            let mut line = name(event, notice);
+            let mut line = name(event.id(), notice);
             if event == http3::BODY {
                 line += &format!(" {}", String::from_utf8_lossy(notice.bytes));
             }
@@ -514,7 +514,7 @@ fn frames() {
     let builder = bundled()
         .on(http3::FRAME, |log: &mut Log, frame| {
             let value = |id| frame.value(id).unwrap().to_string();
-            let line = name(http3::FRAME, frame);
+            let line = name(http3::FRAME.id(), frame);
             log.push(format!(
                 "{line} {} {}",
                 value(http3::TYPE),

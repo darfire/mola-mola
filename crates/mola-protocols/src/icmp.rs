@@ -19,6 +19,7 @@
 
 use std::ops::Range;
 
+use mola_core::Event;
 use mola_core::{
     Carries, DissectError, EventId, FieldId, FieldList, LayerContext, Next, OnLayer,
     PacketDissector, ProtocolId, Value, decode, fields,
@@ -31,35 +32,35 @@ use crate::{checksum, names};
 pub const ICMP: ProtocolId = ProtocolId::new("icmp");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(ICMP);
+pub const LAYER: OnLayer<Icmp> = OnLayer::of(ICMP);
 
 /// Somebody asks whether a host is there. The event's bytes are the message, as for the
 /// others.
-pub const ECHO_REQUEST: EventId = EventId::new(ICMP, "echo_request");
+pub const ECHO_REQUEST: Event<Icmp> = Event::new(ICMP, "echo_request");
 /// The answer, with the same [`ID`] and [`SEQ`].
-pub const ECHO_REPLY: EventId = EventId::new(ICMP, "echo_reply");
+pub const ECHO_REPLY: Event<Icmp> = Event::new(ICMP, "echo_reply");
 /// A packet could not be delivered, for the reason in [`REASON`].
-pub const UNREACHABLE: EventId = EventId::new(ICMP, "unreachable");
+pub const UNREACHABLE: Event<Icmp> = Event::new(ICMP, "unreachable");
 /// A router knows a better one: see [`GATEWAY`].
-pub const REDIRECT: EventId = EventId::new(ICMP, "redirect");
+pub const REDIRECT: Event<Icmp> = Event::new(ICMP, "redirect");
 /// A packet passed too many routers, as `traceroute` makes happen, or some of its
 /// fragments did not arrive.
-pub const TIME_EXCEEDED: EventId = EventId::new(ICMP, "time_exceeded");
+pub const TIME_EXCEEDED: Event<Icmp> = Event::new(ICMP, "time_exceeded");
 /// A packet was malformed: see [`POINTER`].
-pub const PARAMETER_PROBLEM: EventId = EventId::new(ICMP, "parameter_problem");
+pub const PARAMETER_PROBLEM: Event<Icmp> = Event::new(ICMP, "parameter_problem");
 
 /// The checksum is wrong, so the receiver ignores the message. Does not happen if bytes are
 /// missing, as then nobody can tell. The event's bytes are the checksum.
-pub const BAD_CHECKSUM: EventId = EventId::new(ICMP, "bad_checksum");
+pub const BAD_CHECKSUM: Event<Icmp> = Event::new(ICMP, "bad_checksum");
 
 const EVENTS: &[EventId] = &[
-    BAD_CHECKSUM,
-    ECHO_REQUEST,
-    ECHO_REPLY,
-    UNREACHABLE,
-    REDIRECT,
-    TIME_EXCEEDED,
-    PARAMETER_PROBLEM,
+    BAD_CHECKSUM.id(),
+    ECHO_REQUEST.id(),
+    ECHO_REPLY.id(),
+    UNREACHABLE.id(),
+    REDIRECT.id(),
+    TIME_EXCEEDED.id(),
+    PARAMETER_PROBLEM.id(),
 ];
 
 fields! {
@@ -177,6 +178,8 @@ impl Icmp {
 }
 
 impl Protocol for Icmp {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -208,7 +211,7 @@ impl PacketDissector for Icmp {
         if data.len() < HEADER {
             return Err(DissectError::Truncated);
         }
-        checksum::check_message(BAD_CHECKSUM, data, context)?;
+        checksum::check_message(BAD_CHECKSUM.id(), data, context)?;
         let event = match data[0] {
             kind::ECHO_REQUEST => Some(ECHO_REQUEST),
             kind::ECHO_REPLY => Some(ECHO_REPLY),

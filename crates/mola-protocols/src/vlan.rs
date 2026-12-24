@@ -12,7 +12,7 @@ use crate::{ethernet, names};
 pub const VLAN: ProtocolId = ProtocolId::new("vlan");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(VLAN);
+pub const LAYER: OnLayer<Vlan> = OnLayer::of(VLAN);
 
 fields! {
     /// Every field of a VLAN tag.
@@ -47,6 +47,8 @@ impl Vlan {
 }
 
 impl Protocol for Vlan {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use mola_core::Event;
 use mola_core::{
     Carries, Connections, DissectError, EventId, FieldId, LayerContext, Layout, Next, NextProtocol,
     OnLayer, PacketDissector, ProtocolId, Selector, Test, decode, fields,
@@ -14,14 +15,14 @@ use crate::{be16, checksum};
 pub const UDP: ProtocolId = ProtocolId::new("udp");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(UDP);
+pub const LAYER: OnLayer<Udp> = OnLayer::of(UDP);
 
 /// The checksum is wrong, so the receiver ignores the datagram.
 ///
 /// Never happens if that is not certain: if there is no checksum, if bytes are missing, or
 /// if the capturing machine sent the packet before its network card filled it in. Takes
 /// reading the whole datagram. The event's bytes are the checksum.
-pub const BAD_CHECKSUM: EventId = EventId::new(UDP, "bad_checksum");
+pub const BAD_CHECKSUM: Event<Udp> = Event::new(UDP, "bad_checksum");
 
 fields! {
     /// Every field of UDP.
@@ -76,7 +77,12 @@ impl Udp {
     }
 }
 
+/// Its nodes can wait for the start, packets and end of its connections.
+impl mola_core::Stateful for Udp {}
+
 impl Protocol for Udp {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -100,7 +106,7 @@ impl PacketDissector for Udp {
     }
 
     fn events(&self) -> &'static [EventId] {
-        &[BAD_CHECKSUM]
+        mola_core::events![BAD_CHECKSUM]
     }
 
     fn keys(&self) -> &'static [FieldId] {
@@ -146,7 +152,7 @@ impl PacketDissector for Udp {
         };
         // A length past the end means that the rest is missing.
         if be16(data, 6) != 0 && usize::from(be16(data, 4)) <= end {
-            checksum::check_transport(BAD_CHECKSUM, &data[..end], 6, 17, context)?;
+            checksum::check_transport(BAD_CHECKSUM.id(), &data[..end], 6, 17, context)?;
         }
         let (src, dst) = (be16(data, 0), be16(data, 2));
         context.select(service(src.min(dst)));

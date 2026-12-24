@@ -158,11 +158,15 @@ impl<C: Send + 'static, K> Tap<C, K> {
 
     /// Calls `callback` on each `event`, with this tap's state. Any number can be
     /// registered, also for the same event, which then calls them in this order.
-    pub fn on<E: EventType>(
+    pub fn on<E: crate::IntoEvent>(
         mut self,
         event: E,
-        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut E::Data<'a>) + Send + Sync + 'static,
+        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut <E::Event as EventType>::Data<'a>)
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
+        let event = event.into_event();
         event.register(Callback::of_tap(callback), &mut self.callbacks);
         self
     }

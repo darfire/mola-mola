@@ -24,6 +24,8 @@ pub struct Veil;
 struct Reader;
 
 impl Protocol for Veil {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }

@@ -15,7 +15,7 @@ use crate::names;
 pub const LOOPBACK: ProtocolId = ProtocolId::new("loopback");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(LOOPBACK);
+pub const LAYER: OnLayer<Loopback> = OnLayer::of(LOOPBACK);
 
 fields! {
     /// Every field of the loopback header.
@@ -68,6 +68,8 @@ impl Loopback {
 }
 
 impl Protocol for Loopback {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

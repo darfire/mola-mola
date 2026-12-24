@@ -27,6 +27,7 @@
 use std::net::Ipv6Addr;
 use std::ops::Range;
 
+use mola_core::Event;
 use mola_core::{
     Carries, DissectError, EventId, FieldId, FieldList, LayerContext, Next, OnLayer,
     PacketDissector, ProtocolId, Value, decode, fields,
@@ -39,60 +40,60 @@ use crate::{be16, checksum, dns, icmp, names};
 pub const ICMPV6: ProtocolId = ProtocolId::new("icmpv6");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(ICMPV6);
+pub const LAYER: OnLayer<Icmpv6> = OnLayer::of(ICMPV6);
 
 /// A packet could not be delivered, for the reason in [`REASON`]. The event's bytes are the
 /// message, as for the others.
-pub const UNREACHABLE: EventId = EventId::new(ICMPV6, "unreachable");
+pub const UNREACHABLE: Event<Icmpv6> = Event::new(ICMPV6, "unreachable");
 /// A packet did not fit: see [`MTU`].
-pub const PACKET_TOO_BIG: EventId = EventId::new(ICMPV6, "packet_too_big");
+pub const PACKET_TOO_BIG: Event<Icmpv6> = Event::new(ICMPV6, "packet_too_big");
 /// A packet passed too many routers, as `traceroute` makes happen, or some of its
 /// fragments did not arrive.
-pub const TIME_EXCEEDED: EventId = EventId::new(ICMPV6, "time_exceeded");
+pub const TIME_EXCEEDED: Event<Icmpv6> = Event::new(ICMPV6, "time_exceeded");
 /// A packet was malformed: see [`POINTER`].
-pub const PARAMETER_PROBLEM: EventId = EventId::new(ICMPV6, "parameter_problem");
+pub const PARAMETER_PROBLEM: Event<Icmpv6> = Event::new(ICMPV6, "parameter_problem");
 /// Somebody asks whether a host is there.
-pub const ECHO_REQUEST: EventId = EventId::new(ICMPV6, "echo_request");
+pub const ECHO_REQUEST: Event<Icmpv6> = Event::new(ICMPV6, "echo_request");
 /// The answer, with the same [`ID`] and [`SEQ`].
-pub const ECHO_REPLY: EventId = EventId::new(ICMPV6, "echo_reply");
+pub const ECHO_REPLY: Event<Icmpv6> = Event::new(ICMPV6, "echo_reply");
 /// A router asks who listens to multicast groups.
-pub const LISTENER_QUERY: EventId = EventId::new(ICMPV6, "listener_query");
+pub const LISTENER_QUERY: Event<Icmpv6> = Event::new(ICMPV6, "listener_query");
 /// A host says which groups it listens to, in each [`GROUP`].
-pub const LISTENER_REPORT: EventId = EventId::new(ICMPV6, "listener_report");
+pub const LISTENER_REPORT: Event<Icmpv6> = Event::new(ICMPV6, "listener_report");
 /// A host stops listening to a group. Newer ones say so in a report.
-pub const LISTENER_DONE: EventId = EventId::new(ICMPV6, "listener_done");
+pub const LISTENER_DONE: Event<Icmpv6> = Event::new(ICMPV6, "listener_done");
 /// A host looks for routers.
-pub const ROUTER_SOLICITATION: EventId = EventId::new(ICMPV6, "router_solicitation");
+pub const ROUTER_SOLICITATION: Event<Icmpv6> = Event::new(ICMPV6, "router_solicitation");
 /// A router says that it is there, and how to use the network. Anyone can send these, so
 /// an unknown sender can be an attack.
-pub const ROUTER_ADVERTISEMENT: EventId = EventId::new(ICMPV6, "router_advertisement");
+pub const ROUTER_ADVERTISEMENT: Event<Icmpv6> = Event::new(ICMPV6, "router_advertisement");
 /// A host asks who has the address in [`TARGET`].
-pub const NEIGHBOR_SOLICITATION: EventId = EventId::new(ICMPV6, "neighbor_solicitation");
+pub const NEIGHBOR_SOLICITATION: Event<Icmpv6> = Event::new(ICMPV6, "neighbor_solicitation");
 /// A host says that it has the address in [`TARGET`].
-pub const NEIGHBOR_ADVERTISEMENT: EventId = EventId::new(ICMPV6, "neighbor_advertisement");
+pub const NEIGHBOR_ADVERTISEMENT: Event<Icmpv6> = Event::new(ICMPV6, "neighbor_advertisement");
 /// A router knows a better way to [`DESTINATION`].
-pub const REDIRECT: EventId = EventId::new(ICMPV6, "redirect");
+pub const REDIRECT: Event<Icmpv6> = Event::new(ICMPV6, "redirect");
 
 /// The checksum is wrong, so the receiver ignores the message. Does not happen if bytes are
 /// missing, as then nobody can tell. The event's bytes are the checksum.
-pub const BAD_CHECKSUM: EventId = EventId::new(ICMPV6, "bad_checksum");
+pub const BAD_CHECKSUM: Event<Icmpv6> = Event::new(ICMPV6, "bad_checksum");
 
 const EVENTS: &[EventId] = &[
-    BAD_CHECKSUM,
-    UNREACHABLE,
-    PACKET_TOO_BIG,
-    TIME_EXCEEDED,
-    PARAMETER_PROBLEM,
-    ECHO_REQUEST,
-    ECHO_REPLY,
-    LISTENER_QUERY,
-    LISTENER_REPORT,
-    LISTENER_DONE,
-    ROUTER_SOLICITATION,
-    ROUTER_ADVERTISEMENT,
-    NEIGHBOR_SOLICITATION,
-    NEIGHBOR_ADVERTISEMENT,
-    REDIRECT,
+    BAD_CHECKSUM.id(),
+    UNREACHABLE.id(),
+    PACKET_TOO_BIG.id(),
+    TIME_EXCEEDED.id(),
+    PARAMETER_PROBLEM.id(),
+    ECHO_REQUEST.id(),
+    ECHO_REPLY.id(),
+    LISTENER_QUERY.id(),
+    LISTENER_REPORT.id(),
+    LISTENER_DONE.id(),
+    ROUTER_SOLICITATION.id(),
+    ROUTER_ADVERTISEMENT.id(),
+    NEIGHBOR_SOLICITATION.id(),
+    NEIGHBOR_ADVERTISEMENT.id(),
+    REDIRECT.id(),
 ];
 
 fields! {
@@ -284,6 +285,8 @@ impl Icmpv6 {
 }
 
 impl Protocol for Icmpv6 {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -315,7 +318,7 @@ impl PacketDissector for Icmpv6 {
         if data.len() < HEADER {
             return Err(DissectError::Truncated);
         }
-        checksum::check_transport(BAD_CHECKSUM, data, 2, 58, context)?;
+        checksum::check_transport(BAD_CHECKSUM.id(), data, 2, 58, context)?;
         let event = match data[0] {
             kind::UNREACHABLE => Some(UNREACHABLE),
             kind::PACKET_TOO_BIG => Some(PACKET_TOO_BIG),

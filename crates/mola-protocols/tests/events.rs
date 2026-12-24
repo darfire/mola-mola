@@ -25,6 +25,8 @@ thread_local! {
 struct Chat;
 
 impl Protocol for Chat {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -72,6 +74,8 @@ impl PacketDissector for Chat {
 struct ChatStream;
 
 impl Protocol for ChatStream {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }

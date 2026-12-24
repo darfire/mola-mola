@@ -18,6 +18,7 @@ mod decrypt;
 #[cfg(feature = "decrypt")]
 use std::sync::Arc;
 
+use mola_core::Event;
 use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Probe, ProtocolId, Resync, StreamContext,
     StreamDissector, StreamProtocol, decode, fields,
@@ -35,24 +36,24 @@ pub const TLS: ProtocolId = ProtocolId::new("tls");
 
 /// Happens for each record, encrypted or not, as soon as its header is there.
 /// The event's bytes are the header.
-pub const RECORD: EventId = EventId::new(TLS, "record");
+pub const RECORD: Event<Tls> = Event::new(TLS, "record");
 /// The client opens the handshake. Happens again if the server asks for another
 /// one. The event's bytes are the handshake message, as for the next two.
 ///
 /// TLS in a proxy's tunnel is only looked at if a callback for
 /// [`http::TUNNEL`](crate::http::TUNNEL) asks for it.
 /// QUIC has one like it, with the `decrypt` feature: see [`everywhere`].
-pub const CLIENT_HELLO: EventId = EventId::new(TLS, "client_hello");
+pub const CLIENT_HELLO: Event<Tls> = Event::new(TLS, "client_hello");
 /// The server answers, perhaps to ask for another client hello. See
 /// [`RETRY_RANDOM`].
-pub const SERVER_HELLO: EventId = EventId::new(TLS, "server_hello");
+pub const SERVER_HELLO: Event<Tls> = Event::new(TLS, "server_hello");
 /// One side sends its certificates. Visible up to TLS 1.2, or with the secrets of the
 /// connection. Some servers compress them in TLS 1.3, which is not read yet.
-pub const CERTIFICATE: EventId = EventId::new(TLS, "certificate");
+pub const CERTIFICATE: Event<Tls> = Event::new(TLS, "certificate");
 /// An alert. Encrypted ones are included while the data is decrypted too.
-pub const ALERT: EventId = EventId::new(TLS, "alert");
+pub const ALERT: Event<Tls> = Event::new(TLS, "alert");
 /// One side starts to encrypt. In TLS 1.3 it has no meaning, but may be sent.
-pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
+pub const CHANGE_CIPHER_SPEC: Event<Tls> = Event::new(TLS, "change_cipher_spec");
 /// What a connection carries can be read from now on, as its secrets are known. The
 /// event's bytes are the client hello, followed by what the server chose, unless that
 /// was missed. It has the fields of [`CLIENT_HELLO`], except that [`ALPN`] is the
@@ -83,32 +84,32 @@ pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
 ///     });
 /// ```
 #[cfg(feature = "decrypt")]
-pub const DECRYPTED: EventId = EventId::new(TLS, "decrypted");
+pub const DECRYPTED: Event<Tls> = Event::new(TLS, "decrypted");
 /// The next bytes that one side sent, decrypted.
 #[cfg(feature = "decrypt")]
 pub const STREAM_DATA: mola_core::OnStreamData = mola_core::OnStreamData::new(TLS);
 /// What the server chose, such as the [`ALPN`], in a message that TLS 1.3 encrypts.
 #[cfg(feature = "decrypt")]
-pub const ENCRYPTED_EXTENSIONS: EventId = EventId::new(TLS, "encrypted_extensions");
+pub const ENCRYPTED_EXTENSIONS: Event<Tls> = Event::new(TLS, "encrypted_extensions");
 /// Something could not be decrypted, since a secret is not known. The event has the
 /// fields of the client hello, and bytes as for [`DECRYPTED`]. Happens once for a connection, and
 /// [`DECRYPTED`] can still follow if the secret comes in time.
 #[cfg(feature = "decrypt")]
-pub const KEYS_MISSING: EventId = EventId::new(TLS, "keys_missing");
+pub const KEYS_MISSING: Event<Tls> = Event::new(TLS, "keys_missing");
 
 const EVENTS: &[EventId] = &[
-    RECORD,
-    CLIENT_HELLO,
-    SERVER_HELLO,
-    CERTIFICATE,
-    ALERT,
-    CHANGE_CIPHER_SPEC,
+    RECORD.id(),
+    CLIENT_HELLO.id(),
+    SERVER_HELLO.id(),
+    CERTIFICATE.id(),
+    ALERT.id(),
+    CHANGE_CIPHER_SPEC.id(),
     #[cfg(feature = "decrypt")]
-    DECRYPTED,
+    DECRYPTED.id(),
     #[cfg(feature = "decrypt")]
-    ENCRYPTED_EXTENSIONS,
+    ENCRYPTED_EXTENSIONS.id(),
     #[cfg(feature = "decrypt")]
-    KEYS_MISSING,
+    KEYS_MISSING.id(),
 ];
 
 fields! {
@@ -227,6 +228,8 @@ impl std::fmt::Debug for Tls {
 }
 
 impl Protocol for Tls {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }
@@ -260,7 +263,7 @@ impl StreamProtocol for Tls {
 
     #[cfg(feature = "decrypt")]
     fn opening_events(&self) -> &'static [EventId] {
-        &[DECRYPTED]
+        mola_core::events![DECRYPTED]
     }
 
     /// HTTP/2 or HTTP/1.1, as the application protocol that both sides agreed on.
@@ -321,12 +324,12 @@ impl StreamProtocol for Tls {
 /// Its events of the handshake that QUIC has too, each in its own form.
 #[cfg(feature = "decrypt")]
 pub(crate) const HANDSHAKE_EVENTS: [EventId; 6] = [
-    DECRYPTED,
-    CLIENT_HELLO,
-    SERVER_HELLO,
-    ENCRYPTED_EXTENSIONS,
-    CERTIFICATE,
-    KEYS_MISSING,
+    DECRYPTED.id(),
+    CLIENT_HELLO.id(),
+    SERVER_HELLO.id(),
+    ENCRYPTED_EXTENSIONS.id(),
+    CERTIFICATE.id(),
+    KEYS_MISSING.id(),
 ];
 
 /// Its fields of the handshake that QUIC has too.
@@ -361,7 +364,8 @@ pub(crate) const HANDSHAKE_FIELDS: [FieldId; 12] = [
 ///     });
 /// }
 /// ```
-pub fn everywhere(event: EventId) -> Vec<EventId> {
+pub fn everywhere(event: impl Into<EventId>) -> Vec<EventId> {
+    let event = event.into();
     #[cfg(feature = "decrypt")]
     {
         let quic = &crate::quic::HANDSHAKE_EVENTS;
@@ -644,9 +648,9 @@ impl Conversation {
 
 fn event_of(kind: u8) -> Option<EventId> {
     match kind {
-        CLIENT => Some(CLIENT_HELLO),
-        SERVER => Some(SERVER_HELLO),
-        CERTIFICATES => Some(CERTIFICATE),
+        CLIENT => Some(CLIENT_HELLO.id()),
+        SERVER => Some(SERVER_HELLO.id()),
+        CERTIFICATES => Some(CERTIFICATE.id()),
         _ => None,
     }
 }

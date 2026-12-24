@@ -23,6 +23,7 @@
 //!
 //! After bytes went missing from a side, the rest of what it sends is not read.
 
+use mola_core::Event;
 use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, ProtocolId, StreamContext,
     StreamDissector, StreamProtocol, decode, fields,
@@ -37,28 +38,37 @@ pub const WEBSOCKET: ProtocolId = ProtocolId::new("websocket");
 
 /// Happens for each frame, as soon as its header is there. The event's bytes are that
 /// header. A message can take several.
-pub const FRAME: EventId = EventId::new(WEBSOCKET, "frame");
+pub const FRAME: Event<WebSocket> = Event::new(WEBSOCKET, "frame");
 /// A complete message of text. The event's bytes are that text, in UTF-8 unless the
 /// sender made a mistake.
-pub const TEXT: EventId = EventId::new(WEBSOCKET, "text");
+pub const TEXT: Event<WebSocket> = Event::new(WEBSOCKET, "text");
 /// A complete message of other data. The event's bytes are that data.
-pub const BINARY: EventId = EventId::new(WEBSOCKET, "binary");
+pub const BINARY: Event<WebSocket> = Event::new(WEBSOCKET, "binary");
 /// A complete message that is compressed. The event's bytes are as they were sent,
 /// but unmasked: with `permessage-deflate`, the only usual way, they are a DEFLATE stream
 /// without its last four bytes, `00 00 ff ff`, that can refer to earlier messages.
-pub const COMPRESSED: EventId = EventId::new(WEBSOCKET, "compressed");
+pub const COMPRESSED: Event<WebSocket> = Event::new(WEBSOCKET, "compressed");
 /// A message that is too long to [keep](mola_core::ConnectionLimits::stream_buffer). The
 /// event's bytes are its beginning. The rest is left out.
-pub const TOO_LONG: EventId = EventId::new(WEBSOCKET, "too_long");
+pub const TOO_LONG: Event<WebSocket> = Event::new(WEBSOCKET, "too_long");
 /// One side asks whether the other is still there. The event's bytes are what the
 /// answer should have.
-pub const PING: EventId = EventId::new(WEBSOCKET, "ping");
+pub const PING: Event<WebSocket> = Event::new(WEBSOCKET, "ping");
 /// The answer to a [`PING`].
-pub const PONG: EventId = EventId::new(WEBSOCKET, "pong");
+pub const PONG: Event<WebSocket> = Event::new(WEBSOCKET, "pong");
 /// One side is done. The event's bytes are its reason, if it gave one.
-pub const CLOSE: EventId = EventId::new(WEBSOCKET, "close");
+pub const CLOSE: Event<WebSocket> = Event::new(WEBSOCKET, "close");
 
-const EVENTS: &[EventId] = &[FRAME, TEXT, BINARY, COMPRESSED, TOO_LONG, PING, PONG, CLOSE];
+const EVENTS: &[EventId] = &[
+    FRAME.id(),
+    TEXT.id(),
+    BINARY.id(),
+    COMPRESSED.id(),
+    TOO_LONG.id(),
+    PING.id(),
+    PONG.id(),
+    CLOSE.id(),
+];
 
 fields! {
     /// Every field of WebSocket.
@@ -100,6 +110,8 @@ impl WebSocket {
 }
 
 impl Protocol for WebSocket {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }
@@ -252,9 +264,9 @@ impl StreamDissector for Conversation {
                     (CONTINUATION, None) | (_, Some(_)) => {
                         return Err(DissectError::Invalid("not the frame that comes next"));
                     }
-                    _ if frame.compressed => Some((COMPRESSED, Message::default())),
-                    (TEXT_FRAME, _) => Some((TEXT, Message::default())),
-                    _ => Some((BINARY, Message::default())),
+                    _ if frame.compressed => Some((COMPRESSED.id(), Message::default())),
+                    (TEXT_FRAME, _) => Some((TEXT.id(), Message::default())),
+                    _ => Some((BINARY.id(), Message::default())),
                 };
                 context.event(FRAME, 0..len);
                 start = len;
@@ -286,7 +298,7 @@ impl StreamDissector for Conversation {
         }
         unmask(&mut frame.mask, &data[start..end], |part, at| {
             let range = start + at..start + at + part.len();
-            message.add(part, range, TOO_LONG, context);
+            message.add(part, range, TOO_LONG.id(), context);
         });
         frame.left -= len as u64;
         if !complete {

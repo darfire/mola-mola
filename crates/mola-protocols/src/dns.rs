@@ -12,6 +12,7 @@ use std::fmt::Write;
 use std::net::IpAddr;
 use std::ops::Range;
 
+use mola_core::Event;
 use mola_core::{
     Carries, Direction, DissectError, EventId, FieldId, FieldList, LayerContext, Next, OnLayer,
     PacketDissector, ProtocolId, Resync, StreamContext, StreamDissector, StreamProtocol, Value,
@@ -25,14 +26,14 @@ use crate::{be16, names};
 pub const DNS: ProtocolId = ProtocolId::new("dns");
 
 /// Happens for each layer of this protocol: each message in UDP.
-pub const LAYER: OnLayer = OnLayer::new(DNS);
+pub const LAYER: OnLayer<Dns> = OnLayer::of(DNS);
 
 /// Somebody asks. The event's bytes are the message, as for [`RESPONSE`].
-pub const QUERY: EventId = EventId::new(DNS, "query");
+pub const QUERY: Event<Dns> = Event::new(DNS, "query");
 /// A server answers.
-pub const RESPONSE: EventId = EventId::new(DNS, "response");
+pub const RESPONSE: Event<Dns> = Event::new(DNS, "response");
 
-const EVENTS: &[EventId] = &[QUERY, RESPONSE];
+const EVENTS: &[EventId] = &[QUERY.id(), RESPONSE.id()];
 
 fields! {
     /// Every field of DNS.
@@ -474,8 +475,8 @@ fn list_fields(message: &[u8], list: &mut FieldList<'_>) {
 /// The event for a message whose header is there.
 fn event_of(message: &[u8]) -> EventId {
     match message[2] & 0x80 {
-        0 => QUERY,
-        _ => RESPONSE,
+        0 => QUERY.id(),
+        _ => RESPONSE.id(),
     }
 }
 
@@ -497,6 +498,8 @@ impl Dns {
 }
 
 impl Protocol for Dns {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -507,6 +510,8 @@ impl Protocol for Dns {
 pub struct DnsStream;
 
 impl Protocol for DnsStream {
+    type Kind = Dns;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(Dns)
     }

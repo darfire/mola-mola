@@ -77,6 +77,27 @@ macro_rules! fields {
     };
 }
 
+/// A list of events that lives as long as the program, from [`EventId`]s and typed
+/// [`Event`](crate::Event)s alike, such as for
+/// [`PacketDissector::events`](crate::PacketDissector::events).
+///
+/// ```
+/// use mola_core::{Event, EventId, ProtocolId, events};
+///
+/// const DNS: ProtocolId = ProtocolId::new("dns");
+/// const QUERY: Event<()> = Event::new(DNS, "query");
+/// const RESPONSE: EventId = EventId::new(DNS, "response");
+/// let both: &'static [EventId] = events![QUERY, RESPONSE];
+/// assert_eq!(both, [QUERY.id(), RESPONSE]);
+/// ```
+#[macro_export]
+macro_rules! events {
+    ($($event:expr),* $(,)?) => {{
+        const EVENTS: &[$crate::EventId] = &[$($event.id()),*];
+        EVENTS
+    }};
+}
+
 /// Makes the identity of one field from its [declaration](crate::FieldDef), for a constant.
 ///
 /// ```
@@ -293,6 +314,11 @@ impl EventId {
             protocol,
             name,
         }
+    }
+
+    /// Itself, as [`Event::id`](crate::Event::id) gives it for a typed event.
+    pub const fn id(self) -> Self {
+        self
     }
 
     /// The event's name, without its protocol.

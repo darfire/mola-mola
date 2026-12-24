@@ -16,7 +16,7 @@ use crate::{be16, ip, ipv6, names};
 pub const IPV6_OPTIONS: ProtocolId = ProtocolId::new("ipv6_options");
 
 /// Happens for each such header.
-pub const OPTIONS_LAYER: OnLayer = OnLayer::new(IPV6_OPTIONS);
+pub const OPTIONS_LAYER: OnLayer<Ipv6Options> = OnLayer::of(IPV6_OPTIONS);
 
 fields! {
     /// Every field of an options header.
@@ -32,7 +32,7 @@ fields! {
 pub const IPV6_ROUTING: ProtocolId = ProtocolId::new("ipv6_routing");
 
 /// Happens for each such header.
-pub const ROUTING_LAYER: OnLayer = OnLayer::new(IPV6_ROUTING);
+pub const ROUTING_LAYER: OnLayer<Ipv6Routing> = OnLayer::of(IPV6_ROUTING);
 
 fields! {
     /// Every field of a routing header.
@@ -52,7 +52,7 @@ fields! {
 pub const IPV6_FRAGMENT: ProtocolId = ProtocolId::new("ipv6_fragment");
 
 /// Happens for each such header.
-pub const FRAGMENT_LAYER: OnLayer = OnLayer::new(IPV6_FRAGMENT);
+pub const FRAGMENT_LAYER: OnLayer<Ipv6Fragment> = OnLayer::of(IPV6_FRAGMENT);
 
 fields! {
     /// Every field of a fragment header.
@@ -132,6 +132,8 @@ fn is_away_from_home(mut options: &[u8]) -> bool {
 }
 
 impl Protocol for Ipv6Options {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -185,6 +187,8 @@ impl Ipv6Routing {
 }
 
 impl Protocol for Ipv6Routing {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }
@@ -238,6 +242,8 @@ impl Ipv6Fragment {
 }
 
 impl Protocol for Ipv6Fragment {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

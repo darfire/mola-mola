@@ -135,12 +135,12 @@ fn values(layer: &Layer<'_>, id: FieldId) -> Vec<Value<'static>> {
 }
 
 const ALL: [EventId; 6] = [
-    tls::RECORD,
-    tls::CLIENT_HELLO,
-    tls::SERVER_HELLO,
-    tls::CERTIFICATE,
-    tls::ALERT,
-    tls::CHANGE_CIPHER_SPEC,
+    tls::RECORD.id(),
+    tls::CLIENT_HELLO.id(),
+    tls::SERVER_HELLO.id(),
+    tls::CERTIFICATE.id(),
+    tls::ALERT.id(),
+    tls::CHANGE_CIPHER_SPEC.id(),
 ];
 
 /// Everything but records.
@@ -260,7 +260,7 @@ fn messages_spread_over_records() {
         for size in [1, 10, 1460] {
             let found = heard(MESSAGES, &conversation, size);
             assert_eq!(found, FULL, "records of {limit} by {size}");
-            let found = heard(&[tls::CERTIFICATE], &conversation, size);
+            let found = heard(&[tls::CERTIFICATE.id()], &conversation, size);
             assert_eq!(found, [FULL[2], FULL[3]], "records of {limit} by {size}");
         }
     }
@@ -356,12 +356,18 @@ fn it_stops_when_nothing_more_can_come() {
         (false, record(22, &client_hello())),
         (true, record(22, &server_hello([5; 32], true))),
     ];
-    assert!(!waits(&[tls::CERTIFICATE], &hello), "encrypted in TLS 1.3");
-    assert!(!waits(&[tls::CLIENT_HELLO], &hello));
-    assert!(waits(&[tls::CLIENT_HELLO], &hello[..1]), "a retry may come");
-    assert!(waits(&[tls::ALERT], &hello));
-    assert!(!waits(&[tls::SERVER_HELLO], &full[..2]));
-    assert!(waits(&[tls::CERTIFICATE], &full[..4]));
+    assert!(
+        !waits(&[tls::CERTIFICATE.id()], &hello),
+        "encrypted in TLS 1.3"
+    );
+    assert!(!waits(&[tls::CLIENT_HELLO.id()], &hello));
+    assert!(
+        waits(&[tls::CLIENT_HELLO.id()], &hello[..1]),
+        "a retry may come"
+    );
+    assert!(waits(&[tls::ALERT.id()], &hello));
+    assert!(!waits(&[tls::SERVER_HELLO.id()], &full[..2]));
+    assert!(waits(&[tls::CERTIFICATE.id()], &full[..4]));
     assert!(!waits(MESSAGES, &full[..5]), "both sides encrypt");
     assert!(waits(&ALL, &full), "there may be more records");
 }
@@ -380,7 +386,7 @@ fn alerts() {
 
 #[test]
 fn other_ports_go_by_content() {
-    let mut mola = wanting(&[tls::CERTIFICATE]);
+    let mut mola = wanting(&[tls::CERTIFICATE.id()]);
     talk(&mut mola, 9443, &full(), 1460);
     assert_eq!(mola.finish(), [FULL[2], FULL[3]]);
 

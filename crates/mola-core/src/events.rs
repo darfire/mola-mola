@@ -6,6 +6,8 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::fmt;
+use std::marker::PhantomData;
 use std::ops::{Deref, Range};
 
 use crate::connection::{Connection, Link, Stream};
@@ -722,18 +724,176 @@ pub trait EventType: Copy + sealed::Sealed + 'static {
     fn register<S>(self, callback: Callback<S, Self>, callbacks: &mut Callbacks<S>);
 }
 
+/// Something that stands for a kind of event, for [`Tap::on`](crate::Tap::on) and
+/// [nodes](crate::Node::on): the event itself, or a typed constant of it, such as
+/// `tls::CLIENT_HELLO`.
+pub trait IntoEvent: Copy + 'static {
+    /// The event.
+    type Event: EventType;
+
+    /// The event.
+    fn into_event(self) -> Self::Event;
+}
+
+/// What the events of nodes of no [protocol type](crate::Protocol) are of: of nodes made
+/// from a [`ProtocolId`], whose events are checked when the engine is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Untyped {}
+
+/// An event that a [node](crate::Node) of a protocol of kind `K` can wait for: one of
+/// that protocol's, or of its connections if it is [`Stateful`].
+pub trait EventOf<K>: IntoEvent {}
+
+/// A [protocol](crate::Protocol) whose layers carry connections, such as TCP: its nodes
+/// can wait for [`CONNECTION_START`], [`CONNECTION_PACKET`] and [`CONNECTION_END`].
+pub trait Stateful: crate::Protocol {}
+
+/// An event that a protocol declares, of the protocol of kind `K`, such as
+/// `tls::CLIENT_HELLO`: only nodes of that kind can wait for it. Its [`EventId`] is what
+/// dissectors report and callbacks see.
+pub struct Event<K> {
+    id: EventId,
+    kind: PhantomData<fn() -> K>,
+}
+
+impl<K> Event<K> {
+    /// Declares an event. Two are equal if their protocols and names are.
+    pub const fn new(protocol: ProtocolId, name: &'static str) -> Self {
+        Self {
+            id: EventId::new(protocol, name),
+            kind: PhantomData,
+        }
+    }
+
+    /// Which event it is.
+    pub const fn id(self) -> EventId {
+        self.id
+    }
+
+    /// The event's name, without its protocol.
+    pub const fn name(self) -> &'static str {
+        self.id.name()
+    }
+
+    /// The protocol that declares it.
+    pub const fn protocol(self) -> ProtocolId {
+        self.id.protocol()
+    }
+}
+
+impl<K> Clone for Event<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K> Copy for Event<K> {}
+
+impl<K> fmt::Debug for Event<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.id, f)
+    }
+}
+
+/// Formats as `protocol.event`.
+impl<K> fmt::Display for Event<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.id, f)
+    }
+}
+
+impl<K> PartialEq for Event<K> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<K> Eq for Event<K> {}
+
+impl<K> PartialEq<EventId> for Event<K> {
+    fn eq(&self, other: &EventId) -> bool {
+        self.id == *other
+    }
+}
+
+impl<K> PartialEq<Event<K>> for EventId {
+    fn eq(&self, other: &Event<K>) -> bool {
+        *self == other.id
+    }
+}
+
+impl<K> From<Event<K>> for EventId {
+    fn from(event: Event<K>) -> Self {
+        event.id
+    }
+}
+
+impl<K: 'static> IntoEvent for Event<K> {
+    type Event = EventId;
+
+    fn into_event(self) -> EventId {
+        self.id
+    }
+}
+
+impl<K: crate::Protocol> EventOf<K> for Event<K> {}
+
+impl IntoEvent for EventId {
+    type Event = Self;
+
+    fn into_event(self) -> Self {
+        self
+    }
+}
+
 macro_rules! of_protocol {
     ($($(#[$doc:meta])* $type:ident => $data:ty, $list:ident;)*) => {$(
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        pub struct $type(ProtocolId);
+        ///
+        /// Of the protocol of kind `K`, whose nodes alone can wait for it, or of any node
+        /// of the protocol, as [`new`](Self::new) makes it.
+        pub struct $type<K = Untyped>(ProtocolId, PhantomData<fn() -> K>);
 
         impl $type {
-            /// The event for this protocol.
+            /// The event for this protocol, for any node of it.
             pub const fn new(protocol: ProtocolId) -> Self {
-                Self(protocol)
+                Self(protocol, PhantomData)
             }
         }
+
+        impl<K> $type<K> {
+            /// The event for this protocol, of kind `K`, for its nodes alone.
+            pub const fn of(protocol: ProtocolId) -> Self {
+                Self(protocol, PhantomData)
+            }
+
+            /// The protocol.
+            pub const fn protocol(self) -> ProtocolId {
+                self.0
+            }
+        }
+
+        impl<K> Clone for $type<K> {
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+
+        impl<K> Copy for $type<K> {}
+
+        impl<K> fmt::Debug for $type<K> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_tuple(stringify!($type)).field(&self.0).finish()
+            }
+        }
+
+        impl<K> PartialEq for $type<K> {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+
+        impl<K> Eq for $type<K> {}
 
         impl sealed::Sealed for $type {}
 
@@ -744,6 +904,16 @@ macro_rules! of_protocol {
                 callbacks.$list.push((self.0, callback));
             }
         }
+
+        impl<K: 'static> IntoEvent for $type<K> {
+            type Event = $type;
+
+            fn into_event(self) -> $type {
+                $type::new(self.0)
+            }
+        }
+
+        impl<K: crate::Protocol> EventOf<K> for $type<K> {}
     )*};
 }
 
@@ -817,6 +987,14 @@ pub mod global {
 
             impl EngineEvent for $type {}
 
+            impl IntoEvent for $type {
+                type Event = Self;
+
+                fn into_event(self) -> Self {
+                    self
+                }
+            }
+
             impl EventType for $type {
                 type Data<'a> = $data;
 
@@ -867,6 +1045,10 @@ pub mod global {
         PANICKED = OnPanicked => Notice<'a, Panicked>, panicked;
     }
 }
+
+impl<K: Stateful> EventOf<K> for global::OnConnectionStart {}
+impl<K: Stateful> EventOf<K> for global::OnConnectionPacket {}
+impl<K: Stateful> EventOf<K> for global::OnConnectionEnd {}
 
 pub use global::{
     CONNECTION_END, CONNECTION_PACKET, CONNECTION_START, DISCARDED, PACKET, PANICKED,

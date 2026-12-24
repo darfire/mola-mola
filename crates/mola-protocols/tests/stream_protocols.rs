@@ -28,6 +28,8 @@ struct Notes;
 struct Reader;
 
 impl Protocol for Notes {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }

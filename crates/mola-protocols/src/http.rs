@@ -19,6 +19,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
+use mola_core::Event;
 use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Layer, Probe, ProtocolId, Resync,
     StreamContext, StreamDissector, StreamProtocol, Value, decode, fields,
@@ -30,23 +31,23 @@ pub const HTTP: ProtocolId = ProtocolId::new("http");
 
 /// A client asks for something. The event's bytes are the head of the message, up to
 /// and including the empty line.
-pub const REQUEST: EventId = EventId::new(HTTP, "request");
+pub const REQUEST: Event<Http> = Event::new(HTTP, "request");
 /// A server answers. The event's bytes are as for [`REQUEST`]. Includes interim
 /// responses, with a [status](STATUS) below 200, which another one follows.
-pub const RESPONSE: EventId = EventId::new(HTTP, "response");
+pub const RESPONSE: Event<Http> = Event::new(HTTP, "response");
 /// The next piece of a message's body, as the event's bytes. It belongs to the last
 /// message from the same side. Has no fields.
-pub const BODY: EventId = EventId::new(HTTP, "body");
+pub const BODY: Event<Http> = Event::new(HTTP, "body");
 /// A message is complete, with its body. The event's bytes are the headers that can
 /// follow a chunked body, if any. Does not happen if the end of the message was not
 /// seen, such as after a connection was reset.
-pub const END: EventId = EventId::new(HTTP, "end");
+pub const END: Event<Http> = Event::new(HTTP, "end");
 /// A message does not say clearly where it ends: with more than one length, with a
 /// length and a chunked encoding, or with a length that is no number. Programs that
 /// disagree about it can be made to see different messages, known as request
 /// smuggling. Comes after its [`REQUEST`] or [`RESPONSE`], with the same bytes and
 /// fields.
-pub const UNCLEAR_LENGTH: EventId = EventId::new(HTTP, "unclear_length");
+pub const UNCLEAR_LENGTH: Event<Http> = Event::new(HTTP, "unclear_length");
 /// A proxy agreed to a `CONNECT` request, so from now on the connection carries
 /// whatever both sides like, most often TLS. The event's bytes and fields are those of
 /// the request, whose [`TARGET`] says where the tunnel leads. They are empty if there
@@ -75,23 +76,23 @@ pub const UNCLEAR_LENGTH: EventId = EventId::new(HTTP, "unclear_length");
 ///         names.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
 ///     });
 /// ```
-pub const TUNNEL: EventId = EventId::new(HTTP, "tunnel");
+pub const TUNNEL: Event<Http> = Event::new(HTTP, "tunnel");
 /// A server agreed to go on with another protocol in this connection, which the client
 /// asked for with an `Upgrade` header. The event's bytes and fields are those of the
 /// request. They are empty if there was no room to keep them.
 ///
 /// As with [`TUNNEL`], what follows is left alone unless a callback asks for it. See
 /// [`websocket`](crate::websocket) for an example.
-pub const UPGRADE: EventId = EventId::new(HTTP, "upgrade");
+pub const UPGRADE: Event<Http> = Event::new(HTTP, "upgrade");
 
 const EVENTS: &[EventId] = &[
-    REQUEST,
-    RESPONSE,
-    BODY,
-    END,
-    UNCLEAR_LENGTH,
-    TUNNEL,
-    UPGRADE,
+    REQUEST.id(),
+    RESPONSE.id(),
+    BODY.id(),
+    END.id(),
+    UNCLEAR_LENGTH.id(),
+    TUNNEL.id(),
+    UPGRADE.id(),
 ];
 
 fields! {
@@ -130,7 +131,11 @@ fn message_fields_of(protocol: ProtocolId) -> Option<&'static [FieldId; 6]> {
 type Version = (ProtocolId, [EventId; 4], &'static [FieldId; 6]);
 
 const VERSIONS: &[Version] = &[
-    (HTTP, [REQUEST, RESPONSE, BODY, END], &MESSAGE_FIELDS),
+    (
+        HTTP,
+        [REQUEST.id(), RESPONSE.id(), BODY.id(), END.id()],
+        &MESSAGE_FIELDS,
+    ),
     (
         crate::http2::HTTP2,
         crate::http2::MESSAGE_EVENTS,
@@ -159,7 +164,8 @@ const VERSIONS: &[Version] = &[
 ///     });
 /// }
 /// ```
-pub fn every_version(event: EventId) -> Vec<EventId> {
+pub fn every_version(event: impl Into<EventId>) -> Vec<EventId> {
+    let event = event.into();
     let mut events = VERSIONS.iter().map(|(_, events, _)| events);
     match events.find_map(|events| events.iter().position(|e| *e == event)) {
         Some(at) => VERSIONS.iter().map(|(_, events, _)| events[at]).collect(),
@@ -279,6 +285,8 @@ impl Http {
 }
 
 impl Protocol for Http {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }
@@ -298,20 +306,20 @@ impl StreamProtocol for Http {
     }
 
     fn opening_events(&self) -> &'static [EventId] {
-        &[TUNNEL, UPGRADE]
+        mola_core::events![TUNNEL, UPGRADE]
     }
 
     fn follows(&self) -> &'static [EventId] {
         match (self.connect, self.upgrade) {
-            (true, true) => &[TUNNEL, UPGRADE],
-            (true, false) => &[TUNNEL],
-            (false, true) => &[UPGRADE],
+            (true, true) => mola_core::events![TUNNEL, UPGRADE],
+            (true, false) => mola_core::events![TUNNEL],
+            (false, true) => mola_core::events![UPGRADE],
             (false, false) => &[],
         }
     }
 
     fn raw_openings(&self) -> &'static [EventId] {
-        &[TUNNEL]
+        mola_core::events![TUNNEL]
     }
 
     /// WebSocket, for an upgrade to it.

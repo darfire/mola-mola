@@ -403,8 +403,8 @@ impl Decryption {
 
 fn event_of(kind: u8) -> Option<EventId> {
     match kind {
-        ENCRYPTED_EXTENSIONS_MESSAGE => Some(ENCRYPTED_EXTENSIONS),
-        CERTIFICATES => Some(CERTIFICATE),
+        ENCRYPTED_EXTENSIONS_MESSAGE => Some(ENCRYPTED_EXTENSIONS.id()),
+        CERTIFICATES => Some(CERTIFICATE.id()),
         _ => None,
     }
 }

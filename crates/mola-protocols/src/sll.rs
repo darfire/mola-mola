@@ -15,7 +15,7 @@ use crate::{be16, names};
 pub const SLL: ProtocolId = ProtocolId::new("sll");
 
 /// Happens for each layer of this protocol.
-pub const LAYER: OnLayer = OnLayer::new(SLL);
+pub const LAYER: OnLayer<Sll> = OnLayer::of(SLL);
 
 fields! {
     /// Every field of a Linux cooked header.
@@ -41,7 +41,7 @@ pub mod v2 {
     pub const SLL2: ProtocolId = ProtocolId::new("sll2");
 
     /// Happens for each layer of this protocol.
-    pub const LAYER: OnLayer = OnLayer::new(SLL2);
+    pub const LAYER: OnLayer<Sll2> = OnLayer::of(SLL2);
 
     fields! {
         /// Every field of the second version.
@@ -73,6 +73,8 @@ pub mod v2 {
     }
 
     impl mola_core::Protocol for Sll2 {
+        type Kind = Self;
+
         fn dissector(self) -> mola_core::Dissector {
             mola_core::Dissector::packet(self)
         }
@@ -131,6 +133,8 @@ impl Sll {
 }
 
 impl Protocol for Sll {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::packet(self)
     }

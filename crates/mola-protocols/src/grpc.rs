@@ -32,6 +32,7 @@
 
 use std::sync::Arc;
 
+use mola_core::Event;
 use mola_core::{
     Direction, DissectError, EventId, FieldId, Layer, ProtocolId, StreamContext, StreamDissector,
     StreamProtocol, decode, fields,
@@ -45,13 +46,13 @@ use crate::messages::Message;
 pub const GRPC: ProtocolId = ProtocolId::new("grpc");
 
 /// A complete message. The event's bytes are the message itself.
-pub const MESSAGE: EventId = EventId::new(GRPC, "message");
+pub const MESSAGE: Event<Grpc> = Event::new(GRPC, "message");
 /// A complete message that is compressed, in the way that the header `grpc-encoding`
 /// says. The event's bytes are as they were sent.
-pub const COMPRESSED: EventId = EventId::new(GRPC, "compressed");
+pub const COMPRESSED: Event<Grpc> = Event::new(GRPC, "compressed");
 /// A message that is too long to [keep](mola_core::ConnectionLimits::stream_buffer). The
 /// event's bytes are its beginning. The rest is left out.
-pub const TOO_LONG: EventId = EventId::new(GRPC, "too_long");
+pub const TOO_LONG: Event<Grpc> = Event::new(GRPC, "too_long");
 
 fields! {
     /// Every field of gRPC.
@@ -77,6 +78,8 @@ impl Grpc {
 }
 
 impl Protocol for Grpc {
+    type Kind = Self;
+
     fn dissector(self) -> Dissector {
         Dissector::stream(self)
     }
@@ -92,7 +95,7 @@ impl StreamProtocol for Grpc {
     }
 
     fn events(&self) -> &'static [EventId] {
-        &[MESSAGE, COMPRESSED, TOO_LONG]
+        mola_core::events![MESSAGE, COMPRESSED, TOO_LONG]
     }
 
     // There is no probing: the five bytes before a message look like anything.
@@ -143,8 +146,8 @@ impl StreamDissector for Conversation {
                     return Ok(0);
                 };
                 let event = match compressed {
-                    0 => MESSAGE,
-                    1 => COMPRESSED,
+                    0 => MESSAGE.id(),
+                    1 => COMPRESSED.id(),
                     _ => return Err(DissectError::Invalid("not the start of a message")),
                 };
                 let len = u32::from_be_bytes([a, b, c, d]) as usize;
@@ -162,7 +165,7 @@ impl StreamDissector for Conversation {
         };
         let len = left.min(data.len() - start);
         let end = start + len;
-        message.add(&data[start..end], start..end, TOO_LONG, context);
+        message.add(&data[start..end], start..end, TOO_LONG.id(), context);
         match left == len {
             true => message.end(event, context),
             false => *side = Some((message, left - len, event)),

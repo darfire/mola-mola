@@ -109,11 +109,11 @@ fn graph<C>(g: &GraphBuilder<C>) {
 fn builder() -> Pair<Vec<String>> {
     let mut builder = pair(registry(), Vec::new()).graph(graph);
     for id in [
-        ipv4::BAD_CHECKSUM,
-        tcp::BAD_CHECKSUM,
-        udp::BAD_CHECKSUM,
-        icmp::BAD_CHECKSUM,
-        icmpv6::BAD_CHECKSUM,
+        ipv4::BAD_CHECKSUM.id(),
+        tcp::BAD_CHECKSUM.id(),
+        udp::BAD_CHECKSUM.id(),
+        icmp::BAD_CHECKSUM.id(),
+        icmpv6::BAD_CHECKSUM.id(),
     ] {
         builder = builder.on(id, |log: &mut Vec<String>, event| {
             assert_eq!(event.bytes.len(), 2);

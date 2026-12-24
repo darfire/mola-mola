@@ -75,12 +75,23 @@ impl Needs {
     fn new(has_keys: bool, context: &StreamContext<'_>) -> Self {
         let any = |events: &[EventId]| events.iter().any(|event| context.wants(*event));
         let streams = context.wants_opened(STREAM_START)
-            || any(&[STREAM_END, STREAM_LOST, RESET, STOP_SENDING, CLOSE]);
+            || any(&[
+                STREAM_END.id(),
+                STREAM_LOST.id(),
+                RESET.id(),
+                STOP_SENDING.id(),
+                CLOSE.id(),
+            ]);
         let inside = context.wants(DECRYPTED);
         // What is inside is known from the handshake.
-        let handshake = any(&[CERTIFICATE, ENCRYPTED_EXTENSIONS, KEYS_MISSING, CLOSE]);
+        let handshake = any(&[
+            CERTIFICATE.id(),
+            ENCRYPTED_EXTENSIONS.id(),
+            KEYS_MISSING.id(),
+            CLOSE.id(),
+        ]);
         Self {
-            hellos: any(&[CLIENT_HELLO, SERVER_HELLO, CLOSE]),
+            hellos: any(&[CLIENT_HELLO.id(), SERVER_HELLO.id(), CLOSE.id()]),
             handshake: has_keys && (handshake || inside),
             data: has_keys && (streams || inside),
             together: !streams,
