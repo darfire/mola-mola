@@ -100,8 +100,12 @@ fn new() -> Pair<Log> {
     pair(registry, Default::default())
 }
 
+/// Veiled connections, whose insides nobody asks for.
 fn everything() -> Pair<Log> {
     new()
+        .graph(|g| {
+            g.start(ipv4::Ipv4).then(tcp::Tcp).then(veil::Veil);
+        })
         .on(OPENED, log)
         .on(http::REQUEST, log)
         .on(http::RESPONSE, log)

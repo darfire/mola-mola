@@ -339,6 +339,9 @@ fn timeouts_happen_on_a_quiet_link() {
         let mut source = Source::new(&frames, 1);
         source.quiet = 2;
         let run = pair(mola_protocols::registry(), Default::default())
+            .graph(|g| {
+                g.start(ethernet::Ethernet).then(ipv4::Ipv4).then(udp::Udp);
+            })
             .connection_limits(ConnectionLimits {
                 idle: Some(Duration::from_millis(500)),
                 ..ConnectionLimits::default()

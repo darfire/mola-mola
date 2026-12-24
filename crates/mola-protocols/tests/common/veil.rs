@@ -23,6 +23,12 @@ pub struct Veil;
 
 struct Reader;
 
+impl Protocol for Veil {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
+}
+
 impl StreamProtocol for Veil {
     fn protocol(&self) -> ProtocolId {
         VEIL

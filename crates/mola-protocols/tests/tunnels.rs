@@ -77,8 +77,16 @@ fn run(builder: Pair<Log>, port: u16, parts: &[Part<'_>], size: usize) -> (Log, 
     (mola.finish(), stats)
 }
 
+/// HTTP, which may open tunnels, or TLS, over TCP; nothing after them.
+fn plain(g: &GraphBuilder<Log>) {
+    let tcp = g.start(ipv4::Ipv4).then(tcp::Tcp);
+    tcp.branch().then(http::Http::new().follow_connect());
+    tcp.branch().then(tls::Tls::new());
+}
+
 fn everything() -> Pair<Log> {
     pair(registry(), Default::default())
+        .graph(plain)
         .on(http::REQUEST, log)
         .on(http::RESPONSE, log)
         .on(http::TUNNEL, log)
@@ -134,7 +142,9 @@ fn a_guess_finds_what_is_inside() {
 fn nothing_is_read_unless_asked() {
     let parts = [Client(CONNECT), Server(YES), Client(HELLO), Server(ANSWER)];
     assert_eq!(run(everything(), 80, &parts, 1400).0, OPENED);
-    let builder = pair(registry(), Default::default()).on(tls::RECORD, log);
+    let builder = pair(registry(), Default::default())
+        .graph(plain)
+        .on(tls::RECORD, log);
     assert!(run(builder, 80, &parts, 1400).0.is_empty());
 }
 
