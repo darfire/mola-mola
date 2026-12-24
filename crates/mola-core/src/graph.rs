@@ -356,6 +356,19 @@ impl Graph {
         self.nodes.iter().filter_map(|node| node.label)
     }
 
+    /// The protocols of the nodes that can come right after this one.
+    pub(crate) fn protocols_after(&self, node: u8) -> impl Iterator<Item = ProtocolId> + '_ {
+        let after = self.after.get(usize::from(node)).copied().unwrap_or(0);
+        bits(after & !(DONE | DONE_ENDED)).map(|at| self.nodes[at].protocol)
+    }
+
+    /// The protocols of nodes that others come after.
+    pub(crate) fn going_on(&self) -> impl Iterator<Item = ProtocolId> + '_ {
+        let nodes = self.after.iter().zip(&self.nodes);
+        let going_on = nodes.filter(|(after, _)| **after & !(DONE | DONE_ENDED) != 0);
+        going_on.map(|(_, node)| node.protocol)
+    }
+
     /// The protocol of a node.
     pub(crate) fn protocol_of(&self, node: u8) -> Option<ProtocolId> {
         self.nodes.get(usize::from(node)).map(|node| node.protocol)

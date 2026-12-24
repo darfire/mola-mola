@@ -479,3 +479,51 @@ fn anything_goes_in() {
         assert_eq!(stats.connections.buffered_bytes, 0);
     }
 }
+
+/// Logs requests on the outer HTTP node and, if `inner`, on one after it, which reads what
+/// goes through tunnels.
+fn tunnel_graph(inner: bool) -> Builder<Log> {
+    let note = |what: &'static str| {
+        move |log: &mut Log, request: &mut Notice<'_, ProtocolEvent<'_>>| {
+            let target = request.value(http::TARGET).unwrap();
+            log.push(format!("{what} {target}"));
+        }
+    };
+    Mola::new(registry()).graph(move |g| {
+        let outer = g
+            .start(mola_protocols::ipv4::IPV4)
+            .then(mola_protocols::tcp::TCP)
+            .then(http::HTTP)
+            .on(http::REQUEST, note("outer"));
+        if inner {
+            outer.then(http::HTTP).on(http::REQUEST, note("inner"));
+        }
+    })
+}
+
+#[test]
+fn tunnels_are_read_as_the_graph_goes_on() {
+    let connect = Client(b"CONNECT example.org:443 HTTP/1.1\r\n\r\n");
+    let inside = Client(b"GET /inside HTTP/1.1\r\n\r\n");
+    let accepted = [connect, Server(b"HTTP/1.1 200 OK\r\n\r\n"), inside];
+    let found = |graph, parts: &[Part<'_>]| run_with(graph, &conversation(80, parts, 1400)).0;
+    assert_eq!(
+        found(tunnel_graph(true), &accepted),
+        ["outer example.org:443", "inner /inside"]
+    );
+    // Nothing after HTTP: the tunnel is not read.
+    assert_eq!(
+        found(tunnel_graph(false), &accepted),
+        ["outer example.org:443"]
+    );
+    // Nor is there one if the proxy refuses.
+    let refused = [
+        connect,
+        Server(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"),
+        inside,
+    ];
+    assert_eq!(
+        found(tunnel_graph(true), &refused),
+        ["outer example.org:443", "outer /inside"]
+    );
+}

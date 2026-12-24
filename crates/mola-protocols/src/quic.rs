@@ -479,6 +479,11 @@ impl StreamProtocol for Quic {
         true
     }
 
+    #[cfg(feature = "decrypt")]
+    fn opening_events(&self) -> &'static [EventId] {
+        &[DECRYPTED]
+    }
+
     fn form(&self) -> Form {
         Form::Datagrams
     }

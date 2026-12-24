@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use mola_core::*;
-use mola_protocols::{http, http2, registry, tcp};
+use mola_protocols::{http, http2, ipv4, registry, tcp};
 
 mod common;
 
@@ -1177,4 +1177,91 @@ fn tunnels_acting(
         }
         log.push(target);
     })
+}
+
+/// A CONNECT in stream 1, answered with `status`, then a request through it, and a GET in
+/// stream 3.
+fn tunnel_answered(status: &str) -> Vec<Part> {
+    let connect = fields(&[(":method", "CONNECT"), (":authority", "b.example:80")]);
+    let mut parts = opening().to_vec();
+    parts.push(client(&[
+        frame(HEADERS, END_HEADERS, 1, &connect),
+        frame(HEADERS, LAST, 3, &get("/not-a-tunnel")),
+    ]));
+    let answer = fields(&[(":status", status)]);
+    parts.push(server(&[frame(HEADERS, END_HEADERS, 1, &answer)]));
+    parts.push(client(&[frame(
+        DATA,
+        0,
+        1,
+        b"GET /inside HTTP/1.1\r\n\r\n",
+    )]));
+    parts
+}
+
+/// Logs requests of HTTP/2 and, if `inner`, of HTTP/1.1 after it, in its tunnels.
+fn tunnel_graph(g: &GraphBuilder<Log>, inner: bool) {
+    let h2 = g.start(ipv4::IPV4).then(tcp::TCP).then(http2::HTTP2).on(
+        http2::REQUEST,
+        |log: &mut Log, request| {
+            log.push(format!("h2 {}", request.value(http2::TARGET).unwrap()));
+        },
+    );
+    if inner {
+        h2.then(http::HTTP)
+            .on(http::REQUEST, |log: &mut Log, request| {
+                log.push(format!("inner {}", request.value(http::TARGET).unwrap()));
+            });
+    }
+}
+
+#[test]
+fn tunnels_are_read_as_the_graph_goes_on() {
+    let graph = |inner| move || Mola::new(registry()).graph(move |g| tunnel_graph(g, inner));
+    let found = run(graph(true), &tunnel_answered("200"));
+    assert_eq!(
+        found,
+        ["h2 b.example:80", "h2 /not-a-tunnel", "inner /inside"]
+    );
+    // Nothing after HTTP/2: what goes through is not read.
+    let found = run(graph(false), &tunnel_answered("200"));
+    assert_eq!(found, ["h2 b.example:80", "h2 /not-a-tunnel"]);
+    // Nor is there a tunnel if the proxy refuses.
+    let found = run(graph(true), &tunnel_answered("403"));
+    assert_eq!(found, ["h2 b.example:80", "h2 /not-a-tunnel"]);
+}
+
+#[test]
+fn a_tunnel_that_one_tap_reads_others_see() {
+    let builder = || {
+        let reads = Tap::new(Log::new()).graph(|g| tunnel_graph(g, true));
+        let (builder, _) = Mola::new(registry())
+            .graph(|g| tunnel_graph(g, false))
+            // Not on a node: wherever HTTP/1.1 is read.
+            .on(http::REQUEST, |log: &mut Log, request| {
+                log.push(format!("any {}", request.value(http::TARGET).unwrap()));
+            })
+            .tap(reads);
+        builder
+    };
+    let found = run(builder, &tunnel_answered("200"));
+    assert_eq!(
+        found,
+        ["h2 b.example:80", "h2 /not-a-tunnel", "any /inside"]
+    );
+}
+
+#[test]
+fn callbacks_choose_before_the_graph() {
+    // A callback that leaves the tunnel alone wins over the graph.
+    let builder = || {
+        Mola::new(registry())
+            .graph(|g| tunnel_graph(g, true))
+            .on(http2::TUNNEL, |_, tunnel| {
+                assert_eq!(tunnel.value(http2::TARGET), Some("b.example:80".into()));
+                tunnel.read_as(tcp::TCP);
+            })
+    };
+    let found = run(builder, &tunnel_answered("200"));
+    assert_eq!(found, ["h2 b.example:80", "h2 /not-a-tunnel"]);
 }

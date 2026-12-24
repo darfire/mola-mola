@@ -575,6 +575,10 @@ pub enum ReadAs {
     Guess,
     /// As this protocol.
     Protocol(ProtocolId),
+    /// As the one that its first bytes look like, of these of the registry's stream
+    /// protocols, a bit each by their place: what a graph has after the layer.
+    #[doc(hidden)]
+    Among(u64),
 }
 
 impl From<ProtocolId> for ReadAs {
@@ -666,6 +670,14 @@ pub trait StreamProtocol: Send + Sync {
     /// none of its events is registered.
     fn has_inner(&self) -> bool {
         false
+    }
+
+    /// The events whose callbacks say how to read what follows: a proxy's tunnel, an
+    /// upgrade, or what was decrypted. Where a [graph](crate::GraphBuilder) has nodes
+    /// after one of this protocol, the engine wants these, and if no callback chose,
+    /// reads what follows as those nodes.
+    fn opening_events(&self) -> &'static [EventId] {
+        &[]
     }
 
     /// Creates the state for one connection.

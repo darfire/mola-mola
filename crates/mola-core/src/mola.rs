@@ -33,9 +33,9 @@ use crate::{
     BuildError, Capture, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction,
     Discard, DissectError, DistributionKey, EventId, EventType, FieldId, Fragment, Graph, Keys,
     Layer, LayerContext, Next, Notice, Origin, Packet, PacketBlock, Parallel, Piece, ProbeContext,
-    ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal, Stats,
-    StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Tap,
-    TapHandle, Timestamp, Undissected, UndissectedReason, Value,
+    ProtocolId, ReadAs, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal,
+    Stats, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
+    StreamRetransmission, Tap, TapHandle, Timestamp, Undissected, UndissectedReason, Value,
 };
 
 /// What the state accessors say when a tap's state is gone.
@@ -95,6 +95,10 @@ pub(crate) struct Setup<S> {
     zones: Zones,
     /// The graphs of graph taps, to tell which nodes take which layers.
     nodes: Vec<Graph>,
+    /// The events that open what follows a layer that nodes follow.
+    openers: Vec<EventId>,
+    /// The stream protocols of the registry, in its order.
+    stream_ids: Vec<ProtocolId>,
 }
 
 /// Says where the callbacks on graphs wait: which of `graphs` is theirs, by owner, and
@@ -439,9 +443,35 @@ impl<S> Builder<S> {
         }
         let (streams, inner) = streams_of(&self.registry, &callbacks)?;
         let unrecognized = !callbacks.stream_unrecognized.is_empty();
+        let owners = std::iter::once((None, self.graph));
+        let owners = owners.chain(
+            self.tap_graphs
+                .into_iter()
+                .enumerate()
+                .map(|(i, g)| (Some(i), g)),
+        );
+        let mut nodes = Vec::new();
+        let mut index_of = Vec::new();
+        for (owner, graph) in owners {
+            if let Some(graph) = graph {
+                crate::plan::check(&graph, &self.registry)?;
+                index_of.push((owner, nodes.len()));
+                nodes.push(graph);
+            }
+        }
+        // Where nodes follow one, what opens what follows is wanted.
+        let mut openers: Vec<EventId> = Vec::new();
+        for protocol in nodes.iter().flat_map(Graph::going_on) {
+            let streams = self.registry.streams().iter();
+            let streams = streams.filter(|stream| stream.protocol() == protocol);
+            openers.extend(streams.flat_map(|stream| stream.opening_events()));
+        }
+        openers.dedup();
+        let events = callbacks.protocol.iter().map(|(id, _)| *id);
+        let events: Vec<_> = events.chain(openers.iter().copied()).collect();
         let needs = Needs {
             layers: callbacks.layer.iter().map(|(p, _)| *p).collect(),
-            events: callbacks.protocol.iter().map(|(id, _)| *id).collect(),
+            events,
             connections: !callbacks.connection_start.is_empty()
                 || !callbacks.connection_packet.is_empty()
                 || !callbacks.connection_end.is_empty(),
@@ -487,22 +517,6 @@ impl<S> Builder<S> {
             crate::plan::check(graph, &self.registry)?;
             if let Some(label) = labels.iter().find(|label| !graph.has_label(label)) {
                 return Err(BuildError::NoSuchLabel(label));
-            }
-        }
-        let owners = std::iter::once((None, self.graph));
-        let owners = owners.chain(
-            self.tap_graphs
-                .into_iter()
-                .enumerate()
-                .map(|(i, g)| (Some(i), g)),
-        );
-        let mut nodes = Vec::new();
-        let mut index_of = Vec::new();
-        for (owner, graph) in owners {
-            if let Some(graph) = graph {
-                crate::plan::check(&graph, &self.registry)?;
-                index_of.push((owner, nodes.len()));
-                nodes.push(graph);
             }
         }
         place_callbacks(&mut callbacks, (&nodes, &index_of), &self.registry)?;
@@ -557,6 +571,12 @@ impl<S> Builder<S> {
                 events,
             }
         });
+        let stream_ids = self
+            .registry
+            .streams()
+            .iter()
+            .map(|s| s.protocol())
+            .collect();
         Ok(Setup {
             stream_protocols: Protocols::new(
                 stream_protocols.collect(),
@@ -574,6 +594,8 @@ impl<S> Builder<S> {
             memory: self.memory,
             zones,
             nodes,
+            openers,
+            stream_ids,
             initial: self.taps,
             filters,
         })
@@ -2665,6 +2687,8 @@ impl std::fmt::Debug for Nodes<'_> {
 #[derive(Clone, Copy)]
 struct NodesOf<'a> {
     graphs: &'a [Graph],
+    openers: &'a [EventId],
+    stream_ids: &'a [ProtocolId],
     /// How far they went in the packet at hand, if a packet of the event's own caused it,
     /// and the tag of the event's own layer, or of its connection's.
     matching: Option<(&'a Matching, usize)>,
@@ -2675,7 +2699,12 @@ impl<'a> Nodes<'a> {
 
     fn of<S>(setup: &'a Setup<S>, matching: Option<(&'a Matching, usize)>) -> Self {
         let graphs = &setup.nodes[..];
-        Self((!graphs.is_empty()).then_some(NodesOf { graphs, matching }))
+        Self((!graphs.is_empty()).then_some(NodesOf {
+            graphs,
+            openers: &setup.openers,
+            stream_ids: &setup.stream_ids,
+            matching,
+        }))
     }
 
     /// The same, for events that no packet of theirs caused.
@@ -2684,6 +2713,41 @@ impl<'a> Nodes<'a> {
             matching: None,
             ..of
         }))
+    }
+
+    /// How to read what an event opens, as the nodes that come after the one that took the
+    /// event's layer say: `None` if the event opens nothing, or nothing comes after.
+    fn read_after(
+        &self,
+        event: EventId,
+        path: StreamStack<'_>,
+        remembered: Option<&[(u8, u64)]>,
+    ) -> Option<ReadAs> {
+        let of = self.0?;
+        if !of.openers.contains(&event) {
+            return None;
+        }
+        let mut among = 0u64;
+        let mut ids = Vec::new();
+        for (graph, nodes) in of.graphs.iter().enumerate() {
+            let Some(node) = self.taken(graph, path, remembered) else {
+                continue;
+            };
+            for protocol in nodes.protocols_after(node) {
+                let streams = of.stream_ids.iter().enumerate().take(64);
+                for (at, _) in streams.filter(|(_, id)| **id == protocol) {
+                    among |= 1 << at;
+                    if !ids.contains(&protocol) {
+                        ids.push(protocol);
+                    }
+                }
+            }
+        }
+        match ids[..] {
+            [] => None,
+            [protocol] => Some(ReadAs::Protocol(protocol)),
+            _ => Some(ReadAs::Among(among)),
+        }
     }
 
     /// For each graph, the node that took the connection's layer and where the graph was
@@ -2716,8 +2780,16 @@ impl<'a> Nodes<'a> {
             return matching.taken(graph, tag);
         };
         let remembered = remembered.and_then(|all| all.get(graph).copied());
-        // Numbered streams are no layer of their own for nodes.
-        let mut inside = entries.filter(|entry| entry.stream.is_none()).peekable();
+        // A numbered stream is its protocol's layer: `http2[1]`, or `http2 > http2[1]`.
+        let mut before: Option<StackEntry> = Some(connection);
+        let entries = entries.filter(move |entry| {
+            let same = before.is_some_and(|b| {
+                b.protocol == entry.protocol && b.stream.is_none() && entry.stream.is_some()
+            });
+            before = Some(*entry);
+            !same
+        });
+        let mut inside = entries.peekable();
         if inside.peek().is_none() {
             return match (of.matching, remembered) {
                 (Some((matching, tag)), _) => matching.taken(graph, tag),
@@ -3108,6 +3180,13 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                         nodes: at.nodes,
                     },
                 );
+            }
+            // Unless a callback chose, the graphs say how to read what it opens.
+            if choice.get().is_none() {
+                let remembered = of.facts.nodes.as_deref();
+                if let Some(read) = at.nodes.read_after(event, path, remembered) {
+                    choice.set(Some(read));
+                }
             }
         }
         Out::Stream(of, StreamOut::End { direction, offset }) => {

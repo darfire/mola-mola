@@ -251,14 +251,18 @@ enum How {
     Known(u32),
     /// By what it looks like, as the application asked.
     Guess,
+    /// The same, among these, a bit each by their place in the list.
+    Among(u64),
     /// The application asked for one that is not in the list.
     Missing,
 }
 
 impl How {
     fn asked(protocols: &Protocols, choice: ReadAs, form: Form) -> Self {
-        let ReadAs::Protocol(id) = choice else {
-            return Self::Guess;
+        let id = match choice {
+            ReadAs::Protocol(id) => id,
+            ReadAs::Guess => return Self::Guess,
+            ReadAs::Among(among) => return Self::Among(among),
         };
         match protocols
             .list
@@ -553,13 +557,18 @@ impl StreamContext<'_> {
         }
         let mut how = How::asked(self.protocols, choice, Form::MultiStream);
         let mut ready = self.opened(event, how);
-        if matches!(how, How::Guess) {
+        if let How::Guess | How::Among(_) = how {
             // The first that thinks so. There is no telling by the first bytes, as any stream
             // can be first.
+            let among = match how {
+                How::Among(among) => among,
+                _ => u64::MAX,
+            };
             how = How::Missing;
             for (index, wanted) in self.protocols.list.iter().enumerate() {
                 let known = How::Known(index as u32);
-                if wanted.protocol.form() == Form::MultiStream && ready.is_none() {
+                let may = among == u64::MAX || index < 64 && among & 1 << index != 0;
+                if may && wanted.protocol.form() == Form::MultiStream && ready.is_none() {
                     ready = self.opened(event, known);
                     how = if ready.is_some() { known } else { how };
                 }
@@ -1141,11 +1150,18 @@ fn is_short(chosen: Option<(Probe, usize)>) -> bool {
 
 /// Chooses a stream's protocol by its first bytes. `None` if none fits.
 fn choose(protocols: &Protocols, start: &Start, bytes: &[u8]) -> Option<(Probe, usize)> {
-    let all = matches!(start.how, How::Guess);
+    let all = matches!(start.how, How::Guess | How::Among(_));
+    let among = match start.how {
+        How::Among(among) => among,
+        _ => u64::MAX,
+    };
     let mut best = None;
     let mut sure = Probe::No;
     for index in 0..protocols.list.len() {
         if !all && !protocols.list[index].follow || protocols.get(index).form() != start.form {
+            continue;
+        }
+        if among != u64::MAX && (index >= 64 || among & 1 << index == 0) {
             continue;
         }
         let probe = protocols.get(index).probe(bytes);

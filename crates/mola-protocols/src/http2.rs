@@ -90,6 +90,15 @@ pub const BODY: EventId = EventId::new(HTTP2, "body");
 /// A message is complete, with its body. The event's bytes are its trailing headers, if
 /// any.
 pub const END: EventId = EventId::new(HTTP2, "end");
+/// A proxy agreed to a `CONNECT` request in a stream, with a status of 2xx, so from now
+/// on the stream carries whatever both sides like, most often TLS. The event's bytes and
+/// fields are those of the request, as for [`REQUEST`], whose [`TARGET`] says where the
+/// tunnel leads. They are empty if the request was too long to keep.
+///
+/// As for [`http::TUNNEL`], what is in the tunnel is left alone unless a callback asks for
+/// it, or a [graph](mola_core::GraphBuilder) has nodes after HTTP/2. What the client sent
+/// before the answer is not read as the tunnel's.
+pub const TUNNEL: EventId = EventId::new(HTTP2, "tunnel");
 
 /// The events of messages, in the order of [`http::every_version`].
 pub(crate) const MESSAGE_EVENTS: [EventId; 4] = [REQUEST, RESPONSE, BODY, END];
@@ -109,7 +118,11 @@ const EVENTS: &[EventId] = &[
     RESPONSE,
     BODY,
     END,
+    TUNNEL,
 ];
+
+/// The longest request that opens a tunnel that is kept until the answer.
+const MAX_TUNNEL_REQUEST: usize = 4096;
 
 fields! {
     /// Every field of HTTP/2.
@@ -180,6 +193,10 @@ impl StreamProtocol for Http2 {
         true
     }
 
+    fn opening_events(&self) -> &'static [EventId] {
+        &[TUNNEL]
+    }
+
     fn probe(&self, data: &[u8]) -> Probe {
         let line = &PREFACE[..PREFACE_LINE];
         // The server can be first, with its settings.
@@ -222,7 +239,10 @@ impl StreamProtocol for Http2 {
                 header_fields(data, list)
             });
         } else if event != BODY {
-            let http = http::every_version(event)[0];
+            let http = match event == TUNNEL {
+                true => http::REQUEST,
+                false => http::every_version(event)[0],
+            };
             list.renaming(&http::MESSAGE_FIELDS, &MESSAGE_FIELDS, |list| {
                 message_fields(http, data, list);
             });
@@ -406,6 +426,8 @@ struct Conversation {
     latest: [u32; 2],
     /// Memory that was counted.
     reserved: usize,
+    /// The requests of streams that asked for a tunnel, until the answer.
+    connects: BTreeMap<u32, Vec<u8>>,
 }
 
 /// Selects the frame's stream; stream 0 is the connection as a whole, not a stream.
@@ -483,6 +505,7 @@ impl Conversation {
         context.wants_opened(STREAM_START)
             || context.wants(STREAM_END)
             || MESSAGE_EVENTS.iter().any(|event| context.wants(*event))
+            || context.wants(TUNNEL)
     }
 
     /// Reads the next part. Returns how long it is.
@@ -596,6 +619,7 @@ impl Conversation {
             GOAWAY_FRAME => context.event(GOAWAY, 0..payload.len()),
             RST_STREAM => {
                 context.event(RESET, 0..payload.len());
+                self.connects.remove(&frame.stream);
                 if self.streams.remove(&frame.stream).is_some() {
                     context.reset_inner();
                     context.event(STREAM_END, 0..payload.len());
@@ -755,6 +779,9 @@ impl Conversation {
         if let Some(event) = event.filter(|event| context.wants(*event)) {
             context.event_about(event, &headers.message(b"HTTP/2"), range.clone());
         }
+        if context.wants(TUNNEL) {
+            self.tunnel(block.stream, &headers, range.clone(), context);
+        }
         // Another answer follows those.
         let interim = headers.status.is_some() && headers.get(&headers.status).starts_with(b"1");
         if block.last || block.pushed || interim {
@@ -768,6 +795,41 @@ impl Conversation {
             self.finish(block.stream, at, end, context);
         }
         Ok(())
+    }
+
+    /// Keeps a request that asks for a tunnel, and opens the tunnel at an answer of 2xx.
+    fn tunnel(
+        &mut self,
+        stream: u32,
+        headers: &Headers,
+        range: Range<usize>,
+        context: &mut StreamContext<'_>,
+    ) {
+        if headers.method.is_some() {
+            if headers.get(&headers.method) == b"CONNECT" {
+                let mut request = headers.message(b"HTTP/2");
+                if request.len() > MAX_TUNNEL_REQUEST {
+                    request.clear();
+                }
+                self.connects.insert(stream, request);
+            }
+            return;
+        }
+        let status = headers.get(&headers.status);
+        if headers.status.is_none() || status.starts_with(b"1") {
+            return;
+        }
+        let Some(request) = self.connects.remove(&stream) else {
+            return;
+        };
+        if status.starts_with(b"2") {
+            context.forget();
+            if !request.is_empty() {
+                let _ = context.remember(&request, range);
+            }
+            context.open_inner(TUNNEL);
+            context.forget();
+        }
     }
 
     /// Opens a stream. Returns whether it is followed.
@@ -843,6 +905,7 @@ impl Conversation {
         }
         let complete = !sides.contains(&Progress::Lost);
         self.streams.remove(&stream);
+        self.connects.remove(&stream);
         context.reset_inner();
         if complete {
             context.event(STREAM_END, end..end);
@@ -858,6 +921,7 @@ impl Conversation {
         sides[at] = Progress::Lost;
         if !sides.contains(&Progress::Open) {
             self.streams.remove(&stream);
+            self.connects.remove(&stream);
             context.select(stream.into());
             context.reset_inner();
         }

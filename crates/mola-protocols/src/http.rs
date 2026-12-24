@@ -252,6 +252,10 @@ impl StreamProtocol for Http {
         EVENTS
     }
 
+    fn opening_events(&self) -> &'static [EventId] {
+        &[TUNNEL, UPGRADE]
+    }
+
     fn probe(&self, data: &[u8]) -> Probe {
         let method = data.split(|byte| *byte == b' ').next().unwrap_or(data);
         let request = data.len() > method.len() && METHODS.contains(&method);

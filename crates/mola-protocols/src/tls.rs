@@ -248,6 +248,11 @@ impl StreamProtocol for Tls {
         true
     }
 
+    #[cfg(feature = "decrypt")]
+    fn opening_events(&self) -> &'static [EventId] {
+        &[DECRYPTED]
+    }
+
     fn open(&self) -> Box<dyn StreamDissector> {
         Box::new(Conversation {
             decryption: Decryption::new(self),
