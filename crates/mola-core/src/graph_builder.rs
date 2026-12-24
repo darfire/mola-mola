@@ -351,10 +351,10 @@ impl<'g, C> Node<'g, C> {
         self.change(|node| node.test(test))
     }
 
-    /// Leaves its keys out of keys of flows; see
-    /// [`NodeMut::unkeyed`](crate::NodeMut::unkeyed).
-    pub fn unkeyed(self) -> Self {
-        self.change(|node| node.unkeyed())
+    /// Whether its layer tells apart the connections and flows above it; see
+    /// [`NodeMut::adds_connection`](crate::NodeMut::adds_connection).
+    pub fn adds_connection(self, adds: bool) -> Self {
+        self.change(|node| node.adds_connection(adds))
     }
 
     /// No more layers may follow this one, if nothing follows it in the graph.

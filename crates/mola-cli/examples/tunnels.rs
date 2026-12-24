@@ -56,7 +56,7 @@ fn in_vxlan() -> Graph {
             .then(udp::UDP);
         // Each end of a tunnel picks its own source port, so the ports are no part of
         // the key: both directions of an inner pair are one flow.
-        let udp = udp.with(udp::DST_PORT, vxlan::PORT).unkeyed().id();
+        let udp = udp.with(udp::DST_PORT, vxlan::PORT).id();
         graph.at(link).then(ipv6::IPV6).label("outer6").link(udp);
         let inside = graph
             .at(udp)

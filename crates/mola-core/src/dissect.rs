@@ -225,14 +225,24 @@ pub trait PacketDissector: Send + Sync {
     }
 
     /// The [keys](Self::keys) that name the network or the tunnel that what the layer
-    /// carries is in, such as a VLAN's ID or a VXLAN's VNI. Connections inside are also
-    /// told apart by them, so that the same addresses in two of them are two
-    /// connections; see [`Builder::connection_zone`](crate::Builder::connection_zone).
+    /// carries is in, such as a VLAN's ID or a VXLAN's VNI: with the
+    /// [endpoints](Self::endpoints), what the layer adds to connections and flows above
+    /// it, if it [adds](Self::adds_connection) to them.
     ///
     /// List only keys that are the same in both directions and on any path: not
     /// addresses, nor numbers that each side picks, such as an IPsec SPI.
-    fn zones(&self) -> &'static [FieldId] {
+    fn identity(&self) -> &'static [FieldId] {
         &[]
+    }
+
+    /// Whether, unless a node of a graph says otherwise, this layer tells apart the
+    /// connections and flows above it, by its [endpoints](Self::endpoints) and
+    /// [identity](Self::identity): yes for IP, a VLAN tag or VXLAN, no for Ethernet,
+    /// whose addresses change at every router. The protocol that carries a connection,
+    /// such as TCP, always tells it apart by its own endpoints, but not those above it:
+    /// in a tunnel, the outer UDP's ports can differ by direction.
+    fn adds_connection(&self) -> bool {
+        false
     }
 
     /// The events that the protocol declares, such as a query in DNS. Report them
@@ -274,8 +284,8 @@ pub trait PacketDissector: Send + Sync {
 
     /// Whether this protocol carries connections, such as TCP or UDP, and how
     /// long one may stay idle. A connection is told apart by this protocol's
-    /// [`endpoints`](Self::endpoints) and those of the nearest layer below that
-    /// has some, such as IP's addresses.
+    /// [`endpoints`](Self::endpoints) and what the layers below it
+    /// [add](Self::adds_connection), such as IP's addresses.
     fn connection(&self) -> Option<Connections> {
         None
     }

@@ -1,5 +1,5 @@
-//! What tells connections apart beyond their endpoints: VLANs, VXLAN networks, and
-//! layers that a graph's labels name.
+//! What tells connections apart beyond their endpoints: VLANs, VXLAN networks, outer
+//! addresses, and what the nodes of a graph say.
 
 use mola_core::*;
 
@@ -131,27 +131,24 @@ fn vxlan_networks_tell_connections_apart() {
 }
 
 #[test]
-fn a_zone_without_labels_leaves_vlans_out() {
-    let graph = Graph::build(|g| {
-        g.start(ethernet::ETHERNET)
-            .then(vlan::VLAN)
-            .label("vlan")
-            .then(ipv4::IPV4)
-            .then(udp::UDP);
-    });
+fn a_node_can_leave_its_layer_out() {
     let datas = [
         frame(false, Some(10), &datagram(false)),
         frame(true, Some(20), &datagram(true)),
     ];
-    let builder = || engine().connection_zone(&graph, []);
-    assert_eq!(connections(builder(), LinkType::ETHERNET, &datas), 1);
-    // Naming the VLAN gives back the default.
-    let builder = engine().connection_zone(&graph, ["vlan"]);
-    assert_eq!(connections(builder, LinkType::ETHERNET, &datas), 2);
+    // Each direction in its own VLAN, as on a capture of several links.
+    assert_eq!(connections(engine(), LinkType::ETHERNET, &datas), 2);
+    let builder = engine().graph(|g| {
+        g.start(ethernet::ETHERNET)
+            .then_with(vlan::VLAN, |n| n.adds_connection(false))
+            .then(ipv4::IPV4)
+            .then(udp::UDP);
+    });
+    assert_eq!(connections(builder, LinkType::ETHERNET, &datas), 1);
 }
 
 #[test]
-fn labels_name_the_outer_addresses() {
+fn outer_addresses_count() {
     let tunnel = |(src, dst), reply| ipv4(4, (src, dst), &datagram(reply));
     let datas = [
         tunnel((C, B), false),
@@ -159,29 +156,33 @@ fn labels_name_the_outer_addresses() {
         // A reply through the first tunnel.
         tunnel((B, C), true),
     ];
-    // Nothing tells the tunnels apart by default.
-    assert_eq!(connections(engine(), LinkType::IPV4, &datas), 1);
-    let graph = Graph::build(|g| {
+    // Each tunnel is told apart by its ends.
+    assert_eq!(connections(engine(), LinkType::IPV4, &datas), 2);
+    // Unless the outer layer adds nothing, as for tunnels whose ends differ by path.
+    let builder = engine().graph(|g| {
         g.start(ipv4::IPV4)
-            .label("outer")
+            .adds_connection(false)
             .then(ipv4::IPV4)
             .then(udp::UDP);
     });
-    let builder = engine().connection_zone(&graph, ["outer"]);
-    assert_eq!(connections(builder, LinkType::IPV4, &datas), 2);
-    // A graph whose path ends before the connection's layer does not count.
-    let short = Graph::build(|g| {
-        g.start(ipv4::IPV4).label("outer").then(ipv4::IPV4);
-    });
-    let builder = engine().connection_zone(&short, ["outer"]);
     assert_eq!(connections(builder, LinkType::IPV4, &datas), 1);
 }
 
 #[test]
-fn zones_name_labels_of_their_graph() {
-    let graph = Graph::build(|g| {
-        g.start(ipv4::IPV4).then(udp::UDP);
-    });
-    let built = engine().connection_zone(&graph, ["outer"]).build();
-    assert_eq!(built.err(), Some(BuildError::NoSuchLabel("outer")));
+fn taps_must_tell_connections_apart_alike() {
+    let (builder, _) = engine()
+        .graph(|g| {
+            g.start(ipv4::IPV4).adds_connection(false).then(ipv4::IPV4);
+        })
+        .on(PACKET, |_, _| {})
+        .tap(Tap::per_worker(|_| 0).on(PACKET, |count: &mut usize, _| *count += 1));
+    assert_eq!(builder.build().err(), Some(BuildError::ConnectionsDiffer));
+    // What the protocol says anyway is no difference.
+    let (builder, _) = engine()
+        .graph(|g| {
+            g.start(ipv4::IPV4).adds_connection(true).then(ipv4::IPV4);
+        })
+        .on(PACKET, |_, _| {})
+        .tap(Tap::per_worker(|_| 0).on(PACKET, |count: &mut usize, _| *count += 1));
+    assert!(builder.build().is_ok());
 }

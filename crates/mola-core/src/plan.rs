@@ -44,9 +44,6 @@ pub enum BuildError {
     /// What streams carry is read from the stream, so no packet reaches it: it needs a
     /// [stream protocol](crate::StreamProtocol).
     PacketInStream(ProtocolId),
-    /// A [zone](crate::Builder::connection_zone) names a label that its graph does not
-    /// have.
-    NoSuchLabel(&'static str),
     /// A callback is on a node of this protocol, which does not make its event.
     NotAtNode(ProtocolId),
     /// A node of this protocol never takes a layer where it could: an alternative
@@ -58,6 +55,11 @@ pub enum BuildError {
     /// Nodes brought dissectors of different kinds for this protocol. An engine parses
     /// each protocol with one kind, for now.
     TwoDissectors(ProtocolId),
+    /// A tap's nodes say otherwise than their protocols whether their layers add to
+    /// connections, while other taps have callbacks too, or more taps do. Taps that
+    /// tell connections apart differently need connections of their own, which are to
+    /// come.
+    ConnectionsDiffer,
 }
 
 impl fmt::Display for BuildError {
@@ -89,6 +91,10 @@ impl fmt::Display for BuildError {
                 f,
                 "a node's `{id}` dissector declares other fields, events or keys than the registered one"
             ),
+            Self::ConnectionsDiffer => write!(
+                f,
+                "taps tell connections apart differently, which needs connections of their own"
+            ),
             Self::TwoDissectors(id) => {
                 write!(f, "nodes bring dissectors of different kinds for `{id}`")
             }
@@ -101,10 +107,6 @@ impl fmt::Display for BuildError {
             Self::NotAtNode(id) => {
                 write!(f, "an event is on a `{id}` node, which does not make it")
             }
-            Self::NoSuchLabel(label) => write!(
-                f,
-                "a zone names label `{label}`, which its graph does not have"
-            ),
         }
     }
 }

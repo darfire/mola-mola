@@ -361,12 +361,13 @@ fn flows_through_every_layer() {
         listed,
         [
             "ethernet   [ethernet src=02:00:00:00:00:01 dst=02:00:00:00:00:02]",
-            "vlan       + vlan id=10",
+            // Ethernet and the outer UDP add nothing to what is above them.
+            "vlan       + ethernet, vlan id=10 (instead of ethernet src=02:00:00:00:00:01 dst=02:00:00:00:00:02)",
             "ipv6       + ipv6 src=fd00::1 dst=fd00::2",
             "udp        + udp src_port=50000 dst_port=4789",
-            "vxlan      + vxlan vni=7",
+            "vxlan      + udp, vxlan vni=7 (instead of udp src_port=50000 dst_port=4789)",
             "ethernet:2 + ethernet src=02:00:00:00:00:03 dst=02:00:00:00:00:04",
-            "ipv6:2     + ipv6 src=fd01::1 dst=fd01::2",
+            "ipv6:2     + ethernet, ipv6 src=fd01::1 dst=fd01::2 (instead of ethernet src=02:00:00:00:00:03 dst=02:00:00:00:00:04)",
             "tcp        + tcp src_port=40000 dst_port=80",
             "http2      + http2",
             "http2[]    + http2[1] (instead of http2)",

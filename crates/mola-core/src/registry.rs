@@ -55,7 +55,9 @@ pub(crate) struct Entry {
     pub keys: &'static [FieldId],
     pub fragment_timeout: Option<std::time::Duration>,
     pub endpoints: &'static [(FieldId, FieldId)],
-    pub zones: &'static [FieldId],
+    pub identity: &'static [FieldId],
+    /// Whether it adds to the connections and flows above it, unless a node says.
+    pub adds: bool,
     pub connection: Option<crate::Connections>,
     pub probes: Probes,
     pub events: &'static [EventId],
@@ -101,11 +103,11 @@ impl Registry {
                 );
             }
         }
-        let zones = dissector.zones();
-        for zone in zones {
+        let identity = dissector.identity();
+        for key in identity {
             assert!(
-                keys.contains(zone),
-                "zone `{zone}` is not a key of `{protocol}`"
+                keys.contains(key),
+                "identity `{key}` is not a key of `{protocol}`"
             );
         }
         let events = dissector.events();
@@ -113,7 +115,8 @@ impl Registry {
         let entry = Entry {
             protocol,
             endpoints,
-            zones,
+            identity,
+            adds: dissector.adds_connection(),
             connection: dissector.connection(),
             probes: dissector.probes(),
             events,
@@ -357,7 +360,9 @@ impl Registry {
             && dissector.events() == registered.events()
             && dissector.keys() == registered.keys()
             && dissector.endpoints() == registered.endpoints()
-            && dissector.connection() == registered.connection();
+            && dissector.connection() == registered.connection()
+            && dissector.identity() == registered.identity()
+            && dissector.adds_connection() == registered.adds_connection();
         if !alike {
             return Err(crate::BuildError::UnlikeDissector(protocol));
         }

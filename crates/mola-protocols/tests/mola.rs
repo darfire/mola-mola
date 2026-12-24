@@ -1012,14 +1012,15 @@ fn keys_of_layers() {
     // The outer layers and the VNI are part of the inner key; nothing inner is part of
     // the outer one.
     assert_ne!(inner, other_vni);
-    assert_ne!(inner, other_mac);
+    // MAC addresses change at every router, so they are no part of keys by default.
+    assert_eq!(inner, other_mac);
     assert_eq!(outer, &keys[2].0);
     assert_ne!(outer, inner);
-    assert_eq!(format!("{outer:?}").matches('=').count(), 4, "{outer:?}");
-    // Without the outer MACs, a router on the way does not matter.
-    let unkeyed = tunnel_graph(|g| g.start(ethernet::ETHERNET).unkeyed().id());
-    let keys = keys_of(unkeyed, &packets);
-    assert_eq!(keys[0].1, keys[3].1);
+    assert_eq!(format!("{outer:?}").matches('=').count(), 2, "{outer:?}");
+    // Where the outer MACs add to keys, a router on the way matters.
+    let macs = tunnel_graph(|g| g.start(ethernet::ETHERNET).adds_connection(true).id());
+    let keys = keys_of(macs, &packets);
+    assert_ne!(keys[0].1, keys[3].1);
     assert_ne!(keys[0].1, keys[2].1);
 }
 
@@ -1030,7 +1031,7 @@ fn keys_leave_out_labelled_layers() {
         in_tunnel(true, 7, 1),
         in_tunnel(false, 7, 9),
     ];
-    let keys = keys_of(linked(|g| g), &packets);
+    let keys = keys_of(linked(|g| g.adds_connection(true)), &packets);
     let inner = |at: usize| keys[at].1.without_label("link").without_label("outer");
     assert_eq!(inner(0), inner(2), "whichever router");
     assert_ne!(inner(0), keys[0].1);
@@ -1049,8 +1050,8 @@ fn keys_leave_out_labelled_layers() {
     assert_eq!(one_way, inner(0).one_way());
     assert_ne!(one_way, inner(1).one_way());
     assert_ne!(one_way, inner(0));
-    // An unkeyed layer still counts by being there, until it is left out.
-    let keys = keys_of(linked(|g| g.unkeyed()), &packets);
+    // A layer that adds nothing still counts by being there, until it is left out.
+    let keys = keys_of(linked(|g| g), &packets);
     assert_ne!(keys[0].1.without_label("link"), keys[0].1);
     assert!(format!("{:?}", keys[0].1).starts_with("[ethernet, ipv4 "));
 }
@@ -1082,15 +1083,14 @@ fn inner_alone(packet: &PacketEvent<'_>) -> FlowKey {
 }
 
 /// A tap that notes the inner key of each packet that it gets, and then lets `act` do
-/// something with the packet, given how many it got before.
+/// something with the packet, given how many it got before. The outer MACs add to keys.
 fn acting(act: fn(usize, &PacketEvent<'_>)) -> Tap<Vec<FlowKey>> {
-    Tap::new(Vec::new()).graph(|g| g.include(linked(|g| g))).on(
-        PACKET,
-        move |seen: &mut Vec<FlowKey>, packet| {
+    Tap::new(Vec::new())
+        .graph(|g| g.include(linked(|g| g.adds_connection(true))))
+        .on(PACKET, move |seen: &mut Vec<FlowKey>, packet| {
             seen.push(packet.key_at("inner").unwrap());
             act(seen.len() - 1, packet);
-        },
-    )
+        })
 }
 
 #[test]

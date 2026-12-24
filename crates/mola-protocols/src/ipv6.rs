@@ -58,6 +58,10 @@ impl PacketDissector for Ipv6 {
         IPV6
     }
 
+    fn adds_connection(&self) -> bool {
+        true
+    }
+
     fn carries(&self) -> Option<&'static [Carries]> {
         Some(&[Carries::Numbers(crate::ip::IP)])
     }

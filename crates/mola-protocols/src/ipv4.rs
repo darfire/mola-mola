@@ -77,6 +77,10 @@ impl PacketDissector for Ipv4 {
         IPV4
     }
 
+    fn adds_connection(&self) -> bool {
+        true
+    }
+
     fn carries(&self) -> Option<&'static [Carries]> {
         Some(&[Carries::Numbers(ip::IP)])
     }

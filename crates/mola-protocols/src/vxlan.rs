@@ -44,6 +44,10 @@ impl PacketDissector for Vxlan {
         VXLAN
     }
 
+    fn adds_connection(&self) -> bool {
+        true
+    }
+
     fn carries(&self) -> Option<&'static [Carries]> {
         Some(&[Carries::LinkType(LinkType::ETHERNET)])
     }
@@ -56,7 +60,7 @@ impl PacketDissector for Vxlan {
         &[VNI]
     }
 
-    fn zones(&self) -> &'static [FieldId] {
+    fn identity(&self) -> &'static [FieldId] {
         &[VNI]
     }
 

@@ -69,8 +69,8 @@ pub(crate) struct Node {
     count: Count,
     label: Option<&'static str>,
     end: bool,
-    /// Whether its layer is part of the keys of flows.
-    keyed: bool,
+    /// Whether its layer adds to the connections and flows above it, if it says.
+    adds: Option<bool>,
 }
 
 /// What a field of a layer must hold. A layer without the field fails every test,
@@ -208,7 +208,7 @@ impl Graph {
             count,
             label: None,
             end: false,
-            keyed: true,
+            adds: None,
         });
         self.children.push(0);
         match parent {
@@ -375,6 +375,18 @@ impl Graph {
     }
 
     /// The protocol of a node.
+    /// Whether a node says if its layer adds to connections, and what.
+    pub(crate) fn adds_of(&self, node: u8) -> Option<bool> {
+        self.nodes.get(usize::from(node))?.adds
+    }
+
+    /// The nodes that say whether their layers add to connections: their protocols, and
+    /// what they say.
+    pub(crate) fn overrides(&self) -> impl Iterator<Item = (ProtocolId, bool)> + '_ {
+        let nodes = self.nodes.iter();
+        nodes.filter_map(|node| Some((node.protocol, node.adds?)))
+    }
+
     pub(crate) fn protocol_of(&self, node: u8) -> Option<ProtocolId> {
         self.nodes.get(usize::from(node)).map(|node| node.protocol)
     }
@@ -578,11 +590,14 @@ impl NodeMut<'_> {
         self
     }
 
-    /// Leaves this node's [keys](crate::PacketDissector::keys) out of the key of a flow
-    /// that a label gives, such as MAC addresses that differ by router or capture point:
-    /// only that the layer is there counts, as for a protocol that has no keys.
-    pub fn unkeyed(self) -> Self {
-        self.graph.change(self.id, |node| node.keyed = false);
+    /// Whether this node's layer tells apart the connections and flows above it, by its
+    /// endpoints and identity, rather than as its protocol
+    /// [says](crate::PacketDissector::adds_connection): `false` for the outer IP of a
+    /// tunnel whose two directions take different paths, `true` for MAC addresses that
+    /// matter. A layer that does not add is still part of a flow's key, as a protocol
+    /// without keys would be.
+    pub fn adds_connection(self, adds: bool) -> Self {
+        self.graph.change(self.id, |node| node.adds = Some(adds));
         self
     }
 
@@ -641,8 +656,8 @@ pub(crate) struct OnPath {
     pub index: usize,
     /// What the caller calls the layer.
     pub tag: usize,
-    /// Whether the layer is part of the keys of flows.
-    pub keyed: bool,
+    /// Whether the layer adds to flows, if its node says.
+    pub adds: Option<bool>,
     pub label: Option<&'static str>,
 }
 
@@ -753,12 +768,12 @@ impl Matching {
                 if layer < end {
                     on = first(after(layer, on));
                 }
-                let keyed = bits(on).any(|at| graph.nodes[at].keyed);
+                let adds = bits(on).find_map(|at| graph.nodes[at].adds);
                 let (tag, label) = (self.tags[layer], None);
                 found(OnPath {
                     index,
                     tag,
-                    keyed,
+                    adds,
                     label,
                 });
                 for at in bits(on & graph.labelled) {
@@ -766,7 +781,7 @@ impl Matching {
                     found(OnPath {
                         index,
                         tag,
-                        keyed,
+                        adds,
                         label,
                     });
                 }
@@ -1235,28 +1250,28 @@ mod tests {
 
     #[test]
     fn the_path_says_which_layers_are_keyed() {
-        let unkeyed = graph(|g| {
-            let eth = g.start(ETH).unkeyed().id();
+        let adding = graph(|g| {
+            let eth = g.start(ETH).adds_connection(false).id();
             g.at(eth).then(IPV4).label("ip").then(UDP);
-            g.at(eth).then(IPV4).unkeyed().then(TCP);
+            g.at(eth).then(IPV4).adds_connection(false).then(TCP);
         });
         let mut matching = Matching::default();
-        let graphs = std::slice::from_ref(&unkeyed);
+        let graphs = std::slice::from_ref(&adding);
         matching.start(graphs);
         for (at, protocol) in [ETH, IPV4, UDP].into_iter().enumerate() {
             matching.advance(graphs, protocol, &|_| None, Some(at + 10));
         }
         let mut path = Vec::new();
         matching.path_in(graphs, 0..1, false, |at| {
-            path.push((at.tag, at.keyed, at.label))
+            path.push((at.tag, at.adds, at.label))
         });
         path.reverse();
-        // The unkeyed IPv4 node was not on the way.
+        // The IPv4 node that adds nothing was not on the way.
         let way = [
-            (10, false, None),
-            (11, true, Some("ip")),
-            (11, true, None),
-            (12, true, None),
+            (10, Some(false), None),
+            (11, None, Some("ip")),
+            (11, None, None),
+            (12, None, None),
         ];
         assert_eq!(path, way);
     }

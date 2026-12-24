@@ -96,7 +96,9 @@ pub(crate) struct Setup<S> {
     /// What each tap starts with, for workers.
     initial: Vec<Initial>,
     filters: Filters,
-    zones: Zones,
+    /// The node graph of the one tap whose nodes say otherwise than their protocols
+    /// whether layers add to connections, if there is one.
+    adjusting: Option<usize>,
     /// The graphs of graph taps, to tell which nodes take which layers.
     nodes: Vec<Graph>,
     /// The events that open what follows a layer that nodes follow.
@@ -148,15 +150,6 @@ fn place_callbacks<S>(
     failed.map_or(Ok(()), Err)
 }
 
-/// What tells connections apart beyond their endpoints.
-struct Zones {
-    /// Those of [`Builder::connection_zone`], and their labels.
-    graphs: Vec<Graph>,
-    labels: Vec<Vec<&'static str>>,
-    /// Whether any protocol declares zones.
-    declared: bool,
-}
-
 /// Which taps have a filter, and where its graphs are among the plan's.
 #[derive(Default)]
 struct Filters {
@@ -185,8 +178,6 @@ pub(crate) struct Live<S> {
     keys: Vec<Vec<Key<'static>>>,
     /// How far the filter's graphs got in the packet.
     matching: Matching,
-    /// How far the graphs of zones got.
-    zones: Matching,
     /// How far the graphs of graph taps got.
     nodes: Matching,
     /// For events that no packet caused, such as timeouts.
@@ -221,7 +212,6 @@ pub struct Builder<T = PerWorker> {
     fragment_limits: ReassemblyLimits,
     connection_limits: ConnectionLimits,
     memory: Option<usize>,
-    zones: Vec<(Graph, Vec<&'static str>)>,
     /// The graphs of taps.
     tap_graphs: Vec<Option<Graph>>,
     /// The dissectors that the nodes of taps' graphs brought.
@@ -244,7 +234,6 @@ impl Mola {
             fragment_limits: ReassemblyLimits::default(),
             connection_limits: ConnectionLimits::default(),
             memory: None,
-            zones: Vec::new(),
             tap_graphs: Vec::new(),
             dissectors: Vec::new(),
             threads: PhantomData,
@@ -277,45 +266,6 @@ impl Builder<PerWorker> {
 }
 
 impl<T> Builder<T> {
-    /// Says what tells connections apart on the paths of `graph`, beyond their own
-    /// endpoints and those of the nearest layer below, such as TCP's ports and IP's
-    /// addresses: the [keys](crate::PacketDissector::keys) of the layers with these
-    /// labels, whole. Pairs of endpoints, such as the outer addresses of a tunnel, are
-    /// taken in one order, so both directions still agree.
-    ///
-    /// It counts for a connection whose layer is where the graph's path ends; the first
-    /// graph that fits counts. Elsewhere, connections are told apart by the
-    /// [zones](crate::PacketDissector::zones) of the layers below: VLAN IDs and VXLAN
-    /// VNIs, so that the same addresses in two networks are two connections. With no
-    /// labels, only the endpoints count, as for captures of several links, where each
-    /// direction can come with another VLAN.
-    ///
-    /// Outer addresses split a connection whose directions take different tunnel ends,
-    /// as with equal-cost paths or anycast ends: name them only where the same inner
-    /// addresses are in tunnels that nothing else tells apart, as with IP in IP.
-    ///
-    /// Zones are the engine's, not a tap's: every tap sees the same connections.
-    ///
-    /// ```
-    /// use mola_core::{Graph, Mola, ProtocolId};
-    /// # fn example(registry: mola_core::Registry, [ipv4, tcp]: [ProtocolId; 2]) {
-    /// // TCP in IP in IP: the outer addresses too.
-    /// let graph = Graph::build(|g| {
-    ///     g.start(ipv4).label("outer").then(ipv4).then(tcp);
-    /// });
-    /// let builder = Mola::new(registry).connection_zone(&graph, ["outer"]);
-    /// # }
-    /// ```
-    pub fn connection_zone(
-        mut self,
-        graph: &Graph,
-        labels: impl IntoIterator<Item = &'static str>,
-    ) -> Self {
-        self.zones
-            .push((graph.clone(), labels.into_iter().collect()));
-        self
-    }
-
     /// Adds a tap: an analysis of the packets, with a state of its own. The handle
     /// gives that state back, from the engine that this builds. A tap with a single
     /// state makes this a builder for [one thread](crate::OneThread).
@@ -342,7 +292,6 @@ impl<T> Builder<T> {
             fragment_limits: self.fragment_limits,
             connection_limits: self.connection_limits,
             memory: self.memory,
-            zones: self.zones,
             tap_graphs: self.tap_graphs,
             dissectors: self.dissectors,
             threads: PhantomData,
@@ -527,22 +476,23 @@ impl<T> Builder<T> {
         }
         let filter = (filtered != 0).then_some(&graphs[..]);
         let plan = Plan::new(&self.registry, filter, &needs)?;
-        for (graph, labels) in &self.zones {
-            crate::plan::check(graph, &self.registry)?;
-            if let Some(label) = labels.iter().find(|label| !graph.has_label(label)) {
-                return Err(BuildError::NoSuchLabel(label));
-            }
-        }
         place_callbacks(&mut callbacks, (&nodes, &index_of), &self.registry)?;
-        let (zone_graphs, zone_labels) = self.zones.into_iter().unzip();
-        let zones = Zones {
-            graphs: zone_graphs,
-            labels: zone_labels,
-            declared: self
-                .registry
-                .entries()
-                .iter()
-                .any(|entry| !entry.zones.is_empty()),
+        // A node may say otherwise than its protocol whether its layer adds to
+        // connections. With one table of connections, one tap at most can, and then it
+        // must be the only one with callbacks.
+        let registry = &self.registry;
+        let default = |protocol| registry.index(protocol).map(|i| registry.entries()[i].adds);
+        let adjusting: Vec<usize> = (0..nodes.len())
+            .filter(|graph| {
+                let mut overrides = nodes[*graph].overrides();
+                overrides.any(|(protocol, adds)| default(protocol) != Some(adds))
+            })
+            .collect();
+        let with_callbacks = callbacks.bits().count_ones();
+        let adjusting = match adjusting[..] {
+            [] => None,
+            [graph] if with_callbacks <= 1 => Some(graph),
+            _ => return Err(BuildError::ConnectionsDiffer),
         };
         let filters = Filters {
             open,
@@ -606,7 +556,7 @@ impl<T> Builder<T> {
             fragment_limits: self.fragment_limits,
             connection_limits: self.connection_limits,
             memory: self.memory,
-            zones,
+            adjusting,
             nodes,
             openers,
             stream_ids,
@@ -899,7 +849,6 @@ impl<S> Live<S> {
             selectors: Vec::new(),
             keys: Vec::new(),
             matching: Matching::default(),
-            zones: Matching::default(),
             nodes: Matching::default(),
             last_packet: 0,
             packets: 0,
@@ -994,7 +943,6 @@ impl<S> Live<S> {
         }
         let mut keys = Keys(recycle(walk.live.keys.pop().unwrap_or_default()));
         walk.live.matching.start(setup.plan.graphs());
-        walk.live.zones.start(&setup.zones.graphs);
         walk.live.nodes.start(&setup.nodes);
         walk.live.selectors.clear();
         let start = Selector::LinkType(packet.link_type);
@@ -1116,7 +1064,7 @@ impl<'a> Buffer<'a> {
 }
 
 /// Where a layer is.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Place {
     /// Which [`Buffer`].
     depth: usize,
@@ -1143,6 +1091,8 @@ fn payload_of(next: &Result<Next, DissectError>, offset: usize) -> Option<(usize
 enum Step {
     Layer {
         place: Place,
+        /// Whether it tells apart the connections and flows above it.
+        adds: bool,
         error: Option<DissectError>,
         /// Which keys are its own; those before are of the layers below.
         keys: Range<usize>,
@@ -1295,12 +1245,6 @@ impl<S> Walk<'_, S> {
                     live.bad_checksums += 1;
                 }
             }
-            if !self.setup.zones.graphs.is_empty() {
-                let own = &keys.0[own_keys..];
-                let read = |id: FieldId| layer_value(id, layer_data, own);
-                let (graphs, tag) = (&self.setup.zones.graphs, Some(live.steps.len()));
-                live.zones.advance(graphs, protocol, &read, tag);
-            }
             if !self.setup.nodes.is_empty() {
                 let own = &keys.0[own_keys..];
                 let read = |id: FieldId| layer_value(id, layer_data, own);
@@ -1360,15 +1304,23 @@ impl<S> Walk<'_, S> {
             // 6. Note the layer. If the packet passed the filter, this also calls the
             // callbacks and follows the connection, with what is in its stream. Otherwise
             // that waits until the filter is decided.
+            // Whether it tells apart what is above it: as its node says, or its protocol.
+            let tag = self.live.steps.len();
+            let adjusted = self.setup.adjusting.and_then(|graph| {
+                let node = self.live.nodes.taken(graph, tag)?;
+                self.setup.nodes[graph].adds_of(node)
+            });
+            let adds = adjusted.unwrap_or(entry.adds);
             let step = Step::Layer {
                 place,
+                adds,
                 error: parsed.next.as_ref().err().copied(),
                 keys: own_keys..keys.0.len(),
                 track,
                 events,
             };
             self.note(step, buffer, keys);
-            if !entry.endpoints.is_empty() {
+            if !entry.endpoints.is_empty() && adds {
                 self.lower = Some(place);
             }
 
@@ -1722,6 +1674,7 @@ impl<S> Walk<'_, S> {
             keys: count,
             track,
             events,
+            ..
         } = &live.steps[index]
         else {
             return;
@@ -1761,7 +1714,7 @@ impl<S> Walk<'_, S> {
                 deciding: None,
                 filters: (setup.plan.graphs(), &setup.filters.groups),
             });
-            let zone = zone_of(setup, (&live.steps, &live.zones), &keys.0, index);
+            let zone = zone_of(setup, &live.steps, &keys.0, (index, track.lower));
             let keys = &keys.0[..count.end];
             let (within, done) = follow(
                 setup,
@@ -2074,12 +2027,21 @@ fn layers_key(
     label: impl Fn(usize) -> Option<&'static str>,
 ) -> FlowKey {
     let mut key = FlowKey::default();
+    let last = steps.len().saturating_sub(1);
     for (at, step) in steps.iter().enumerate() {
         if let Step::Layer {
-            place, keys: own, ..
+            place,
+            keys: own,
+            adds,
+            ..
         } = step
         {
             let entry = &entries[place.entry];
+            // The layer itself counts with its keys, those below if they add.
+            if at != last && !adds {
+                key.push_unkeyed(label(at), entry.protocol);
+                continue;
+            }
             key.push(
                 label(at),
                 entry.protocol,
@@ -2281,7 +2243,8 @@ impl<'a> Marks<'a> {
 
     /// The key of the flow up to the layer of this label, for the tap with this bit:
     /// those of the layers on the way of the same graph, outermost first, each with its
-    /// label; the unkeyed ones count by being there.
+    /// label. The layer of the label counts with its keys, and so do those below that
+    /// [add](crate::NodeMut::adds_connection); the others count by being there.
     pub(crate) fn key(self, bit: u64, label: &str) -> Option<FlowKey> {
         let of = self.0?;
         let mark = self.labelled(bit, label)?;
@@ -2305,7 +2268,7 @@ impl<'a> Marks<'a> {
                 _ => continue,
             };
             let entry = &of.entries[entry];
-            if !mark.at.keyed {
+            if mark.at.tag != last && !mark.at.adds.unwrap_or(entry.adds) {
                 key.push_unkeyed(label, entry.protocol);
                 continue;
             }
@@ -2419,9 +2382,9 @@ impl ZoneHash {
         }
     }
 
-    /// Its protocol, then its keys: the pairs of endpoints in one order, whichever way
-    /// the packet goes, then the others.
-    fn add_layer(&mut self, entry: &Entry, keys: &[Key<'_>]) {
+    /// Its protocol, then the pairs of its endpoints in one order, whichever way the
+    /// packet goes, then its identity.
+    fn add_identity(&mut self, entry: &Entry, keys: &[Key<'_>]) {
         self.add(&entry.protocol.number().to_le_bytes());
         let find = |id: FieldId| keys.iter().find(|key| key.id() == id).map(Key::bytes);
         let (mut a, mut b) = (Vec::new(), Vec::new());
@@ -2434,73 +2397,40 @@ impl ZoneHash {
         let (low, high) = if a <= b { (a, b) } else { (b, a) };
         self.add(&low);
         self.add(&high);
-        let paired = |id: FieldId| entry.endpoints.iter().any(|(x, y)| *x == id || *y == id);
-        for key in keys.iter().filter(|key| !paired(key.id())) {
+        for key in keys.iter().filter(|key| entry.identity.contains(&key.id())) {
             self.add(key.bytes());
         }
     }
 }
 
-/// The zone of the connection whose layer is the step at `index`: the keys of the
-/// labelled layers of the first graph of zones whose path ends there, or else the
-/// zone keys of the layers below. 0 for none.
+/// What tells apart the connection whose layer is the step at `index`, beyond its own
+/// endpoints and those of `lower`, the nearest layer below that adds with endpoints:
+/// the endpoints, in one order, and the identities of the other layers below that add,
+/// such as the outer addresses of a tunnel, a VLAN's ID or a VXLAN's VNI. 0 for none.
 fn zone_of<S>(
     setup: &Setup<S>,
-    (steps, matching): (&[Step], &Matching),
+    steps: &[Step],
     keys: &[Key<'_>],
-    index: usize,
+    (index, lower): (usize, Option<Place>),
 ) -> u64 {
     let entries = setup.registry.entries();
-    let layer = |at: usize| match steps.get(at) {
-        Some(Step::Layer {
-            place, keys: own, ..
-        }) => Some((&entries[place.entry], &keys[own.clone()])),
-        _ => None,
-    };
-    let zones = &setup.zones;
     let mut hash = ZoneHash::new();
-    if !zones.graphs.is_empty() {
-        // Each graph's path, innermost layer first: where it ends, then its labels.
-        let mut path = Vec::new();
-        let graphs = &zones.graphs;
-        matching.path_in(graphs, 0..graphs.len(), true, |at| path.push(at));
-        let ends_here = |graph: usize| {
-            path.iter()
-                .find(|at| at.index == graph)
-                .is_some_and(|at| at.tag == index)
-        };
-        if let Some(graph) = (0..graphs.len()).find(|graph| ends_here(*graph)) {
-            let wanted = &zones.labels[graph];
-            let mut labelled: Vec<_> = path
-                .iter()
-                .filter(|at| {
-                    at.index == graph && at.label.is_some_and(|label| wanted.contains(&label))
-                })
-                .map(|at| at.tag)
-                .collect();
-            labelled.sort_unstable();
-            labelled.dedup();
-            let mut any = false;
-            for (entry, own) in labelled.into_iter().filter_map(layer) {
-                hash.add_layer(entry, own);
-                any = true;
-            }
-            return if any { hash.0 } else { 0 };
-        }
-    }
-    if !zones.declared {
-        return 0;
-    }
     let mut any = false;
-    for at in 0..index {
-        let Some((entry, own)) = layer(at) else {
+    for step in &steps[..index.min(steps.len())] {
+        let Step::Layer {
+            place,
+            adds: true,
+            keys: own,
+            ..
+        } = step
+        else {
             continue;
         };
-        for key in own.iter().filter(|key| entry.zones.contains(&key.id())) {
-            hash.add(&entry.protocol.number().to_le_bytes());
-            hash.add(key.bytes());
-            any = true;
+        if lower.is_some_and(|lower| lower == *place) {
+            continue;
         }
+        hash.add_identity(&entries[place.entry], &keys[own.clone()]);
+        any = true;
     }
     if any { hash.0 } else { 0 }
 }

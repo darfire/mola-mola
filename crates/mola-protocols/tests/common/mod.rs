@@ -319,14 +319,6 @@ impl<C: Send + 'static, T> Pair<C, T> {
         self.engine(|builder| builder.memory(bytes))
     }
 
-    pub fn connection_zone(
-        self,
-        graph: &Graph,
-        labels: impl IntoIterator<Item = &'static str>,
-    ) -> Self {
-        self.engine(|builder| builder.connection_zone(graph, labels))
-    }
-
     /// Adds another tap.
     pub fn tap<D: Send + 'static, K: Threads>(
         self,

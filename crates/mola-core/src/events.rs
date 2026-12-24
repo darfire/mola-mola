@@ -90,8 +90,8 @@ impl<'a, T> Notice<'a, T> {
     }
 
     /// Whose traffic this is, up to the layer with this label: the protocols of the layers
-    /// on the calling tap's filter's way there, and their keys, but for those of
-    /// [unkeyed](crate::NodeMut::unkeyed) ones. Both directions of a flow have equal keys.
+    /// on the calling tap's graph's way there, and the keys of that layer and of those
+    /// that [add to connections](crate::NodeMut::adds_connection). Both directions of a flow have equal keys.
     ///
     /// ```
     /// # use mola_core::*;

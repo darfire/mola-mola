@@ -50,6 +50,10 @@ impl PacketDissector for Vlan {
         VLAN
     }
 
+    fn adds_connection(&self) -> bool {
+        true
+    }
+
     fn carries(&self) -> Option<&'static [Carries]> {
         Some(&[Carries::Numbers(crate::ethernet::ETHERNET)])
     }
@@ -62,7 +66,7 @@ impl PacketDissector for Vlan {
         &[ID]
     }
 
-    fn zones(&self) -> &'static [FieldId] {
+    fn identity(&self) -> &'static [FieldId] {
         &[ID]
     }
 

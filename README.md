@@ -133,11 +133,11 @@ use mola_protocols::{ipv4::Ipv4, registry, tcp::Tcp, vxlan::Vxlan};
 let flows = Tap::new(HashMap::new())
     // TCP inside VXLAN; only the inner layers make up the flow.
     .graph(|g| {
-        g.start(Ethernet::new()).unkeyed()
-            .then(Ipv4::new()).unkeyed()
-            .then(Udp::new()).with(udp::DST_PORT, 4789u16).unkeyed()
-            .then(Vxlan::new()).unkeyed()
-            .then(Ethernet::new()).unkeyed()
+        g.start(Ethernet::new())
+            .then(Ipv4::new()).adds_connection(false)
+            .then(Udp::new()).with(udp::DST_PORT, 4789u16)
+            .then(Vxlan::new()).adds_connection(false)
+            .then(Ethernet::new())
             .then(Ipv4::new())
             .then(Tcp::new()).label("inner");
     })

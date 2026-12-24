@@ -12,12 +12,14 @@
 //!
 //! For the first request it lists the layers of its [stack](mola_core::Stack), each with
 //! the [key](mola_core::FlowKey) of the flow up to there, which has every layer before it:
-//! the whole key of the first, then what each adds. Then the source address of its
+//! the whole key of the first, then what each adds. A layer's own keys count; those of
+//! the layers below only if they [add](mola_core::PacketDissector::adds_connection) to
+//! what is above them, as IP and VLAN tags do and Ethernet does not. Then the source address of its
 //! innermost IPv6, and one line for each request.
 //!
 //! With a layer, the first request that has it [drops](mola_core::StackLayer::drop) the
-//! flow at that layer: packet layers by protocol, such as `vlan` (that VLAN between those
-//! MAC addresses, while other VLANs go on) or `tcp`, those of streams by protocol, such as
+//! flow at that layer: packet layers by protocol, such as `vlan` (that VLAN, while other
+//! VLANs go on) or `tcp`, those of streams by protocol, such as
 //! `http2`, or as `http2[]` for one of its streams. `:2` names the second of the same
 //! name from the outside, such as `ipv6:2` for the inner IPv6 of a tunnel. The requests
 //! of that flow that come after are not seen.

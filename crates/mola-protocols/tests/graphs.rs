@@ -405,8 +405,11 @@ impl PacketDissector for CountingIpv4 {
     fn keys(&self) -> &'static [FieldId] {
         ipv4::Ipv4.keys()
     }
-    fn zones(&self) -> &'static [FieldId] {
-        ipv4::Ipv4.zones()
+    fn identity(&self) -> &'static [FieldId] {
+        ipv4::Ipv4.identity()
+    }
+    fn adds_connection(&self) -> bool {
+        ipv4::Ipv4.adds_connection()
     }
     fn events(&self) -> &'static [EventId] {
         ipv4::Ipv4.events()
