@@ -4,7 +4,7 @@ mod common;
 use common::{Pair, one, pair};
 
 use mola_core::*;
-use mola_protocols::{dns, http, ipv4, tcp, udp};
+use mola_protocols::{dns, http, ipv4, ipv4::Ipv4, tcp, udp, udp::Udp};
 
 const A: [u8; 4] = [10, 0, 0, 1];
 const B: [u8; 4] = [10, 0, 0, 2];
@@ -96,9 +96,18 @@ fn names(stack: Stack<'_>) -> String {
     names.join(" > ")
 }
 
+/// DNS over UDP, maybe in IP in IP, and HTTP over TCP.
+fn graph<C>(g: &GraphBuilder<C>) {
+    let ip = g.start(Ipv4);
+    ip.branch().then(Udp).maybe(dns::Dns);
+    ip.branch().then(tcp::Tcp).then(http::Http::new());
+    ip.branch().then(Ipv4).then(Udp).then(dns::Dns);
+}
+
 /// Every event that can have layers, with them.
 fn logging() -> Pair<Vec<String>> {
     pair(mola_protocols::registry(), Default::default())
+        .graph(graph)
         .on(udp::LAYER, |log: &mut Vec<String>, e| {
             log.push(format!("udp layer: {}", names(e.stack())));
         })
@@ -175,6 +184,7 @@ fn packet_layers_then_the_connection_then_streams() {
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
         Tap::new(Vec::new())
+            .graph(graph)
             .on(CONNECTION_START, |log: &mut Vec<String>, e| {
                 let stack = e.stack();
                 let tcp = stack.packet().last().unwrap();
@@ -234,12 +244,14 @@ fn reassembled_layers_follow_the_completing_fragment() {
     let packets = packets(&datas);
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
-        Tap::new(Vec::new()).on(dns::QUERY, |log: &mut Vec<String>, e| {
-            for layer in e.stack().packet() {
-                let whole = matches!(layer.origin, Origin::Reassembled(_));
-                log.push(format!("{} {whole}", layer.protocol));
-            }
-        }),
+        Tap::new(Vec::new())
+            .graph(graph)
+            .on(dns::QUERY, |log: &mut Vec<String>, e| {
+                for layer in e.stack().packet() {
+                    let whole = matches!(layer.origin, Origin::Reassembled(_));
+                    log.push(format!("{} {whole}", layer.protocol));
+                }
+            }),
     )
     .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets));
@@ -272,11 +284,13 @@ fn layers_say_what_they_carry() {
     let datas = http_request();
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
-        Tap::new(Vec::new()).on(PACKET, |log: &mut Vec<String>, e| {
-            for layer in e.packet_layers() {
-                log.push(format!("{} {:?}", layer.protocol, layer.payload));
-            }
-        }),
+        Tap::new(Vec::new())
+            .graph(graph)
+            .on(PACKET, |log: &mut Vec<String>, e| {
+                for layer in e.packet_layers() {
+                    log.push(format!("{} {:?}", layer.protocol, layer.payload));
+                }
+            }),
     )
     .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
@@ -361,21 +375,23 @@ fn layers_of_keys_can_be_replaced() {
     let datas = queries();
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
-        Tap::new((Vec::new(), None)).on(dns::QUERY, |seen: &mut Seen, e| {
-            let key = layer(e, udp::UDP).key();
-            let Some(first) = &seen.1 else {
-                seen.1 = Some(key);
-                return;
-            };
-            let other = key.replace_at_protocol(udp::UDP, first);
-            let address = key.replace_at_protocol(ipv4::IPV4, first);
-            seen.0.push(format!(
-                "{} ports {} addresses {}",
-                e.packet,
-                other == *first,
-                address == *first
-            ));
-        }),
+        Tap::new((Vec::new(), None))
+            .graph(graph)
+            .on(dns::QUERY, |seen: &mut Seen, e| {
+                let key = layer(e, udp::UDP).key();
+                let Some(first) = &seen.1 else {
+                    seen.1 = Some(key);
+                    return;
+                };
+                let other = key.replace_at_protocol(udp::UDP, first);
+                let address = key.replace_at_protocol(ipv4::IPV4, first);
+                seen.0.push(format!(
+                    "{} ports {} addresses {}",
+                    e.packet,
+                    other == *first,
+                    address == *first
+                ));
+            }),
     )
     .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
@@ -441,31 +457,33 @@ fn layers_of_keys_are_named_by_the_stack() {
     ];
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
-        Tap::new((Vec::new(), None)).on(dns::QUERY, |seen: &mut Seen, e| {
-            seen.0.push(e.packet.to_string());
-            let stack = e.stack();
-            let outer = stack.packet().next().unwrap();
-            let udp = layer(e, udp::UDP);
-            let Some(first) = &seen.1 else {
-                // This inner flow through any tunnel; not the inner addresses instead.
-                let key = udp.key();
-                let shown = |key: FlowKey| format!("{key:?}");
-                let ports = "udp src_port=5000 dst_port=53]";
-                let inner = "ipv4 src=10.0.0.1 dst=10.0.0.2";
-                assert_eq!(
-                    shown(key.without_layer(&outer)),
-                    format!("[any, {inner}, {ports}")
-                );
-                // By protocol, the innermost goes.
-                let by_protocol = shown(key.without_protocol(ipv4::IPV4));
-                assert_eq!(by_protocol, format!("[{inner}, any, {ports}"));
-                seen.1 = Some(key);
-                return;
-            };
-            // The first's outer addresses make this one the same.
-            let same = udp.key().replace_layer(&outer, first) == *first;
-            seen.0.push(format!("same {same}"));
-        }),
+        Tap::new((Vec::new(), None))
+            .graph(graph)
+            .on(dns::QUERY, |seen: &mut Seen, e| {
+                seen.0.push(e.packet.to_string());
+                let stack = e.stack();
+                let outer = stack.packet().next().unwrap();
+                let udp = layer(e, udp::UDP);
+                let Some(first) = &seen.1 else {
+                    // This inner flow through any tunnel; not the inner addresses instead.
+                    let key = udp.key();
+                    let shown = |key: FlowKey| format!("{key:?}");
+                    let ports = "udp src_port=5000 dst_port=53]";
+                    let inner = "ipv4 src=10.0.0.1 dst=10.0.0.2";
+                    assert_eq!(
+                        shown(key.without_layer(&outer)),
+                        format!("[any, {inner}, {ports}")
+                    );
+                    // By protocol, the innermost goes.
+                    let by_protocol = shown(key.without_protocol(ipv4::IPV4));
+                    assert_eq!(by_protocol, format!("[{inner}, any, {ports}"));
+                    seen.1 = Some(key);
+                    return;
+                };
+                // The first's outer addresses make this one the same.
+                let same = udp.key().replace_layer(&outer, first) == *first;
+                seen.0.push(format!("same {same}"));
+            }),
     )
     .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));

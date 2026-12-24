@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use mola_core::*;
-use mola_protocols::tcp;
+use mola_protocols::{ipv4::Ipv4, tcp};
 
 mod common;
 use common::{One, Pair, pair};
@@ -82,6 +82,9 @@ impl Streams {
 
     fn builder() -> Pair<Self> {
         pair(mola_protocols::registry(), Default::default())
+            .graph(|g| {
+                g.start(Ipv4).then(tcp::Tcp);
+            })
             .on(tcp::STREAM_DATA, |streams: &mut Self, data| {
                 let len = data.bytes.len() as u64;
                 let text = streams.follow(data.connection, data.direction, data.offset, len);

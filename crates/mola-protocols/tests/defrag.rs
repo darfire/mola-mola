@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use common::{Event, EventKind, keep_layers, layers, names};
 use mola_core::*;
-use mola_protocols::{ipv4, udp};
+use mola_protocols::ipv6_ext::Ipv6Fragment;
+use mola_protocols::{ipv4, ipv6::Ipv6, udp};
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -373,7 +374,12 @@ fn fragments_cut_short_by_the_capture_are_left_apart() {
 fn reassembly_allocates_nothing_once_warmed_up() {
     let mut mola = one(
         Mola::new(mola_protocols::registry()),
-        Tap::new(0).on(udp::LAYER, |count, _| *count += 1),
+        Tap::new(0)
+            .graph(|g| {
+                g.start(ipv4::Ipv4).then(udp::Udp);
+                g.start(Ipv6).maybe(Ipv6Fragment).then(udp::Udp);
+            })
+            .on(udp::LAYER, |count, _| *count += 1),
     )
     .unwrap();
     let mut sets = Vec::new();

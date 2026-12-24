@@ -24,6 +24,12 @@ thread_local! {
 
 struct Chat;
 
+impl Protocol for Chat {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
+    }
+}
+
 impl PacketDissector for Chat {
     fn protocol(&self) -> ProtocolId {
         CHAT
@@ -64,6 +70,12 @@ impl PacketDissector for Chat {
 
 /// The same over a TCP stream.
 struct ChatStream;
+
+impl Protocol for ChatStream {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
+}
 
 impl StreamProtocol for ChatStream {
     fn protocol(&self) -> ProtocolId {
@@ -165,6 +177,11 @@ type Log = Vec<String>;
 #[test]
 fn protocols_report_their_own_events() {
     let mut mola = chat()
+        .graph(|g| {
+            let ip = g.start(ethernet::Ethernet).then(ipv4::Ipv4);
+            ip.branch().then(udp::Udp).then(Chat);
+            ip.branch().then(tcp::Tcp).then(ChatStream);
+        })
         .on(HELLO, |log: &mut Log, event| {
             let name = event.value(NAME).unwrap();
             let bytes = std::str::from_utf8(event.bytes).unwrap();

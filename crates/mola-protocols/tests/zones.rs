@@ -5,6 +5,9 @@ use mola_core::*;
 
 mod common;
 use common::{Pair, pair};
+use mola_protocols::ethernet::Ethernet;
+use mola_protocols::ipv4::Ipv4;
+use mola_protocols::udp::Udp;
 use mola_protocols::{ethernet, ipv4, registry, udp, vlan, vxlan};
 
 const A: [u8; 4] = [10, 0, 0, 1];
@@ -118,7 +121,10 @@ fn vlans_tell_connections_apart() {
         // The reply, in the same VLAN.
         frame(true, Some(10), &datagram(true)),
     ];
-    assert_eq!(connections(engine(), LinkType::ETHERNET, &datas), 3);
+    let builder = engine().graph(|g| {
+        g.start(Ethernet).maybe(vlan::Vlan).then(Ipv4).then(Udp);
+    });
+    assert_eq!(connections(builder, LinkType::ETHERNET, &datas), 3);
 }
 
 #[test]
@@ -127,7 +133,11 @@ fn vxlan_networks_tell_connections_apart() {
     // The reply, from another outer port and the other end, is the same. Each
     // direction of the outer UDP is a connection of its own, which does not count here.
     let inside = |stack: &Stack<'_>| stack.contains(vxlan::VXLAN);
-    assert_eq!(counted(engine(), LinkType::ETHERNET, &datas, inside), 2);
+    let builder = engine().graph(|g| {
+        let outer = g.start(Ethernet).then(Ipv4).then(Udp);
+        outer.then(vxlan::Vxlan).then(Ethernet).then(Ipv4).then(Udp);
+    });
+    assert_eq!(counted(builder, LinkType::ETHERNET, &datas, inside), 2);
 }
 
 #[test]
@@ -137,7 +147,10 @@ fn a_node_can_leave_its_layer_out() {
         frame(true, Some(20), &datagram(true)),
     ];
     // Each direction in its own VLAN, as on a capture of several links.
-    assert_eq!(connections(engine(), LinkType::ETHERNET, &datas), 2);
+    let builder = engine().graph(|g| {
+        g.start(Ethernet).then(vlan::Vlan).then(Ipv4).then(Udp);
+    });
+    assert_eq!(connections(builder, LinkType::ETHERNET, &datas), 2);
     let builder = engine().graph(|g| {
         g.start(ethernet::ETHERNET)
             .then_with(vlan::VLAN, |n| n.adds_connection(false))
@@ -157,7 +170,10 @@ fn outer_addresses_count() {
         tunnel((B, C), true),
     ];
     // Each tunnel is told apart by its ends.
-    assert_eq!(connections(engine(), LinkType::IPV4, &datas), 2);
+    let builder = engine().graph(|g| {
+        g.start(Ipv4).then(Ipv4).then(Udp);
+    });
+    assert_eq!(connections(builder, LinkType::IPV4, &datas), 2);
     // Unless the outer layer adds nothing, as for tunnels whose ends differ by path.
     let builder = engine().graph(|g| {
         g.start(ipv4::IPV4)

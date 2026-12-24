@@ -2,7 +2,10 @@
 
 use common::{Pair, distribution_keys, pair};
 use mola_core::*;
-use mola_protocols::{dns, icmp, icmpv6, ipv4, registry, tcp, udp};
+use mola_protocols::ipv6_ext::{Ipv6Options, Ipv6Routing};
+use mola_protocols::{
+    dns, ethernet::Ethernet, icmp, icmpv6, ipv4, ipv6::Ipv6, registry, tcp, udp, vxlan::Vxlan,
+};
 
 mod common;
 
@@ -87,8 +90,24 @@ fn packet(number: u64, data: &[u8], checksums: Checksums) -> Packet<'_> {
     }
 }
 
+/// TCP, UDP, maybe with DNS or VXLAN, and ICMP, over IPv4 and IPv6 with routing and
+/// destination options.
+fn graph<C>(g: &GraphBuilder<C>) {
+    let v4 = g.start(ipv4::Ipv4);
+    v4.branch().then(tcp::Tcp);
+    let udp = v4.branch().then(udp::Udp);
+    udp.branch().maybe(dns::Dns);
+    let inner = udp.branch().then(Vxlan).then(Ethernet).then(ipv4::Ipv4);
+    inner.then(udp::Udp).then(dns::Dns);
+    v4.branch().then(icmp::Icmp);
+    let v6 = g.start(Ipv6).maybe(Ipv6Routing).maybe(Ipv6Options);
+    v6.branch().then(tcp::Tcp);
+    v6.branch().then(udp::Udp);
+    v6.branch().then(icmpv6::Icmpv6);
+}
+
 fn builder() -> Pair<Vec<String>> {
-    let mut builder = pair(registry(), Vec::new());
+    let mut builder = pair(registry(), Vec::new()).graph(graph);
     for id in [
         ipv4::BAD_CHECKSUM,
         tcp::BAD_CHECKSUM,
@@ -335,6 +354,7 @@ fn workers_agree() {
         .map(|(number, data)| packet(number, data, Checksums::Unknown))
         .collect();
     let mola = pair(registry(), Default::default())
+        .graph(graph)
         .on(tcp::BAD_CHECKSUM, |log: &mut Vec<u64>, event| {
             log.push(event.packet);
         })
@@ -386,6 +406,7 @@ fn forged_segments_stay_out_of_the_stream() {
         (true, ["bad 2", "bad 4", "GET /secret", " HTTP"]),
     ] {
         let builder = pair(registry(), Default::default())
+            .graph(graph)
             .on(tcp::STREAM_DATA, |log: &mut Vec<String>, data| {
                 log.push(String::from_utf8_lossy(&data.bytes).into_owned());
             })
@@ -425,6 +446,7 @@ fn nothing_inside_is_looked_at() {
     let tunnel = v4(17, &udp_to(&V4, 4789, &vxlan));
     let run = |data: &[u8], verify| {
         let builder = pair(registry(), Default::default())
+            .graph(graph)
             .on(dns::QUERY, |log: &mut Vec<String>, _| {
                 log.push("query".into())
             })
@@ -521,10 +543,12 @@ fn forged_fragments_change_nothing() {
         .map(|(number, data)| packet(number, data, Checksums::Unknown))
         .collect();
     let count = |workers, verify: bool| {
-        let builder =
-            pair(registry(), Default::default()).on(udp::LAYER, |found: &mut u64, layer| {
+        let builder = pair(registry(), Default::default()).graph(graph).on(
+            udp::LAYER,
+            |found: &mut u64, layer| {
                 *found += u64::from(layer.error.is_none() && layer.len == 108);
-            });
+            },
+        );
         // Some are complete, but with what was forged.
         let builder = builder.on(udp::BAD_CHECKSUM, |found, _| *found -= 1);
         let builder = match verify {
@@ -542,7 +566,9 @@ fn forged_fragments_change_nothing() {
             .states
             .iter()
             .sum();
-        (found, metrics.read().total().bad_checksums)
+        // Several workers have them filtered out first, as no datagram comes of them.
+        let run = metrics.read();
+        (found, run.total().bad_checksums + run.filtered_out)
     };
     for workers in [1, 4] {
         assert_eq!(count(workers, true), (40, 80), "{workers}");
@@ -555,6 +581,7 @@ fn what_cannot_be_checked_is_let_through() {
     let mut data = segment(1, ACK, b"hello", false);
     let count = |data: &[u8], checksums| {
         let builder = pair(registry(), Default::default())
+            .graph(graph)
             .on(tcp::STREAM_DATA, |log: &mut Vec<String>, _| {
                 log.push("data".into());
             })

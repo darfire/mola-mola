@@ -2,7 +2,7 @@
 
 use common::{Pair, distribution_keys, pair};
 use mola_core::*;
-use mola_protocols::{registry, tcp};
+use mola_protocols::{ipv4::Ipv4, registry, tcp};
 
 mod common;
 
@@ -53,8 +53,14 @@ fn at<T>(notice: &Notice<'_, T>, direction: Direction) -> String {
     format!("{} {sender}", notice.packet)
 }
 
+/// TCP over IPv4.
+fn graph<C>(g: &GraphBuilder<C>) {
+    g.start(Ipv4).then(tcp::Tcp);
+}
+
 fn everything() -> Pair<Log> {
     pair(registry(), Default::default())
+        .graph(graph)
         .on(tcp::STREAM_RETRANSMISSION, |log: &mut Log, e| {
             log.push(format!(
                 "{}: {} again at {}",
@@ -129,7 +135,7 @@ fn one_finding_alone_is_enough_to_follow_streams() {
         packets(&datas).iter().for_each(|p| mola.process(p));
         (mola.connection_stats().started, mola.finish())
     };
-    let mola = || pair(registry(), Default::default());
+    let mola = || pair(registry(), Default::default()).graph(graph);
     assert_eq!(
         count(mola().on(tcp::STREAM_RETRANSMISSION, |n, _| *n += 1)),
         (1, 2)

@@ -73,8 +73,16 @@ fn packets(datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
     (1..).zip(datas).map(|(n, data)| packet(n, data)).collect()
 }
 
+/// TLS over TCP, and DNS over UDP.
+fn graph<C>(g: &GraphBuilder<C>) {
+    let ip = g.start(ipv4::Ipv4);
+    ip.branch().then(tcp::Tcp).maybe(tls::Tls::new());
+    ip.branch().then(udp::Udp).maybe(dns::Dns);
+}
+
 fn builder() -> Pair<u64> {
     pair(registry(), Default::default())
+        .graph(graph)
         .on(CONNECTION_END, |ends: &mut u64, _| *ends += 1)
         .on(tcp::STREAM_DATA, |_, _| {})
         .on(dns::QUERY, |_, _| {})
@@ -162,14 +170,15 @@ fn the_distributor_counts_too() {
         .unwrap();
     assert_eq!(metrics.read(), now);
 
-    // A key that panics at 100 packets, and a callback at 10 others.
+    // A key that panics at 100 packets, and a callback at 10 others, segments to port 80:
+    // the tap gets no fragment that stays alone.
     let key = DistributionKey::custom(|layer, key| {
         key.add(layer.value(udp::SRC_PORT));
         assert!(layer.value(tcp::DST_PORT) != Some(443u16.into()), "key");
         Walk::Continue
     });
     let parallel = builder()
-        .on(PACKET, |_, event| assert!(event.packet.number % 70 != 0))
+        .on(PACKET, |_, event| assert!(event.packet.number % 70 != 1))
         .on(PANICKED, |_, _| {})
         .parallel(2, [key])
         .unwrap();

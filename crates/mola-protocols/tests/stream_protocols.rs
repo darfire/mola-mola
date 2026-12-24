@@ -1,7 +1,7 @@
 //! Protocols in streams, with a made-up one.
 
 use mola_core::*;
-use mola_protocols::{registry, tcp, udp};
+use mola_protocols::{ipv4::Ipv4, registry, tcp, udp};
 
 mod common;
 use common::{Pair, one, pair};
@@ -26,6 +26,17 @@ const JOINED: EventId = EventId::new(NOTES, "joined");
 struct Notes;
 
 struct Reader;
+
+impl Protocol for Notes {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
+}
+
+/// Notes over TCP.
+fn graph<C>(g: &GraphBuilder<C>) {
+    g.start(Ipv4).then(tcp::Tcp).then(Notes);
+}
 
 impl StreamProtocol for Notes {
     fn protocol(&self) -> ProtocolId {
@@ -188,6 +199,7 @@ fn notes() -> Pair<Log> {
         .register_stream(Notes)
         .bind(tcp::service(PORT), NOTES);
     pair(registry, Default::default())
+        .graph(graph)
         .on(NOTE, log)
         .on(LARGE, log)
         .on(JOINED, log)
@@ -249,16 +261,18 @@ fn fields_are_found_when_asked_for() {
     registry.register_stream(Notes);
     let mut mola = one(
         Mola::new(registry),
-        Tap::new(Log::new()).on(NOTE, |log: &mut Log, note| {
-            assert_eq!(note.value(LENGTH), Some(2u8.into()));
-            assert_eq!(note.value(tcp::SRC_PORT), None);
-            let text = note.field(TEXT).unwrap();
-            assert_eq!(text.range(), 2..4, "within the event's bytes");
-            log.push(format!("{} {}", note.protocol, text.value()));
-            let owned = note.layer.clone().into_owned();
-            assert_eq!(owned.fields().len(), 2);
-            assert_eq!(owned, note.layer);
-        }),
+        Tap::new(Log::new())
+            .graph(graph)
+            .on(NOTE, |log: &mut Log, note| {
+                assert_eq!(note.value(LENGTH), Some(2u8.into()));
+                assert_eq!(note.value(tcp::SRC_PORT), None);
+                let text = note.field(TEXT).unwrap();
+                assert_eq!(text.range(), 2..4, "within the event's bytes");
+                log.push(format!("{} {}", note.protocol, text.value()));
+                let owned = note.layer.clone().into_owned();
+                assert_eq!(owned.fields().len(), 2);
+                assert_eq!(owned, note.layer);
+            }),
     )
     .unwrap();
     // Nothing is bound to the port: the bytes tell.
@@ -391,7 +405,10 @@ fn only_wanted_protocols_are_followed() {
     registry
         .register_stream(Notes)
         .bind(tcp::service(PORT), NOTES);
-    let mut mola = one(Mola::new(registry), Tap::new(()).on(udp::LAYER, |(), _| {})).unwrap();
+    let udp = Tap::new(()).graph(|g| {
+        g.start(Ipv4).then(udp::Udp);
+    });
+    let mut mola = one(Mola::new(registry), udp.on(udp::LAYER, |(), _| {})).unwrap();
     let datas = [ask(0, b"\x02nhi")];
     packets(&datas).iter().for_each(|p| mola.process(p));
     assert_eq!(mola.connection_stats(), ConnectionStats::default());
