@@ -218,8 +218,11 @@ Packets that fit no key go to any worker.
 ## Examples
 
 ```sh
-cargo run --release --example server_names -- capture.pcap [workers]
+cargo run --release -p mola-afpacket --example live_names -- lo 10
 ```
+
+The two of mola-afpacket run; the others are in mola-cli, off with it until its
+redesign.
 
 | Example | What it shows |
 |---|---|

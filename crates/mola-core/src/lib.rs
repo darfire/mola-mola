@@ -2,12 +2,14 @@
 //! for Minimal-Overhead Lazy Analysis, Many Observers Listening Along.
 //!
 //! This crate performs no I/O. Files, live capture and host applications all
-//! feed the same [`Mola`]. Its filter and the events that callbacks are registered
-//! for decide how far it looks, and a [`Registry`] holds the dissectors it can use.
+//! feed the same [`Mola`]. The taps' graphs, and the events their nodes wait for,
+//! decide how far it looks: nothing past a graph's nodes is parsed. A [`Registry`]
+//! holds the dissectors it can use.
 //! [`Parallel`] does the same on several threads, with packets from any [`Capture`].
 //!
-//! Several analyses can share one engine, each a [`Tap`] with its own state,
-//! filter and callbacks, while packets are read and dissected once for all of them.
+//! Several analyses can share one engine, each a [`Tap`] with its own state and a
+//! graph with callbacks on its nodes, while packets are read and dissected once for all
+//! of them.
 //! A tap whose graph has a node that carries connections, such as TCP, keeps the flows
 //! of those connections to itself.
 

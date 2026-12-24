@@ -25,8 +25,9 @@ pub(crate) type Graphs = (Option<Vec<Graph>>, Option<Graph>);
 /// The most taps in one engine.
 pub const MAX_TAPS: usize = 63;
 
-/// One analysis of the packets: its own state, the [graph](Self::graph) of the
-/// traffic it wants, and callbacks that work with it. An engine runs any number of
+/// One analysis of the packets: its own state, and the [graph](Self::graph) of the
+/// traffic it wants, whose nodes carry its callbacks. A tap without a graph sees every
+/// packet, through [`inspect`](Self::inspect) alone. An engine runs any number of
 /// them, and analyzes packets once for all.
 ///
 /// ```
@@ -53,8 +54,6 @@ pub const MAX_TAPS: usize = 63;
 /// In a [parallel](crate::Parallel) run, each worker makes its own state, so taps
 /// there are made with [`per_worker`](Self::per_worker), and
 /// [`Parallel::take`](crate::Parallel::take) gives the states back.
-///
-/// The `taps` example of `mola-cli` runs two on one capture.
 pub struct Tap<C, K = OneThread> {
     state: Start<C>,
     kind: PhantomData<K>,
@@ -227,7 +226,7 @@ impl<C: Send + 'static, K> Tap<C, K> {
     /// protocols may follow which, and, node by node, the events it waits for; see
     /// [`GraphBuilder`](crate::GraphBuilder). [Graphs made
     /// beforehand](crate::GraphBuilder::include) can be part of it. Without a graph, a
-    /// tap wants everything.
+    /// tap gets every packet, for [`inspect`](Self::inspect).
     ///
     /// The tap gets only packets that match the graph, as [`Graph`] says; the others
     /// cause it no events, not even on the nodes that took some of their layers. Other
