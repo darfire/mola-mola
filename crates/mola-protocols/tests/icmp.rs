@@ -31,38 +31,44 @@ fn shown(link_type: LinkType, packet: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn log(log: &mut Vec<String>, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+    log.push(event.id.to_string());
+}
+
 fn events(link_type: LinkType, packet: &[u8]) -> Vec<String> {
     let registry = registry();
-    let mut tap = Tap::new(Vec::new()).graph(|g| {
-        g.start(Ipv4).then(icmp::Icmp);
-        g.start(Ipv6).then(icmpv6::Icmpv6);
+    let tap = Tap::new(Vec::new()).graph(|g| {
+        let v4 = g.start(Ipv4).then(icmp::Icmp);
+        let v6 = g.start(Ipv6).then(icmpv6::Icmpv6);
+        for id in [
+            icmp::ECHO_REQUEST,
+            icmp::ECHO_REPLY,
+            icmp::UNREACHABLE,
+            icmp::REDIRECT,
+            icmp::TIME_EXCEEDED,
+            icmp::PARAMETER_PROBLEM,
+        ] {
+            v4.on(id, log);
+        }
+        for id in [
+            icmpv6::UNREACHABLE,
+            icmpv6::PACKET_TOO_BIG,
+            icmpv6::TIME_EXCEEDED,
+            icmpv6::PARAMETER_PROBLEM,
+            icmpv6::ECHO_REQUEST,
+            icmpv6::ECHO_REPLY,
+            icmpv6::LISTENER_QUERY,
+            icmpv6::LISTENER_REPORT,
+            icmpv6::LISTENER_DONE,
+            icmpv6::ROUTER_SOLICITATION,
+            icmpv6::ROUTER_ADVERTISEMENT,
+            icmpv6::NEIGHBOR_SOLICITATION,
+            icmpv6::NEIGHBOR_ADVERTISEMENT,
+            icmpv6::REDIRECT,
+        ] {
+            v6.on(id, log);
+        }
     });
-    for id in [
-        icmp::ECHO_REQUEST.id(),
-        icmp::ECHO_REPLY.id(),
-        icmp::UNREACHABLE.id(),
-        icmp::REDIRECT.id(),
-        icmp::TIME_EXCEEDED.id(),
-        icmp::PARAMETER_PROBLEM.id(),
-        icmpv6::UNREACHABLE.id(),
-        icmpv6::PACKET_TOO_BIG.id(),
-        icmpv6::TIME_EXCEEDED.id(),
-        icmpv6::PARAMETER_PROBLEM.id(),
-        icmpv6::ECHO_REQUEST.id(),
-        icmpv6::ECHO_REPLY.id(),
-        icmpv6::LISTENER_QUERY.id(),
-        icmpv6::LISTENER_REPORT.id(),
-        icmpv6::LISTENER_DONE.id(),
-        icmpv6::ROUTER_SOLICITATION.id(),
-        icmpv6::ROUTER_ADVERTISEMENT.id(),
-        icmpv6::NEIGHBOR_SOLICITATION.id(),
-        icmpv6::NEIGHBOR_ADVERTISEMENT.id(),
-        icmpv6::REDIRECT.id(),
-    ] {
-        tap = tap.on(id, |log: &mut Vec<String>, event| {
-            log.push(event.id.to_string());
-        });
-    }
     let mut mola = one(Mola::new(registry.clone()), tap).unwrap();
     mola.process(&Packet {
         number: 0,

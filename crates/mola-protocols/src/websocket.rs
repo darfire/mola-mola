@@ -5,20 +5,21 @@
 //! upgrade of HTTP/1.1, or in a stream of HTTP/2:
 //!
 //! ```
-//! use mola_core::Tap;
+//! use mola_core::{Notice, ProtocolEvent, Tap};
 //! use mola_protocols::{ethernet, http, http2, ipv4, tcp, websocket};
 //!
-//! Tap::new(Vec::new())
-//!     .graph(|g| {
-//!         let tcp = g.start(ethernet::ETHERNET).then(ipv4::IPV4).then(tcp::TCP);
-//!         (tcp.branch().then(http::Http::new().follow_upgrade()))
-//!             .then(websocket::WebSocket::new());
-//!         (tcp.branch().then(http2::Http2::new().open_streams()))
-//!             .then(websocket::WebSocket::new());
-//!     })
-//!     .on(websocket::TEXT, |messages: &mut Vec<String>, text| {
-//!         messages.push(String::from_utf8_lossy(text.bytes).into_owned());
-//!     });
+//! fn text(messages: &mut Vec<String>, text: &mut Notice<'_, ProtocolEvent<'_>>) {
+//!     messages.push(String::from_utf8_lossy(text.bytes).into_owned());
+//! }
+//! Tap::new(Vec::new()).graph(|g| {
+//!     let tcp = g.start(ethernet::ETHERNET).then(ipv4::IPV4).then(tcp::TCP);
+//!     (tcp.branch().then(http::Http::new().follow_upgrade()))
+//!         .then(websocket::WebSocket::new())
+//!         .on(websocket::TEXT, text);
+//!     (tcp.branch().then(http2::Http2::new().open_streams()))
+//!         .then(websocket::WebSocket::new())
+//!         .on(websocket::TEXT, text);
+//! });
 //! ```
 //!
 //! After bytes went missing from a side, the rest of what it sends is not read.

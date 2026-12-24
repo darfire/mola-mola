@@ -24,10 +24,15 @@ pub const LAYER: OnLayer<Tcp> = OnLayer::of(TCP);
 ///
 /// ```
 /// use mola_core::Tap;
-/// use mola_protocols::tcp;
+/// use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4, tcp};
 ///
-/// Tap::new(0).on(tcp::STREAM_DATA, |total: &mut usize, data| {
-///     *total += data.bytes.len();
+/// Tap::new(0).graph(|g| {
+///     g.start(Ethernet)
+///         .then(Ipv4)
+///         .then(tcp::Tcp)
+///         .on(tcp::STREAM_DATA, |total: &mut usize, data| {
+///             *total += data.bytes.len();
+///         });
 /// });
 /// ```
 pub const STREAM_DATA: OnStreamData<Tcp> = OnStreamData::of(TCP);

@@ -214,28 +214,47 @@ fn streams() -> Pair<Log> {
     streams_in(registry())
 }
 
-/// HTTP/2 over TCP.
-fn graph<C>(g: &GraphBuilder<C>) {
-    g.start(ipv4::Ipv4).then(tcp::Tcp).then(http2::Http2::new());
+type H2<'g, C> = Node<'g, C, http2::Http2>;
+
+/// HTTP/2 over TCP, its node set up by `setup`.
+fn graph<C: 'static>(
+    setup: impl for<'g> FnOnce(H2<'g, C>) -> H2<'g, C>,
+) -> impl FnOnce(&GraphBuilder<C>) {
+    move |g| {
+        g.start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then_with(http2::Http2::new(), setup);
+    }
 }
 
-fn streams_in(registry: Registry) -> Pair<Log> {
-    pair(registry, Default::default())
-        .graph(graph)
-        .on(http2::STREAM_START, log)
+/// Logs what happens to streams.
+fn on_streams(n: H2<'_, Log>) -> H2<'_, Log> {
+    n.on(http2::STREAM_START, log)
         .on(http2::STREAM_END, log)
         .on(http2::STREAM_DATA, log_data)
         .on(http2::RESET, log)
         .on(http2::GOAWAY, log)
 }
 
-fn messages() -> Pair<Log> {
-    pair(registry(), Default::default())
-        .graph(graph)
-        .on(http2::REQUEST, log)
+/// Logs messages.
+fn on_messages(n: H2<'_, Log>) -> H2<'_, Log> {
+    n.on(http2::REQUEST, log)
         .on(http2::RESPONSE, log)
         .on(http2::BODY, log)
         .on(http2::END, log)
+}
+
+fn streams_in(registry: Registry) -> Pair<Log> {
+    pair(registry, Default::default()).graph(graph(on_streams))
+}
+
+/// Messages, and what `more` adds.
+fn messages_and(more: impl for<'g> FnOnce(H2<'g, Log>) -> H2<'g, Log>) -> Pair<Log> {
+    pair(registry(), Default::default()).graph(graph(|n| more(on_messages(n))))
+}
+
+fn messages() -> Pair<Log> {
+    messages_and(|n| n)
 }
 
 fn everything() -> Pair<Log> {
@@ -243,13 +262,9 @@ fn everything() -> Pair<Log> {
 }
 
 fn everything_in(registry: Registry) -> Pair<Log> {
-    streams_in(registry)
-        .on(http2::FRAME, log)
-        .on(http2::SETTINGS, log)
-        .on(http2::REQUEST, log)
-        .on(http2::RESPONSE, log)
-        .on(http2::BODY, log)
-        .on(http2::END, log)
+    pair(registry, Default::default()).graph(graph(|n| {
+        on_messages(on_streams(n).on(http2::FRAME, log).on(http2::SETTINGS, log))
+    }))
 }
 
 /// A request and its answer, with what came before.
@@ -294,9 +309,8 @@ fn paths_and_fields() {
     let header = |event: &Notice<'_, ProtocolEvent<'_>>, name| {
         http::header(event, name).map(|value| value.to_string())
     };
-    let builder = pair(registry(), Default::default())
-        .graph(graph)
-        .on(http2::STREAM_START, move |count: &mut usize, event| {
+    let builder = pair(registry(), Default::default()).graph(graph(|n| {
+        n.on(http2::STREAM_START, move |count: &mut usize, event| {
             check(event, "tcp > http2 > http2[1]");
             assert_eq!(header(event, ":path").unwrap(), "/a");
             assert_eq!(header(event, ":authority").unwrap(), "a.example");
@@ -316,7 +330,8 @@ fn paths_and_fields() {
             assert_eq!(event.bytes, b"HTTP/2 200\r\n\r\n");
             assert_eq!(event.value(http2::VERSION).unwrap().to_string(), "2");
             *count += 1;
-        });
+        })
+    }));
     let mut mola = builder.build().unwrap();
     process(&mut mola, &exchange(), 1400);
     assert_eq!(mola.finish(), 3);
@@ -345,9 +360,8 @@ fn collect() -> Pair<BTreeMap<u64, Seen>> {
     fn of<'s, T>(all: &'s mut BTreeMap<u64, Seen>, event: &Notice<'_, T>) -> &'s mut Seen {
         all.entry(event.stream_id().unwrap_or(0)).or_default()
     }
-    pair(registry(), Default::default())
-        .graph(graph)
-        .on(http2::REQUEST, |all, event| {
+    pair(registry(), Default::default()).graph(graph(|n| {
+        n.on(http2::REQUEST, |all, event| {
             let (method, target) = (event.value(http2::METHOD), event.value(http2::TARGET));
             let head = format!("{} {}", method.unwrap(), target.unwrap());
             of(all, event).heads += &head;
@@ -368,6 +382,7 @@ fn collect() -> Pair<BTreeMap<u64, Seen>> {
             seen.ends += 1;
             seen.trailers.extend(trailer);
         })
+    }))
 }
 
 /// Between programs that know nothing of this one.
@@ -423,11 +438,7 @@ fn frames_take_no_decompression() {
         frame(99, 0, 3, b"unknown"),
         frame(GOAWAY, 0, 0, &[0; 8]),
     ]));
-    let frames = || {
-        pair(registry(), Default::default())
-            .graph(graph)
-            .on(http2::FRAME, log)
-    };
+    let frames = || pair(registry(), Default::default()).graph(graph(|n| n.on(http2::FRAME, log)));
     let expected = [
         "<0 frame 4",
         ">0 frame 4",
@@ -437,7 +448,7 @@ fn frames_take_no_decompression() {
     ];
     assert_eq!(run(frames, &parts), expected);
     // Others find the mistake, and still see all the frames.
-    let (found, stats) = run_in(messages().on(http2::FRAME, log), &parts, 1400);
+    let (found, stats) = run_in(messages_and(|n| n.on(http2::FRAME, log)), &parts, 1400);
     assert_eq!(found, expected);
     assert_eq!(stats.errors, [(http2::HTTP2, 1)]);
 }
@@ -607,7 +618,7 @@ fn tunnels_are_read_as_the_graph_says() {
         frame(DATA, 0, 1, &inside[9..]),
     ]));
     let builder = || {
-        requests(tunnels(), |log: &mut Log, request| {
+        requests(|log: &mut Log, request| {
             let target = http::value(request, http::TARGET).unwrap();
             log.push(format!("{} {target}", request.stack().from_connection()));
         })
@@ -635,35 +646,30 @@ fn tunnel_parts() -> Vec<Part> {
     parts
 }
 
-/// Calls `callback` on requests of HTTP/2, and of HTTP/1.1 in its tunnels.
-fn requests<S: Clone + Send + 'static>(
-    builder: Pair<S>,
-    callback: impl for<'a, 'b> Fn(&'b mut S, &'b mut Notice<'a, ProtocolEvent<'a>>)
+/// Reads HTTP/1.1 in what HTTP/2 tunnels carry, and calls `callback` on requests of
+/// both.
+fn requests(
+    callback: impl for<'a, 'b> Fn(&'b mut Log, &'b mut Notice<'a, ProtocolEvent<'a>>)
     + Clone
     + Send
     + Sync
     + 'static,
-) -> Pair<S> {
-    builder
-        .on(http2::REQUEST, callback.clone())
-        .on(http::REQUEST, callback)
-}
-
-/// Reads HTTP/1.1 in what HTTP/2 tunnels carry.
-fn tunnels() -> Pair<Log> {
+) -> Pair<Log> {
     pair(registry(), Default::default()).graph(|g| {
-        g.start(ipv4::IPV4)
-            .then(tcp::TCP)
+        g.start(ipv4::Ipv4)
+            .then(tcp::Tcp)
             .then(http2::Http2::new().follow_connect())
+            .on(http2::REQUEST, callback.clone())
             .then(Raw::new())
-            .then(http::HTTP);
+            .then(http::Http::new())
+            .on(http::REQUEST, callback);
     })
 }
 
 #[test]
 fn stream_layers_have_keys() {
     let builder = || {
-        requests(tunnels(), |log: &mut Log, request| {
+        requests(|log: &mut Log, request| {
             let keys: Vec<_> = request
                 .stack()
                 .streams()
@@ -701,7 +707,7 @@ fn a_request_that_the_server_makes_up() {
         frame(HEADERS, END_HEADERS, 2, &ok()),
         frame(DATA, END_STREAM, 2, b"css"),
     ]));
-    let found = run(|| messages().on(http2::STREAM_END, log), &parts);
+    let found = run(|| messages_and(|n| n.on(http2::STREAM_END, log)), &parts);
     let expected = [
         "<1 request GET /a",
         "<1 end",
@@ -807,10 +813,9 @@ fn headers_stay_apart() {
     };
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(0)
-            .graph(graph)
-            .on(http2::REQUEST, check)
-            .on(http2::STREAM_START, check),
+        Tap::new(0).graph(graph(|n| {
+            n.on(http2::REQUEST, check).on(http2::STREAM_START, check)
+        })),
     )
     .unwrap();
     process(&mut mola, &parts, 1400);
@@ -827,12 +832,11 @@ fn headers_that_expand() {
     let mut parts = opening().to_vec();
     parts.push(client(&[frame(HEADERS, LAST, 1, &block)]));
     parts.push(client(&[frame(HEADERS, LAST, 3, &get("/next"))]));
-    let builder = pair(registry(), Default::default()).graph(graph).on(
-        http2::REQUEST,
-        |log: &mut Log, request| {
+    let builder = pair(registry(), Default::default()).graph(graph(|n| {
+        n.on(http2::REQUEST, |log: &mut Log, request| {
             log.push((request.bytes.len() < 60_000).to_string());
-        },
-    );
+        })
+    }));
     let (found, stats) = run_in(builder, &parts, 1400);
     assert_eq!(found, ["true", "true"]);
     assert_eq!(stats.errors, [(http2::HTTP2, 1)]);
@@ -879,10 +883,9 @@ fn connection_events_are_in_no_stream() {
             let stack = e.stack().from_connection();
             log.push(format!("{} {stack} {:?}", e.id.name(), e.stream_id()));
         };
-        pair(registry(), Default::default())
-            .graph(graph)
-            .on(http2::SETTINGS, note)
-            .on(http2::STREAM_START, note)
+        pair(registry(), Default::default()).graph(graph(|n| {
+            n.on(http2::SETTINGS, note).on(http2::STREAM_START, note)
+        }))
     };
     let expected = [
         "settings tcp > http2 None",
@@ -910,7 +913,7 @@ fn stream_of<'a>(request: &Notice<'a, ProtocolEvent<'a>>) -> StreamLayer<'a> {
 /// Logs each request's target; `act` decides what to do at the CONNECT.
 fn acting_at_connect(act: fn(&Notice<'_, ProtocolEvent<'_>>) -> bool) -> impl Fn() -> Pair<Log> {
     move || {
-        requests(tunnels(), move |log: &mut Log, request| {
+        requests(move |log: &mut Log, request| {
             let target = http::value(request, http::TARGET).unwrap().to_string();
             if target == "b.example:80" {
                 assert!(act(request));
@@ -996,21 +999,15 @@ fn tunnels_are_read_as_the_graph_goes_on() {
 }
 
 #[test]
-fn a_tunnel_that_one_tap_reads_others_see() {
+fn a_tunnel_that_one_tap_reads_others_do_not_see() {
     let builder = || {
         let reads = Tap::per_worker(|_| Log::new()).graph(|g| tunnel_graph(g, true));
         let (builder, _) = pair(registry(), Default::default())
             .graph(|g| tunnel_graph(g, false))
-            // Not on a node: wherever HTTP/1.1 is read.
-            .on(http::REQUEST, |log: &mut Log, request| {
-                log.push(format!("any {}", request.value(http::TARGET).unwrap()));
-            })
             .tap(reads);
         builder
     };
     let found = run(builder, &tunnel_answered("200"));
-    assert_eq!(
-        found,
-        ["h2 b.example:80", "h2 /not-a-tunnel", "any /inside"]
-    );
+    // Another tap reads HTTP/1.1 in the tunnel; this one has no node for it.
+    assert_eq!(found, ["h2 b.example:80", "h2 /not-a-tunnel"]);
 }

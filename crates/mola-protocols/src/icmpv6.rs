@@ -9,19 +9,21 @@
 //! use std::collections::HashMap;
 //!
 //! use mola_core::Tap;
-//! use mola_protocols::icmpv6;
+//! use mola_protocols::{ethernet::Ethernet, icmpv6, ipv6::Ipv6};
 //!
 //! // Who has which address.
-//! Tap::new(HashMap::new()).on(
-//!     icmpv6::NEIGHBOR_ADVERTISEMENT,
-//!     |neighbors: &mut HashMap<String, String>, message| {
-//!         if let (Some(address), Some(mac)) =
-//!             (message.value(icmpv6::TARGET), message.value(icmpv6::TARGET_MAC))
-//!         {
-//!             neighbors.insert(address.to_string(), mac.to_string());
-//!         }
-//!     },
-//! );
+//! Tap::new(HashMap::new()).graph(|g| {
+//!     g.start(Ethernet).then(Ipv6).then(icmpv6::Icmpv6).on(
+//!         icmpv6::NEIGHBOR_ADVERTISEMENT,
+//!         |neighbors: &mut HashMap<String, String>, message| {
+//!             if let (Some(address), Some(mac)) =
+//!                 (message.value(icmpv6::TARGET), message.value(icmpv6::TARGET_MAC))
+//!             {
+//!                 neighbors.insert(address.to_string(), mac.to_string());
+//!             }
+//!         },
+//!     );
+//! });
 //! ```
 
 use std::net::Ipv6Addr;

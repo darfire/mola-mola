@@ -10,17 +10,16 @@
 //! use mola_protocols::{ethernet, http3, ipv4, quic, udp};
 //!
 //! let keys = KeyLog::new();
-//! Tap::new(Vec::new())
-//!     .graph(move |g| {
-//!         g.start(ethernet::ETHERNET)
-//!             .then(ipv4::IPV4)
-//!             .then(udp::UDP)
-//!             .then(quic::Quic::with_keys(keys))
-//!             .then(http3::Http3::new());
-//!     })
-//!     .on(http3::REQUEST, |paths: &mut Vec<String>, request| {
-//!         paths.extend(request.value(http3::TARGET).map(|path| path.to_string()));
-//!     });
+//! Tap::new(Vec::new()).graph(move |g| {
+//!     g.start(ethernet::ETHERNET)
+//!         .then(ipv4::IPV4)
+//!         .then(udp::UDP)
+//!         .then(quic::Quic::with_keys(keys))
+//!         .then(http3::Http3::new())
+//!         .on(http3::REQUEST, |paths: &mut Vec<String>, request| {
+//!             paths.extend(request.value(http3::TARGET).map(|path| path.to_string()));
+//!         });
+//! });
 //! ```
 //!
 //! As for [HTTP/2](crate::http2), there are events at three levels:

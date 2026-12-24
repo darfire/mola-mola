@@ -46,18 +46,17 @@ fn hello(name: &str) -> Vec<u8> {
 
 /// The names that these datagrams ask for, each with the packet's type.
 fn names(datagrams: &[Vec<u8>]) -> Vec<String> {
-    let tap = Tap::new(Vec::new())
-        .graph(|g| {
-            let udp = g.start(crate::ipv4::Ipv4).then(crate::udp::Udp);
-            udp.then(Quic::new());
-        })
-        .on(PACKET, |log: &mut Vec<String>, packet| {
-            log.extend(packet.value(PACKET_TYPE).map(|kind| kind.to_string()));
-        })
-        .on(super::CLIENT_HELLO, |log, hello| {
-            assert!(hello.stack().from_connection().contains(QUIC));
-            log.extend(hello.value(super::SERVER_NAME).map(|name| name.to_string()));
-        });
+    let tap = Tap::new(Vec::new()).graph(|g| {
+        let udp = g.start(crate::ipv4::Ipv4).then(crate::udp::Udp);
+        udp.then(Quic::new())
+            .on(PACKET, |log: &mut Vec<String>, packet| {
+                log.extend(packet.value(PACKET_TYPE).map(|kind| kind.to_string()));
+            })
+            .on(super::CLIENT_HELLO, |log, hello| {
+                assert!(hello.stack().from_connection().contains(QUIC));
+                log.extend(hello.value(super::SERVER_NAME).map(|name| name.to_string()));
+            });
+    });
     let (builder, log) = Mola::new(crate::registry()).tap(tap);
     let mut mola = builder.build().unwrap();
     for datagram in datagrams {
@@ -278,9 +277,8 @@ fn stream(id: u8, offset: u16, data: &[u8], end: bool) -> Vec<u8> {
 
 type Log = Vec<String>;
 
-/// Notes everything that takes secrets.
-fn events(keys: Known) -> (Builder, Tap<Log>) {
-    let registry = crate::registry();
+/// Notes, at this node, everything that takes secrets.
+fn noting(n: mola_core::Node<'_, Log, Quic>) -> mola_core::Node<'_, Log, Quic> {
     let side = |direction| match direction {
         Direction::FromInitiator => '>',
         Direction::FromResponder => '<',
@@ -289,19 +287,13 @@ fn events(keys: Known) -> (Builder, Tap<Log>) {
         let stream = notice.stream_id().map(|id| format!(" {id}"));
         stream.unwrap_or_default()
     }
-    let quic = move |g: &mola_core::GraphBuilder<Log>| {
-        let udp = g.start(crate::ipv4::Ipv4).then(crate::udp::Udp);
-        udp.then(Quic::with_keys(keys));
-    };
-    let mut tap = Tap::new(Log::new())
-        .graph(quic)
-        .on(STREAM_DATA, move |log: &mut Log, data| {
-            let text = match data.bytes.len() {
-                ..20 => String::from_utf8_lossy(&data.bytes).into_owned(),
-                len => format!("{len} bytes"),
-            };
-            log.push(format!("{}{} {text}", side(data.direction), stream(data)));
-        });
+    n.on(STREAM_DATA, move |log: &mut Log, data| {
+        let text = match data.bytes.len() {
+            ..20 => String::from_utf8_lossy(&data.bytes).into_owned(),
+            len => format!("{len} bytes"),
+        };
+        log.push(format!("{}{} {text}", side(data.direction), stream(data)));
+    });
     for event in [
         super::ENCRYPTED_EXTENSIONS,
         super::CERTIFICATE,
@@ -313,7 +305,7 @@ fn events(keys: Known) -> (Builder, Tap<Log>) {
         STOP_SENDING,
         CLOSE,
     ] {
-        tap = tap.on(event, move |log: &mut Log, notice| {
+        n.on(event, move |log: &mut Log, notice| {
             let mola_core::Origin::Stream { direction, .. } = notice.origin else {
                 panic!("not in a connection");
             };
@@ -335,7 +327,16 @@ fn events(keys: Known) -> (Builder, Tap<Log>) {
             log.push(line);
         });
     }
-    (Mola::new(registry), tap)
+    n
+}
+
+/// Notes everything that takes secrets.
+fn events(keys: Known) -> (Builder, Tap<Log>) {
+    let tap = Tap::new(Log::new()).graph(|g| {
+        let udp = g.start(crate::ipv4::Ipv4).then(crate::udp::Udp);
+        udp.then_with(Quic::with_keys(keys), noting);
+    });
+    (Mola::new(crate::registry()), tap)
 }
 
 fn run((builder, tap): (Builder, Tap<Log>), parts: &[Part]) -> (Log, Stats) {
@@ -560,12 +561,12 @@ fn memory() {
         stream_memory: 40 << 10,
         ..ConnectionLimits::default()
     };
-    let (builder, tap) = events(FAKE.known(0));
+    let builder = Mola::new(crate::registry());
     // What each stream carries is read as whichever it looks like.
-    let tap = tap.graph(|g| {
+    let tap = Tap::new(Log::new()).graph(|g| {
         let quic = g.start(crate::ipv4::IPV4).then(crate::udp::UDP);
         let raw = quic
-            .then(Quic::with_keys(FAKE.known(0)).open_streams())
+            .then_with(Quic::with_keys(FAKE.known(0)).open_streams(), noting)
             .then(Raw::new());
         raw.branch().then(crate::http::HTTP);
         raw.branch().then(crate::ssh::SSH);
@@ -618,11 +619,18 @@ fn one_after_another() {
     header.push(0);
     let keys = PacketKeys::initial(V1, &id).unwrap();
     let second = (false, keys[0].seal(&header, &frames));
-    let (builder, tap) = events(FAKE.known(0));
-    let tap = tap.on(super::CLIENT_HELLO, |log, hello| {
-        log.extend(hello.value(super::SERVER_NAME).map(|name| name.to_string()));
+    let tap = Tap::new(Log::new()).graph(|g| {
+        let udp = g.start(crate::ipv4::Ipv4).then(crate::udp::Udp);
+        udp.then_with(Quic::with_keys(FAKE.known(0)), |n| {
+            noting(n).on(super::CLIENT_HELLO, |log, hello| {
+                log.extend(hello.value(super::SERVER_NAME).map(|name| name.to_string()));
+            })
+        });
     });
-    let (log, _) = run((builder, tap), &[&first[..], &[second]].concat());
+    let (log, _) = run(
+        (Mola::new(crate::registry()), tap),
+        &[&first[..], &[second]].concat(),
+    );
     assert_eq!(
         (&log[0][..], &log[log.len() - 1][..]),
         ("a.example", "b.example")

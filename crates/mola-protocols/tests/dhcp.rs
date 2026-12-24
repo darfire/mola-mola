@@ -58,23 +58,28 @@ fn shown(packet: &[u8], from: &str) -> Vec<String> {
 }
 
 fn kinds(data: &[u8]) -> Vec<&'static str> {
-    let mut tap = Tap::new(Vec::new()).graph(|g| {
+    let tap = Tap::new(Vec::new()).graph(|g| {
         let udp = g.start(Ipv4).then(Udp);
-        udp.branch().then(dhcp::Dhcp);
-        udp.branch().then(dhcpv6::Dhcpv6);
+        let v4 = udp.branch().then(dhcp::Dhcp);
+        // A message, maybe in up to two relays.
+        let v6 = udp.branch().then(dhcpv6::Dhcpv6);
+        let relayed = v6.maybe(dhcpv6::Dhcpv6);
+        let twice = relayed.maybe(dhcpv6::Dhcpv6);
+        for id in [dhcp::DISCOVER, dhcp::ACK, dhcp::INFORM] {
+            v4.on(id, move |seen: &mut Vec<_>, e| {
+                assert_eq!(e.value(dhcp::ID), Some(0x1234u32.into()));
+                seen.push(id.name());
+            });
+        }
+        for node in [v6, relayed, twice] {
+            for id in [dhcpv6::SOLICIT, dhcpv6::REPLY, dhcpv6::INFORMATION_REQUEST] {
+                node.on(id, move |seen: &mut Vec<_>, e| {
+                    assert_eq!(e.value(dhcpv6::ID), Some(0x1234u32.into()));
+                    seen.push(id.name());
+                });
+            }
+        }
     });
-    for id in [dhcp::DISCOVER, dhcp::ACK, dhcp::INFORM] {
-        tap = tap.on(id, move |seen: &mut Vec<_>, e| {
-            assert_eq!(e.value(dhcp::ID), Some(0x1234u32.into()));
-            seen.push(id.name());
-        });
-    }
-    for id in [dhcpv6::SOLICIT, dhcpv6::REPLY, dhcpv6::INFORMATION_REQUEST] {
-        tap = tap.on(id, move |seen: &mut Vec<_>, e| {
-            assert_eq!(e.value(dhcpv6::ID), Some(0x1234u32.into()));
-            seen.push(id.name());
-        });
-    }
     let mut mola = one(Mola::new(registry()), tap).unwrap();
     mola.process(&Packet {
         number: 0,

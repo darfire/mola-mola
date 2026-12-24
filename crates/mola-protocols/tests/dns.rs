@@ -104,25 +104,29 @@ fn prefixed(message: &[u8]) -> Vec<u8> {
 /// Which event, the first name asked for, and whether there was a layer.
 type Seen = Vec<(&'static str, String)>;
 
-fn analyze(events: &[EventId], packets: &[Vec<u8>]) -> Seen {
-    // DNS over UDP, and over TCP.
-    let mut tap = Tap::<Seen>::new(Vec::new()).graph(|g| {
-        let ip = g.start(ipv4::Ipv4);
-        ip.branch().then(Udp).then(Dns);
-        ip.branch().then(Tcp).then(Dns::over_stream());
+/// Keeps the event and the first name asked for.
+fn keep(seen: &mut Seen, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+    let mut asked = String::new();
+    event.visit_fields(|field| {
+        if field.id() == dns::QUESTION_NAME && asked.is_empty() {
+            asked = field.value().to_string();
+        }
     });
-    for event in events {
-        tap = tap.on(*event, |seen, event| {
-            let mut asked = String::new();
-            event.visit_fields(|field| {
-                if field.id() == dns::QUESTION_NAME && asked.is_empty() {
-                    asked = field.value().to_string();
-                }
-            });
-            assert!(event.connection().is_some());
-            seen.push((event.id.name(), asked));
-        });
-    }
+    assert!(event.connection().is_some());
+    seen.push((event.id.name(), asked));
+}
+
+fn analyze(events: &[mola_core::Event<Dns>], packets: &[Vec<u8>]) -> Seen {
+    // DNS over UDP, and over TCP.
+    let tap = Tap::<Seen>::new(Vec::new()).graph(|g| {
+        let ip = g.start(ipv4::Ipv4);
+        let over_udp = ip.branch().then(Udp).then(Dns);
+        let over_tcp = ip.branch().then(Tcp).then(Dns::over_stream());
+        for event in events {
+            over_udp.on(*event, keep);
+            over_tcp.on(*event, keep);
+        }
+    });
     let mut mola = one(Mola::new(registry()), tap).unwrap();
     for (number, data) in (1..).zip(packets) {
         mola.process(&Packet {
@@ -138,7 +142,7 @@ fn analyze(events: &[EventId], packets: &[Vec<u8>]) -> Seen {
     mola.finish()
 }
 
-const BOTH: &[EventId] = &[dns::QUERY.id(), dns::RESPONSE.id()];
+const BOTH: &[mola_core::Event<Dns>] = &[dns::QUERY, dns::RESPONSE];
 
 #[test]
 fn fields_of_a_response() {
@@ -317,7 +321,7 @@ fn events_over_udp() {
         ("response", "www.example.org".to_owned()),
     ];
     assert_eq!(analyze(BOTH, &packets), expected);
-    assert_eq!(analyze(&[dns::RESPONSE.id()], &packets), expected[1..]);
+    assert_eq!(analyze(&[dns::RESPONSE], &packets), expected[1..]);
 }
 
 #[test]
@@ -350,8 +354,8 @@ fn events_over_tcp() {
             }
         }
         assert_eq!(analyze(BOTH, &packets), expected, "{size}");
-        assert_eq!(analyze(&[dns::QUERY.id()], &packets), expected[..2]);
-        assert_eq!(analyze(&[dns::RESPONSE.id()], &packets), expected[2..]);
+        assert_eq!(analyze(&[dns::QUERY], &packets), expected[..2]);
+        assert_eq!(analyze(&[dns::RESPONSE], &packets), expected[2..]);
     }
 }
 

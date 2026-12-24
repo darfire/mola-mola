@@ -75,7 +75,7 @@ pub const STREAM_START: Event<Quic> = Event::new(QUIC, "stream_start");
 pub const STREAM_END: Event<Quic> = Event::new(QUIC, "stream_end");
 /// The next bytes that one side sent in a stream.
 #[cfg(feature = "decrypt")]
-pub const STREAM_DATA: mola_core::OnStreamData = mola_core::OnStreamData::new(QUIC);
+pub const STREAM_DATA: mola_core::OnStreamData<Quic> = mola_core::OnStreamData::of(QUIC);
 /// One side cuts off what it sends in a stream. Some of that may be missing.
 #[cfg(feature = "decrypt")]
 pub const RESET: Event<Quic> = Event::new(QUIC, "reset");

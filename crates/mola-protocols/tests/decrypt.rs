@@ -96,16 +96,22 @@ fn talk_from(
     next
 }
 
-fn with(keys: Arc<KeyLog>) -> Pair<Log> {
-    let mut registry = registry();
-    registry.register_stream(Tls::with_keys(keys));
-    pair(registry, Default::default())
-}
+type TlsNode<'g> = Node<'g, Log, Tls>;
 
-fn knowing(keys: &str) -> Pair<Log> {
+fn key_log(keys: &str) -> Arc<KeyLog> {
     let log = KeyLog::new();
     log.add(keys);
-    with(Arc::new(log))
+    Arc::new(log)
+}
+
+/// TLS over TCP, which knows these secrets, its node set up by `setup`.
+fn knowing(keys: &str, setup: impl for<'g> FnOnce(TlsNode<'g>) -> TlsNode<'g>) -> Pair<Log> {
+    let keys = key_log(keys);
+    pair(registry(), Default::default()).graph(|g| {
+        g.start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then_with(Tls::with_keys(keys), setup);
+    })
 }
 
 fn run(builder: Pair<Log>, recording: &Recording, size: usize) -> (Log, Stats) {
@@ -156,21 +162,24 @@ fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     }
 }
 
-/// Reads what TLS decrypted as HTTP/1.1 or HTTP/2, whichever it looks like.
-fn inside(g: &GraphBuilder<Log>) {
-    let tls = g.start(ipv4::IPV4).then(tcp::TCP).then(tls::TLS);
-    tls.branch().then(http::HTTP);
-    tls.branch().then(http2::HTTP2);
-}
-
-fn reading(builder: Pair<Log>) -> Pair<Log> {
-    builder
-        .graph(inside)
-        .on(tls::DECRYPTED, log)
-        .on(tls::KEYS_MISSING, log)
-        .on(http::REQUEST, log)
-        .on(http::RESPONSE, log)
-        .on(http::END, log)
+/// Reads what TLS, which knows `keys`, decrypted as HTTP/1.1 or HTTP/2, whichever it
+/// looks like. Logs what TLS hands over or cannot, and HTTP/1.1, and what `more` adds
+/// to the node of TLS.
+fn reading(keys: Arc<KeyLog>, more: impl for<'g> FnOnce(TlsNode<'g>) -> TlsNode<'g>) -> Pair<Log> {
+    pair(registry(), Default::default()).graph(|g| {
+        let tls = g
+            .start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then_with(Tls::with_keys(keys), |n| {
+                more(n.on(tls::DECRYPTED, log).on(tls::KEYS_MISSING, log))
+            });
+        tls.branch()
+            .then(http::Http::new())
+            .on(http::REQUEST, log)
+            .on(http::RESPONSE, log)
+            .on(http::END, log);
+        tls.branch().then(http2::Http2::new());
+    })
 }
 
 #[test]
@@ -195,7 +204,7 @@ fn http_inside_of_every_cipher() {
             "> end",
         ];
         for size in [1, 7, 100, 1400] {
-            let builder = reading(knowing(&recording.keys));
+            let builder = reading(key_log(&recording.keys), |n| n);
             let (found, stats) = run(builder, &recording, size);
             assert_eq!(found, expected, "in pieces of {size}");
             assert_eq!(stats.errors, []);
@@ -207,17 +216,17 @@ fn http_inside_of_every_cipher() {
 fn tls_1_2_with_late_or_wrong_secrets() {
     let recording = recording(include_str!("data/tls12_aes128.txt"));
     let missing = "< keys_missing example.org h2 http/1.1";
-    let (found, stats) = run(reading(knowing("")), &recording, 1400);
+    let (found, stats) = run(reading(key_log(""), |n| n), &recording, 1400);
     assert_eq!((found, stats.errors), (vec![missing.to_string()], vec![]));
     // All but the last digit.
     let wrong = recording.keys.trim_end();
     let last = if wrong.ends_with('0') { "1" } else { "0" };
     let wrong = [&wrong[..wrong.len() - 1], last].concat();
-    let found = run(reading(knowing(&wrong)), &recording, 1400).0;
+    let found = run(reading(key_log(&wrong), |n| n), &recording, 1400).0;
     assert!(found.is_empty(), "{found:?}");
     // The first encrypted records are already over.
     let log = Arc::new(KeyLog::new());
-    let mut mola = reading(with(Arc::clone(&log))).build().unwrap();
+    let mut mola = reading(Arc::clone(&log), |n| n).build().unwrap();
     let (first, rest) = recording.parts.split_at(4);
     let next = talk_from(&mut mola, [1; 2], first, 1400, |_| false);
     log.add(&recording.keys);
@@ -230,7 +239,7 @@ fn tls_1_2_with_late_or_wrong_secrets() {
 #[test]
 fn old_ciphers_stay_encrypted() {
     let recording = recording(include_str!("data/tls12_cbc.txt"));
-    let builder = reading(knowing(&recording.keys)).on(tls::CERTIFICATE, log);
+    let builder = reading(key_log(&recording.keys), |n| n.on(tls::CERTIFICATE, log));
     let (found, stats) = run(builder, &recording, 1400);
     assert_eq!(
         (found, stats.errors),
@@ -241,7 +250,7 @@ fn old_ciphers_stay_encrypted() {
 #[test]
 fn keys_that_change() {
     let recording = update();
-    let builder = || knowing(&recording.keys).on(tls::STREAM_DATA, log_data);
+    let builder = || knowing(&recording.keys, |n| n.on(tls::STREAM_DATA, log_data));
     let expected = ["< first\n", "> tsrif\n", "< second\n", "> dnoces\n"];
     for size in [1, 64, 1400] {
         let (found, stats) = run(builder(), &recording, size);
@@ -252,7 +261,14 @@ fn keys_that_change() {
         );
     }
     // Also with panics caught, which wraps every dissector.
-    let catching = builder().on(PANICKED, |_, _| panic!("there is none"));
+    let keys = key_log(&recording.keys);
+    let catching = pair(registry(), Default::default()).graph(|g| {
+        g.on(PANICKED, |_, _| panic!("there is none"));
+        g.start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then(Tls::with_keys(keys))
+            .on(tls::STREAM_DATA, log_data);
+    });
     assert_eq!(run(catching, &recording, 1400).0, expected);
 }
 
@@ -260,20 +276,21 @@ fn keys_that_change() {
 fn the_encrypted_part_of_the_handshake() {
     let recording = aes128();
     let builder = |keys: &str| {
-        knowing(keys)
-            .on(tls::CLIENT_HELLO, log)
-            .on(tls::ENCRYPTED_EXTENSIONS, log)
-            .on(tls::CERTIFICATE, log)
-            .on(tls::CERTIFICATE, |log: &mut Log, message| {
-                let der = message.value(tls::CERTIFICATE_DER).unwrap();
-                let Value::Bytes(der) = der.borrowed() else {
-                    panic!("not bytes");
-                };
-                // A sequence, of as many bytes as there are.
-                let len = usize::from(u16::from_be_bytes([der[2], der[3]]));
-                assert_eq!((&der[..2], der.len()), (&[0x30, 0x82][..], len + 4));
-                log.push("certificate".into());
-            })
+        knowing(keys, |n| {
+            n.on(tls::CLIENT_HELLO, log)
+                .on(tls::ENCRYPTED_EXTENSIONS, log)
+                .on(tls::CERTIFICATE, log)
+                .on(tls::CERTIFICATE, |log: &mut Log, message| {
+                    let der = message.value(tls::CERTIFICATE_DER).unwrap();
+                    let Value::Bytes(der) = der.borrowed() else {
+                        panic!("not bytes");
+                    };
+                    // A sequence, of as many bytes as there are.
+                    let len = usize::from(u16::from_be_bytes([der[2], der[3]]));
+                    assert_eq!((&der[..2], der.len()), (&[0x30, 0x82][..], len + 4));
+                    log.push("certificate".into());
+                })
+        })
     };
     let hello = "< client_hello example.org h2 http/1.1";
     let expected = [
@@ -300,22 +317,22 @@ fn without(keys: &str, label: &str) -> String {
 fn missing_secrets() {
     let recording = aes128();
     let missing = "< keys_missing example.org h2 http/1.1";
-    let found = run(reading(knowing("")), &recording, 1400).0;
+    let found = run(reading(key_log(""), |n| n), &recording, 1400).0;
     assert_eq!(found, [missing]);
     // Those for data are enough, but do not say what the server chose.
     let keys = without(&recording.keys, "HANDSHAKE");
-    let found = run(reading(knowing(&keys)), &recording, 1400).0;
+    let found = run(reading(key_log(&keys), |n| n), &recording, 1400).0;
     assert_eq!(found[..2], [missing, "< decrypted example.org"]);
     assert_eq!(found[2..].len(), 4, "{found:?}");
     // Only one side.
     let keys = without(&recording.keys, "SERVER_TRAFFIC");
-    let found = run(reading(knowing(&keys)), &recording, 1400).0;
+    let found = run(reading(key_log(&keys), |n| n), &recording, 1400).0;
     assert!(found.contains(&"< request /index.html".into()), "{found:?}");
     assert!(!found.contains(&"> response 200".into()), "{found:?}");
     // A wrong one.
     let other = without(&recording.keys, "SERVER_TRAFFIC")
         .replace("SERVER_HANDSHAKE_TRAFFIC_SECRET", "SERVER_TRAFFIC_SECRET_0");
-    let (found, _) = run(reading(knowing(&other)), &recording, 1400);
+    let (found, _) = run(reading(key_log(&other), |n| n), &recording, 1400);
     assert!(!found.contains(&"> response 200".into()), "{found:?}");
 }
 
@@ -323,7 +340,7 @@ fn missing_secrets() {
 fn secrets_can_come_a_little_late() {
     let recording = aes128();
     let log = Arc::new(KeyLog::new());
-    let mut mola = reading(with(Arc::clone(&log))).build().unwrap();
+    let mut mola = reading(Arc::clone(&log), |n| n).build().unwrap();
     // The client's and the server's hellos, with the start of what is encrypted.
     let (first, rest) = recording.parts.split_at(2);
     let next = talk_from(&mut mola, [1; 2], first, 1400, |_| false);
@@ -343,8 +360,7 @@ fn lost_bytes_end_one_side() {
     // The server's first line.
     let lost = |(reply, data): &(bool, Vec<u8>)| *reply && data.starts_with(&[23, 3, 3, 0, 23]);
     let lost = recording.parts.iter().position(lost).unwrap();
-    let mut mola = knowing(&recording.keys)
-        .on(tls::STREAM_DATA, log_data)
+    let mut mola = knowing(&recording.keys, |n| n.on(tls::STREAM_DATA, log_data))
         .build()
         .unwrap();
     talk(&mut mola, &recording.parts, 1400, |i| i == lost);
@@ -370,7 +386,7 @@ fn damage(text: &str) {
         seed ^= seed << 17;
         seed as usize % below
     };
-    let good = reading(knowing(&keys)).on(tls::STREAM_DATA, log_data);
+    let good = reading(key_log(&keys), |n| n.on(tls::STREAM_DATA, log_data));
     let good = run(
         good,
         &recording(include_str!("data/tls13_aes128.txt")),
@@ -382,7 +398,7 @@ fn damage(text: &str) {
         let part = random(parts.len());
         let at = random(parts[part].1.len());
         parts[part].1[at] ^= 1 << random(8);
-        let builder = reading(knowing(&keys)).on(tls::STREAM_DATA, log_data);
+        let builder = reading(key_log(&keys), |n| n.on(tls::STREAM_DATA, log_data));
         let damaged = Recording {
             keys: String::new(),
             parts,
@@ -397,17 +413,19 @@ fn damage(text: &str) {
 #[test]
 fn only_as_much_as_is_wanted() {
     let recording = aes128();
-    // The application does not want to look inside.
-    let builder = knowing(&recording.keys)
-        .on(tls::DECRYPTED, log)
-        .on(http::REQUEST, log);
+    // The application does not want to look inside: nothing comes after TLS.
+    let builder = knowing(&recording.keys, |n| n.on(tls::DECRYPTED, log));
     let expected = ["< decrypted example.org http/1.1"];
     assert_eq!(run(builder, &recording, 1400).0, expected);
     // Without keys, it is the same as without decryption.
-    let builder = pair(registry(), Default::default())
-        .on(tls::DECRYPTED, log)
-        .on(tls::KEYS_MISSING, log)
-        .on(tls::STREAM_DATA, log_data);
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        g.start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then(Tls::new())
+            .on(tls::DECRYPTED, log)
+            .on(tls::KEYS_MISSING, log)
+            .on(tls::STREAM_DATA, log_data);
+    });
     assert!(run(builder, &recording, 1400).0.is_empty());
 }
 
@@ -415,13 +433,20 @@ fn only_as_much_as_is_wanted() {
 #[test]
 fn http2_inside() {
     let recording = recording(include_str!("data/http2_tls.txt"));
-    let builder =
-        knowing(&recording.keys)
-            .graph(inside)
+    let keys = key_log(&recording.keys);
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        let tls = g
+            .start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then(Tls::with_keys(keys));
+        tls.branch().then(http::Http::new());
+        tls.branch()
+            .then(http2::Http2::new())
             .on(http2::REQUEST, |log: &mut Log, request| {
                 let target = http::value(request, http::TARGET).unwrap();
                 log.push(format!("{} {target}", request.stack().from_connection()));
             });
+    });
     let (found, stats) = run(builder, &recording, 1400);
     assert_eq!(stats.errors, []);
     let paths = [
@@ -447,9 +472,11 @@ fn tls_names_the_agreed_protocol() {
         (aes128(), http::HTTP),
         (recording(include_str!("data/http2_tls.txt")), http2::HTTP2),
     ] {
-        let builder = knowing(&recording.keys).on(tls::DECRYPTED, |log: &mut Log, inside| {
-            let named = Tls::new().handed_over(tls::DECRYPTED.id(), &inside.layer);
-            log.push(format!("{named:?}"));
+        let builder = knowing(&recording.keys, |n| {
+            n.on(tls::DECRYPTED, |log: &mut Log, inside| {
+                let named = Tls::new().handed_over(tls::DECRYPTED.id(), &inside.layer);
+                log.push(format!("{named:?}"));
+            })
         });
         let found = run(builder, &recording, 1400).0;
         assert_eq!(found, [format!("{:?}", Some(named))]);

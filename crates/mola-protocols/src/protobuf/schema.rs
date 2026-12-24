@@ -22,25 +22,24 @@ use super::{Fields, Value, array, varint};
 /// use mola_protocols::{ethernet, grpc, http2, ipv4, tcp};
 ///
 /// let schema = Schema::open("api.pb")?;
-/// Tap::new(Vec::new())
-///     .graph(|g| {
-///         g.start(ethernet::ETHERNET)
-///             .then(ipv4::IPV4)
-///             .then(tcp::TCP)
-///             .then(http2::Http2::new().open_streams())
-///             .then(grpc::Grpc::new());
-///     })
-///     .on(grpc::MESSAGE, move |log: &mut Vec<String>, event| {
-///         let method = event.value(grpc::METHOD).map(|method| method.to_string());
-///         if let Some(method) = method.and_then(|method| schema.method(&method)) {
-///             // The other side sends answers.
-///             let message = method.request().read(event.bytes);
-///             // Such as {name: "apple", quantity: 3, color: RED}
-///             log.push(message.to_string());
-///             // Or a single field:
-///             let _quantity = message.get("quantity");
-///         }
-///     });
+/// Tap::new(Vec::new()).graph(|g| {
+///     g.start(ethernet::ETHERNET)
+///         .then(ipv4::IPV4)
+///         .then(tcp::TCP)
+///         .then(http2::Http2::new().open_streams())
+///         .then(grpc::Grpc::new())
+///         .on(grpc::MESSAGE, move |log: &mut Vec<String>, event| {
+///             let method = event.value(grpc::METHOD).map(|method| method.to_string());
+///             if let Some(method) = method.and_then(|method| schema.method(&method)) {
+///                 // The other side sends answers.
+///                 let message = method.request().read(event.bytes);
+///                 // Such as {name: "apple", quantity: 3, color: RED}
+///                 log.push(message.to_string());
+///                 // Or a single field:
+///                 let _quantity = message.get("quantity");
+///             }
+///         });
+/// });
 /// # Ok::<(), std::io::Error>(())
 /// ```
 #[derive(Debug, Clone, Default)]

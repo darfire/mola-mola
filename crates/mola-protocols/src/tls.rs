@@ -72,22 +72,22 @@ pub const CHANGE_CIPHER_SPEC: Event<Tls> = Event::new(TLS, "change_cipher_spec")
 /// use mola_protocols::{ethernet, http, http2, ipv4, tcp, tls};
 ///
 /// let keys = KeyLog::new();
-/// Tap::new(Vec::new())
-///     .graph(move |g| {
-///         let tls = (g.start(ethernet::ETHERNET).then(ipv4::IPV4).then(tcp::TCP))
-///             .then(tls::Tls::with_keys(keys));
-///         tls.branch().then(http::Http::new());
-///         tls.branch().then(http2::Http2::new());
-///     })
-///     .on(http::REQUEST, |paths: &mut Vec<String>, request| {
-///         paths.extend(request.value(http::TARGET).map(|path| path.to_string()));
-///     });
+/// Tap::new(Vec::new()).graph(move |g| {
+///     let tls = (g.start(ethernet::ETHERNET).then(ipv4::IPV4).then(tcp::TCP))
+///         .then(tls::Tls::with_keys(keys));
+///     tls.branch()
+///         .then(http::Http::new())
+///         .on(http::REQUEST, |paths: &mut Vec<String>, request| {
+///             paths.extend(request.value(http::TARGET).map(|path| path.to_string()));
+///         });
+///     tls.branch().then(http2::Http2::new());
+/// });
 /// ```
 #[cfg(feature = "decrypt")]
 pub const DECRYPTED: Event<Tls> = Event::new(TLS, "decrypted");
 /// The next bytes that one side sent, decrypted.
 #[cfg(feature = "decrypt")]
-pub const STREAM_DATA: mola_core::OnStreamData = mola_core::OnStreamData::new(TLS);
+pub const STREAM_DATA: mola_core::OnStreamData<Tls> = mola_core::OnStreamData::of(TLS);
 /// What the server chose, such as the [`ALPN`], in a message that TLS 1.3 encrypts.
 #[cfg(feature = "decrypt")]
 pub const ENCRYPTED_EXTENSIONS: Event<Tls> = Event::new(TLS, "encrypted_extensions");
@@ -354,15 +354,20 @@ pub(crate) const HANDSHAKE_FIELDS: [FieldId; 12] = [
 /// Another event alone.
 ///
 /// ```
-/// use mola_core::Tap;
-/// use mola_protocols::tls;
+/// use mola_core::{Notice, ProtocolEvent, Tap};
+/// use mola_protocols::{ipv4::Ipv4, tcp::Tcp, tls};
 ///
-/// let mut names = Tap::new(Vec::new());
-/// for hello in tls::everywhere(tls::CLIENT_HELLO) {
-///     names = names.on(hello, |names: &mut Vec<String>, hello| {
-///         names.extend(tls::value(hello, tls::SERVER_NAME).map(|name| name.to_string()));
-///     });
+/// assert_eq!(tls::everywhere(tls::CLIENT_HELLO)[0], tls::CLIENT_HELLO);
+/// // What they carry reads the same; QUIC's hellos too, with `decrypt`.
+/// fn name(names: &mut Vec<String>, hello: &mut Notice<'_, ProtocolEvent<'_>>) {
+///     names.extend(tls::value(hello, tls::SERVER_NAME).map(|name| name.to_string()));
 /// }
+/// let names = Tap::new(Vec::new()).graph(|g| {
+///     g.start(Ipv4)
+///         .then(Tcp)
+///         .then(tls::Tls::new())
+///         .on(tls::CLIENT_HELLO, name);
+/// });
 /// ```
 pub fn everywhere(event: impl Into<EventId>) -> Vec<EventId> {
     let event = event.into();

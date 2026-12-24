@@ -120,52 +120,56 @@ mod recorded {
         keys.add(include_str!("data/http3_keys.txt"));
         let mut registry = registry();
         registry.register_stream(quic::Quic::with_keys(keys));
-        let graph = move |g: &GraphBuilder<All>| {
-            let quic = g.start(ipv4::IPV4).then(udp::UDP).then(quic::QUIC);
+        let builder = pair(registry, Default::default()).graph(move |g| {
+            let quic = g.start(ipv4::IPV4).then(udp::UDP).then(quic::QUIC).on(
+                quic::DECRYPTED,
+                move |_: &mut All, inside| {
+                    assert_eq!(inside.stack().from_connection().to_string(), "udp > quic");
+                    // If the server's answer is missing, it could also be the other one.
+                    let chosen = inside.value(quic::ALPN);
+                    assert!(chosen == Some("h3".into()) || chosen.is_none() && after.len() == 1);
+                    let name = inside.value(quic::SERVER_NAME).unwrap().to_string();
+                    assert_eq!(name, "host13.example.org");
+                },
+            );
             for protocol in after {
-                quic.branch().then(*protocol);
-            }
-        };
-        let mut builder = pair(registry, Default::default()).graph(graph).on(
-            quic::DECRYPTED,
-            move |_: &mut All, inside| {
-                assert_eq!(inside.stack().from_connection().to_string(), "udp > quic");
-                // If the server's answer is missing, it could also be the other one.
-                let chosen = inside.value(quic::ALPN);
-                assert!(chosen == Some("h3".into()) || chosen.is_none() && after.len() == 1);
-                let name = inside.value(quic::SERVER_NAME).unwrap().to_string();
-                assert_eq!(name, "host13.example.org");
-            },
-        );
-        for event in [http3::REQUEST, http3::RESPONSE, http3::END] {
-            builder = builder.on(event, move |all, notice| {
-                let id = notice.stream_id().unwrap();
-                let path = format!("udp > quic > http3 > http3[{id}]");
-                assert_eq!(notice.stack().from_connection().to_string(), path);
-                let found = all.entry((id, from_server(notice))).or_default();
-                let mut lines = headers(notice);
-                lines.sort();
-                let value = |id| notice.value(id).unwrap().to_string();
-                if event == http3::REQUEST {
-                    lines.insert(
-                        0,
-                        format!("{} {}", value(http3::METHOD), value(http3::TARGET)),
-                    );
-                } else if event == http3::RESPONSE {
-                    assert_eq!(value(http3::VERSION), "3");
-                    lines.insert(0, value(http3::STATUS));
-                } else if found.lines[0] == "103" && found.lines.len() == 2 || !lines.is_empty() {
-                    found.ended = !lines.is_empty();
-                    lines.insert(0, "END".into());
-                } else {
-                    found.ended = true;
+                let node = quic.branch().then(*protocol);
+                if *protocol != http3::HTTP3 {
+                    continue;
                 }
-                found.lines.extend(lines);
-            });
-        }
-        let builder = builder.on(http3::BODY, |all, body| {
-            let key = (body.stream_id().unwrap(), from_server(body));
-            all.get_mut(&key).unwrap().body += body.bytes.len();
+                for event in [http3::REQUEST, http3::RESPONSE, http3::END] {
+                    node.on(event, move |all: &mut All, notice| {
+                        let id = notice.stream_id().unwrap();
+                        let path = format!("udp > quic > http3 > http3[{id}]");
+                        assert_eq!(notice.stack().from_connection().to_string(), path);
+                        let found = all.entry((id, from_server(notice))).or_default();
+                        let mut lines = headers(notice);
+                        lines.sort();
+                        let value = |id| notice.value(id).unwrap().to_string();
+                        if event == http3::REQUEST {
+                            lines.insert(
+                                0,
+                                format!("{} {}", value(http3::METHOD), value(http3::TARGET)),
+                            );
+                        } else if event == http3::RESPONSE {
+                            assert_eq!(value(http3::VERSION), "3");
+                            lines.insert(0, value(http3::STATUS));
+                        } else if found.lines[0] == "103" && found.lines.len() == 2
+                            || !lines.is_empty()
+                        {
+                            found.ended = !lines.is_empty();
+                            lines.insert(0, "END".into());
+                        } else {
+                            found.ended = true;
+                        }
+                        found.lines.extend(lines);
+                    });
+                }
+                node.on(http3::BODY, |all, body| {
+                    let key = (body.stream_id().unwrap(), from_server(body));
+                    all.get_mut(&key).unwrap().body += body.bytes.len();
+                });
+            }
         });
         let (all, stats) = run(builder, 443, parts);
         assert_eq!(stats.connections.buffered_bytes, 0);
@@ -287,14 +291,12 @@ impl StreamDissector for Bundled {
     }
 }
 
-fn bundled() -> Pair<Log> {
-    bundled_then(http3::Http3::new())
-}
+type H3<'g> = Node<'g, Log, http3::Http3>;
 
-/// HTTP/3 in bundles of streams, with this node.
-fn bundled_then(http3: http3::Http3) -> Pair<Log> {
-    bundled_with(move |http3_node| {
-        http3_node.then(http3);
+/// HTTP/3 in bundles of streams, its node set up by `setup`.
+fn bundled(setup: impl for<'g> FnOnce(H3<'g>) -> H3<'g> + Clone + Send + 'static) -> Pair<Log> {
+    bundled_with(move |bundle| {
+        bundle.then_with(http3::Http3::new(), setup);
     })
 }
 
@@ -316,31 +318,32 @@ fn name(event: EventId, notice: &Notice<'_, ProtocolEvent<'_>>) -> String {
 
 /// The messages, and when streams start and end.
 fn messages() -> Pair<Log> {
-    let mut builder = bundled();
-    for event in [
-        http3::STREAM_START,
-        http3::REQUEST,
-        http3::RESPONSE,
-        http3::BODY,
-        http3::END,
-        http3::STREAM_END,
-    ] {
-        builder = builder.on(event, move |log: &mut Log, notice| {
-            let mut line = name(event.id(), notice);
-            if event == http3::BODY {
-                line += &format!(" {}", String::from_utf8_lossy(notice.bytes));
-            }
-            let first = [http3::METHOD, http3::TARGET, http3::STATUS];
-            for value in first.into_iter().filter_map(|id| notice.value(id)) {
-                line += &format!(" {value}");
-            }
-            for header in headers(notice) {
-                line += &format!(" [{header}]");
-            }
-            log.push(line);
-        });
-    }
-    builder
+    bundled(|n| {
+        for event in [
+            http3::STREAM_START,
+            http3::REQUEST,
+            http3::RESPONSE,
+            http3::BODY,
+            http3::END,
+            http3::STREAM_END,
+        ] {
+            n.on(event, move |log: &mut Log, notice| {
+                let mut line = name(event.id(), notice);
+                if event == http3::BODY {
+                    line += &format!(" {}", String::from_utf8_lossy(notice.bytes));
+                }
+                let first = [http3::METHOD, http3::TARGET, http3::STATUS];
+                for value in first.into_iter().filter_map(|id| notice.value(id)) {
+                    line += &format!(" {value}");
+                }
+                for header in headers(notice) {
+                    line += &format!(" [{header}]");
+                }
+                log.push(line);
+            });
+        }
+        n
+    })
 }
 
 fn piece(from_server: bool, stream: u8, rest: u8, bytes: &[u8]) -> Part {
@@ -511,8 +514,8 @@ fn cut_off() {
 
 #[test]
 fn frames() {
-    let builder = bundled()
-        .on(http3::FRAME, |log: &mut Log, frame| {
+    let builder = bundled(|n| {
+        n.on(http3::FRAME, |log: &mut Log, frame| {
             let value = |id| frame.value(id).unwrap().to_string();
             let line = name(http3::FRAME.id(), frame);
             log.push(format!(
@@ -532,7 +535,8 @@ fn frames() {
                 "from {}",
                 goaway.value(http3::LAST_STREAM).unwrap()
             ));
-        });
+        })
+    });
     let parts = [
         settings(),
         client(
@@ -574,19 +578,19 @@ fn inside() {
     let builder = bundled_with(|bundle| {
         bundle
             .then(http3::Http3::new().open_streams())
+            .on(http3::STREAM_DATA, |log: &mut Log, data| {
+                log.push(format!("{} at {}", data.bytes.len(), data.offset));
+            })
             .then(Raw::new())
-            .then(grpc::Grpc::new());
-    })
-    .on(http3::STREAM_DATA, |log: &mut Log, data| {
-        log.push(format!("{} at {}", data.bytes.len(), data.offset));
-    })
-    .on(grpc::MESSAGE, |log, message| {
-        let text = String::from_utf8_lossy(message.bytes);
-        let method = message.value(grpc::METHOD).unwrap();
-        log.push(format!(
-            "{} {method} {text}",
-            message.stack().from_connection()
-        ));
+            .then(grpc::Grpc::new())
+            .on(grpc::MESSAGE, |log, message| {
+                let text = String::from_utf8_lossy(message.bytes);
+                let method = message.value(grpc::METHOD).unwrap();
+                log.push(format!(
+                    "{} {method} {text}",
+                    message.stack().from_connection()
+                ));
+            });
     });
     let (log, _) = run(builder, PORT, &parts);
     let message = "udp > bundle > http3 > http3[0] > grpc /a.B/C hello";

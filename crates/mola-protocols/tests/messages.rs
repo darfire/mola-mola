@@ -113,48 +113,63 @@ fn opened(frames: &[Part]) -> Vec<Part> {
     parts
 }
 
-/// Reads WebSocket after HTTP upgrades.
-fn upgraded() -> Pair<Log> {
+type Of<'g, K> = Node<'g, Log, K>;
+
+/// Reads WebSocket after HTTP upgrades, the nodes set up by `http` and `websocket`.
+fn upgraded(
+    http: impl for<'g> FnOnce(Of<'g, http::Http>) -> Of<'g, http::Http>,
+    websocket: impl for<'g> FnOnce(Of<'g, websocket::WebSocket>) -> Of<'g, websocket::WebSocket>,
+) -> Pair<Log> {
     pair(registry(), Default::default()).graph(|g| {
-        g.start(ipv4::IPV4)
-            .then(tcp::TCP)
-            .then(http::Http::new().follow_upgrade())
-            .then(websocket::WebSocket::new());
+        g.start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then_with(http::Http::new().follow_upgrade(), http)
+            .then_with(websocket::WebSocket::new(), websocket);
     })
 }
 
-/// Reads what HTTP/2 streams carry as this: those that say so with their headers, or if
-/// `raw`, those that do not.
-fn in_streams(protocol: impl Protocol, raw: bool) -> Pair<Log> {
+/// Reads what HTTP/2 streams carry as `protocol`: those that say so with their headers,
+/// or if `raw`, those that do not. `h2` and `setup` set up the nodes.
+fn in_streams<P: Protocol>(
+    protocol: P,
+    raw: bool,
+    h2: impl for<'g> FnOnce(Of<'g, http2::Http2>) -> Of<'g, http2::Http2>,
+    setup: impl for<'g> FnOnce(Of<'g, P::Kind>) -> Of<'g, P::Kind>,
+) -> Pair<Log> {
     pair(registry(), Default::default()).graph(move |g| {
         let h2 = g
-            .start(ipv4::IPV4)
-            .then(tcp::TCP)
-            .then(http2::Http2::new().open_streams());
+            .start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then_with(http2::Http2::new().open_streams(), h2);
         match raw {
-            true => h2.then(Raw::new()).then(protocol),
-            false => h2.then(protocol),
+            true => h2.then(Raw::new()).then_with(protocol, setup),
+            false => h2.then_with(protocol, setup),
         };
     })
 }
 
 fn messages() -> Pair<Log> {
-    upgraded()
-        .on(http::UPGRADE, |_, upgrade| {
-            assert_eq!(upgrade.bytes, UPGRADE);
-            assert_eq!(upgrade.value(http::TARGET), Some("/chat".into()));
-        })
-        .on(websocket::TEXT, log)
-        .on(websocket::BINARY, log)
-        .on(websocket::COMPRESSED, log)
-        .on(websocket::TOO_LONG, log)
-        .on(websocket::PING, log)
-        .on(websocket::PONG, log)
-        .on(websocket::CLOSE, log)
+    upgraded(
+        |n| {
+            n.on(http::UPGRADE, |_, upgrade| {
+                assert_eq!(upgrade.bytes, UPGRADE);
+                assert_eq!(upgrade.value(http::TARGET), Some("/chat".into()));
+            })
+        },
+        |n| {
+            n.on(websocket::TEXT, log)
+                .on(websocket::BINARY, log)
+                .on(websocket::COMPRESSED, log)
+                .on(websocket::TOO_LONG, log)
+                .on(websocket::PING, log)
+                .on(websocket::PONG, log)
+                .on(websocket::CLOSE, log)
+        },
+    )
 }
 
 fn frames() -> Pair<Log> {
-    upgraded().on(websocket::FRAME, log)
+    upgraded(|n| n, |n| n.on(websocket::FRAME, log))
 }
 
 #[test]
@@ -265,12 +280,14 @@ fn what_is_not_a_websocket() {
 #[test]
 fn upgrades_are_for_the_application() {
     let parts = opened(&[frame(false, 0x81, b"hello")]);
-    // Nobody says how to read it.
-    let builder = pair(registry(), Default::default())
-        .graph(|g| {
-            g.start(ipv4::Ipv4).then(tcp::Tcp).then(http::Http::new());
-        })
-        .on(websocket::TEXT, log);
+    // HTTP that does not follow upgrades makes no way for WebSocket.
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        g.start(ipv4::Ipv4)
+            .then(tcp::Tcp)
+            .then(http::Http::new())
+            .then(websocket::WebSocket::new())
+            .on(websocket::TEXT, log);
+    });
     assert!(run(builder, &parts, 1400).0.is_empty());
     // The server does not agree, and later it does.
     let no = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec();
@@ -326,11 +343,17 @@ fn websocket_in_http2() {
     ]);
     let builder = |raw| {
         move || {
-            let tap = in_streams(websocket::WebSocket::new(), raw);
-            tap.on(websocket::TEXT, |found: &mut Log, text| {
-                found.push(text.stack().from_connection().to_string());
-                log(found, text);
-            })
+            in_streams(
+                websocket::WebSocket::new(),
+                raw,
+                |n| n,
+                |n| {
+                    n.on(websocket::TEXT, |found: &mut Log, text| {
+                        found.push(text.stack().from_connection().to_string());
+                        log(found, text);
+                    })
+                },
+            )
         }
     };
     let path = "tcp > http2 > http2[1] > websocket";
@@ -342,18 +365,25 @@ fn websocket_in_http2() {
 
 fn calls() -> Pair<Log> {
     // Its streams do not say that they are gRPC.
-    in_streams(grpc::Grpc::new(), true)
-        .on(grpc::MESSAGE, |_, message| {
-            assert_eq!(message.value(grpc::METHOD), Some("/a.B/C".into()));
-            assert_eq!(message.fields().len(), 1);
-        })
-        .on(grpc::MESSAGE, log)
-        .on(grpc::COMPRESSED, log)
-        .on(grpc::TOO_LONG, log)
-        .on(http2::END, |found: &mut Log, end| {
-            let status = http::header(end, "grpc-status");
-            found.extend(status.map(|status| format!("status {status}")));
-        })
+    in_streams(
+        grpc::Grpc::new(),
+        true,
+        |n| {
+            n.on(http2::END, |found: &mut Log, end| {
+                let status = http::header(end, "grpc-status");
+                found.extend(status.map(|status| format!("status {status}")));
+            })
+        },
+        |n| {
+            n.on(grpc::MESSAGE, |_, message| {
+                assert_eq!(message.value(grpc::METHOD), Some("/a.B/C".into()));
+                assert_eq!(message.fields().len(), 1);
+            })
+            .on(grpc::MESSAGE, log)
+            .on(grpc::COMPRESSED, log)
+            .on(grpc::TOO_LONG, log)
+        },
+    )
 }
 
 fn message(compressed: u8, data: &[u8]) -> Vec<u8> {

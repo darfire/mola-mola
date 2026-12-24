@@ -63,18 +63,17 @@ pub const UNCLEAR_LENGTH: Event<Http> = Event::new(HTTP, "unclear_length");
 /// use mola_protocols::http::Http;
 /// use mola_protocols::{ethernet, ipv4, tcp, tls};
 ///
-/// Tap::new(Vec::new())
-///     .graph(|g| {
-///         g.start(ethernet::ETHERNET)
-///             .then(ipv4::IPV4)
-///             .then(tcp::TCP)
-///             .then(Http::new().follow_connect())
-///             .then(Raw::new())
-///             .then(tls::Tls::new());
-///     })
-///     .on(tls::CLIENT_HELLO, |names: &mut Vec<String>, hello| {
-///         names.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
-///     });
+/// Tap::new(Vec::new()).graph(|g| {
+///     g.start(ethernet::ETHERNET)
+///         .then(ipv4::IPV4)
+///         .then(tcp::TCP)
+///         .then(Http::new().follow_connect())
+///         .then(Raw::new())
+///         .then(tls::Tls::new())
+///         .on(tls::CLIENT_HELLO, |names: &mut Vec<String>, hello| {
+///             names.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
+///         });
+/// });
 /// ```
 pub const TUNNEL: Event<Http> = Event::new(HTTP, "tunnel");
 /// A server agreed to go on with another protocol in this connection, which the client
@@ -154,15 +153,22 @@ const VERSIONS: &[Version] = &[
 /// them; another event alone.
 ///
 /// ```
-/// use mola_core::Tap;
-/// use mola_protocols::http;
+/// use mola_core::{Notice, ProtocolEvent, Tap};
+/// use mola_protocols::{http, http2, ipv4::Ipv4, tcp::Tcp};
 ///
-/// let mut methods = Tap::new(Vec::new());
-/// for request in http::every_version(http::REQUEST) {
-///     methods = methods.on(request, |methods: &mut Vec<String>, request| {
-///         methods.extend(http::value(request, http::METHOD).map(|m| m.to_string()));
-///     });
+/// assert_eq!(
+///     http::every_version(http::REQUEST)[..2],
+///     [http::REQUEST.id(), http2::REQUEST.id()]
+/// );
+/// // What they carry reads the same.
+/// fn method(methods: &mut Vec<String>, request: &mut Notice<'_, ProtocolEvent<'_>>) {
+///     methods.extend(http::value(request, http::METHOD).map(|m| m.to_string()));
 /// }
+/// let methods = Tap::new(Vec::new()).graph(|g| {
+///     let tcp = g.start(Ipv4).then(Tcp);
+///     tcp.branch().then(http::Http::new()).on(http::REQUEST, method);
+///     tcp.branch().then(http2::Http2::new()).on(http2::REQUEST, method);
+/// });
 /// ```
 pub fn every_version(event: impl Into<EventId>) -> Vec<EventId> {
     let event = event.into();
@@ -192,12 +198,17 @@ fn same_field(message: &Layer<'_>, field: FieldId) -> FieldId {
 ///
 /// ```
 /// use mola_core::Tap;
-/// use mola_protocols::http;
+/// use mola_protocols::{http, ipv4::Ipv4, tcp::Tcp};
 ///
-/// Tap::new(Vec::new()).on(http::REQUEST, |hosts: &mut Vec<String>, request| {
-///     if let Some(host) = http::header(request, "host") {
-///         hosts.push(host.to_string());
-///     }
+/// Tap::new(Vec::new()).graph(|g| {
+///     g.start(Ipv4)
+///         .then(Tcp)
+///         .then(http::Http::new())
+///         .on(http::REQUEST, |hosts: &mut Vec<String>, request| {
+///             if let Some(host) = http::header(request, "host") {
+///                 hosts.push(host.to_string());
+///             }
+///         });
 /// });
 /// ```
 pub fn header<'a>(message: &'a Layer<'_>, name: &str) -> Option<Value<'a>> {

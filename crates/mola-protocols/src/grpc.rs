@@ -9,22 +9,21 @@
 //! use mola_core::Tap;
 //! use mola_protocols::{ethernet, grpc, http, http2, ipv4, tcp};
 //!
-//! Tap::new(Vec::new())
-//!     .graph(|g| {
-//!         g.start(ethernet::ETHERNET)
-//!             .then(ipv4::IPV4)
-//!             .then(tcp::TCP)
-//!             .then(http2::Http2::new().open_streams())
-//!             .then(grpc::Grpc::new());
-//!     })
-//!     .on(grpc::MESSAGE, |calls: &mut Vec<String>, message| {
-//!         if let Some(method) = message.value(grpc::METHOD) {
-//!             calls.push(format!("{method}: {} bytes", message.bytes.len()));
-//!         }
-//!     })
-//!     .on(http2::END, |calls, end| {
-//!         calls.extend(http::header(end, "grpc-status").map(|status| status.to_string()));
-//!     });
+//! Tap::new(Vec::new()).graph(|g| {
+//!     g.start(ethernet::ETHERNET)
+//!         .then(ipv4::IPV4)
+//!         .then(tcp::TCP)
+//!         .then(http2::Http2::new().open_streams())
+//!         .on(http2::END, |calls: &mut Vec<String>, end| {
+//!             calls.extend(http::header(end, "grpc-status").map(|status| status.to_string()));
+//!         })
+//!         .then(grpc::Grpc::new())
+//!         .on(grpc::MESSAGE, |calls, message| {
+//!             if let Some(method) = message.value(grpc::METHOD) {
+//!                 calls.push(format!("{method}: {} bytes", message.bytes.len()));
+//!             }
+//!         });
+//! });
 //! ```
 //!
 //! Messages are most often in Protocol Buffers. [`protobuf`](crate::protobuf) reads them,

@@ -70,26 +70,39 @@ fn run<'a>(builder: Pair<Log>, port: u16, parts: impl IntoIterator<Item = &'a Pa
     mola.finish()
 }
 
-/// QUIC over UDP, read by `quic`.
-fn over_udp<C: Clone + Default + Send + Sync + 'static>(quic: quic::Quic) -> Pair<C> {
+/// QUIC over UDP, read by `quic`, its node set up by `setup`.
+fn over_udp<C: Clone + Default + Send + Sync + 'static>(
+    quic: quic::Quic,
+    setup: impl for<'g> FnOnce(Node<'g, C, quic::Quic>) -> Node<'g, C, quic::Quic>,
+) -> Pair<C> {
     pair(registry(), C::default()).graph(|g| {
-        g.start(Ipv4).then(Udp).then(quic);
+        g.start(Ipv4).then(Udp).then_with(quic, setup);
     })
+}
+
+/// Logs the type of each packet, and whose.
+fn log_packet(log: &mut Log, packet: &mut Notice<'_, ProtocolEvent<'_>>) {
+    let Origin::Stream { direction, .. } = packet.origin else {
+        panic!("not in a connection");
+    };
+    let side = match direction {
+        Direction::FromInitiator => '>',
+        Direction::FromResponder => '<',
+    };
+    let kind = packet.value(quic::PACKET_TYPE).unwrap();
+    log.push(format!("{side} {kind}"));
+}
+
+/// The type of each packet, and whose, and what `more` adds to the node.
+fn packets_and(
+    more: impl for<'g> FnOnce(Node<'g, Log, quic::Quic>) -> Node<'g, Log, quic::Quic>,
+) -> Pair<Log> {
+    over_udp(quic::Quic::new(), |n| more(n.on(quic::PACKET, log_packet)))
 }
 
 /// The type of each packet, and whose.
 fn packets() -> Pair<Log> {
-    over_udp(quic::Quic::new()).on(quic::PACKET, |log: &mut Log, packet| {
-        let Origin::Stream { direction, .. } = packet.origin else {
-            panic!("not in a connection");
-        };
-        let side = match direction {
-            Direction::FromInitiator => '>',
-            Direction::FromResponder => '<',
-        };
-        let kind = packet.value(quic::PACKET_TYPE).unwrap();
-        log.push(format!("{side} {kind}"));
-    })
+    packets_and(|n| n)
 }
 
 #[test]
@@ -108,13 +121,15 @@ fn every_packet() {
 
 #[test]
 fn identifiers() {
-    let builder = over_udp(quic::Quic::new()).on(quic::PACKET, |log: &mut Log, packet| {
-        let mut line = String::new();
-        for id in [quic::DESTINATION_ID, quic::SOURCE_ID, quic::TOKEN] {
-            let value = packet.value(id).map(|value| value.to_string());
-            line += &format!("{} ", value.unwrap_or("-".into()));
-        }
-        log.push(line);
+    let builder = over_udp(quic::Quic::new(), |n| {
+        n.on(quic::PACKET, |log: &mut Log, packet| {
+            let mut line = String::new();
+            for id in [quic::DESTINATION_ID, quic::SOURCE_ID, quic::TOKEN] {
+                let value = packet.value(id).map(|value| value.to_string());
+                line += &format!("{} ", value.unwrap_or("-".into()));
+            }
+            log.push(line);
+        })
     });
     let log = run(builder, 443, &recorded());
     let parts = |line: &str| -> Vec<String> { line.split(' ').map(str::to_owned).collect() };
@@ -146,12 +161,14 @@ fn versions() {
         0x80, 0, 0, 0, 0, 1, 7, 2, 8, 9, 0, 0, 0, 1, 0x6b, 0x33, 0x43, 0xcf, 5,
     ];
     let parts = [(false, first), (true, answer)];
-    let builder = packets().on(quic::VERSION_NEGOTIATION, |log, packet| {
-        packet.visit_fields(|field| {
-            if field.id() == quic::SUPPORTED_VERSION {
-                log.extend(field.value_name().map(str::to_owned));
-            }
-        });
+    let builder = packets_and(|n| {
+        n.on(quic::VERSION_NEGOTIATION, |log, packet| {
+            packet.visit_fields(|field| {
+                if field.id() == quic::SUPPORTED_VERSION {
+                    log.extend(field.value_name().map(str::to_owned));
+                }
+            });
+        })
     });
     let log = run(builder, 443, &parts);
     assert_eq!(log[..2], ["> unknown", "< version negotiation"]);
@@ -168,8 +185,14 @@ fn other_datagrams() {
     let query = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x01a\0\0\x01\0\x01".to_vec();
     let parts = [(false, query), (true, vec![0x40; 50]), (false, vec![0; 3])];
     let events = || {
-        packets().on(STREAM_UNRECOGNIZED, |log, _| {
-            log.push("unrecognized".into())
+        pair(registry(), Log::new()).graph(|g| {
+            g.on(STREAM_UNRECOGNIZED, |log, _| {
+                log.push("unrecognized".into())
+            });
+            g.start(Ipv4)
+                .then(Udp)
+                .then(quic::Quic::new())
+                .on(quic::PACKET, log_packet);
         })
     };
     assert!(run(events(), 53, &parts).is_empty());
@@ -191,8 +214,8 @@ mod hellos {
     const NAME: &str = "host27.example.org";
 
     fn hellos() -> Pair<Log> {
-        over_udp(quic::Quic::new())
-            .on(quic::CLIENT_HELLO, |log: &mut Log, hello| {
+        over_udp(quic::Quic::new(), |n| {
+            n.on(quic::CLIENT_HELLO, |log: &mut Log, hello| {
                 let path: Vec<_> = hello
                     .stack()
                     .from_connection()
@@ -209,6 +232,7 @@ mod hellos {
                 let again = hello.value(quic::RANDOM) == Some(tls::RETRY_RANDOM[..].into());
                 log.push(if again { "again" } else { "server" }.into());
             })
+        })
     }
 
     fn expected() -> [String; 4] {
@@ -305,34 +329,34 @@ mod streams {
     fn find(parts: &[Part]) -> Found {
         let keys = KeyLog::new();
         keys.add(include_str!("data/quic_keys.txt"));
-        let mut builder = over_udp(quic::Quic::with_keys(keys)).on(
-            quic::STREAM_DATA,
-            |found: &mut Found, data| {
+        let builder = over_udp(quic::Quic::with_keys(keys), |n| {
+            n.on(quic::STREAM_DATA, |found: &mut Found, data| {
                 let from_server = data.direction == Direction::FromResponder;
                 let key = (data.stream_id().unwrap(), from_server);
                 let all = found.0.entry(key).or_default();
                 assert_eq!(all.len() as u64, data.offset);
                 all.extend(&data.bytes[..]);
-            },
-        );
-        for event in [
-            quic::STREAM_START,
-            quic::STREAM_END,
-            quic::STREAM_LOST,
-            quic::RESET,
-            quic::CLOSE,
-            quic::CERTIFICATE,
-            quic::ENCRYPTED_EXTENSIONS,
-            quic::KEYS_MISSING,
-        ] {
-            builder = builder.on(event, move |found: &mut Found, notice| {
-                let id = notice.stream_id().map(|id| format!(" {id}"));
-                let error = notice.value(quic::APPLICATION_ERROR);
-                let error = error.map(|error| format!(" ({error})"));
-                let parts = [id, error].map(Option::unwrap_or_default).concat();
-                found.1.push(format!("{}{parts}", event.name()));
             });
-        }
+            for event in [
+                quic::STREAM_START,
+                quic::STREAM_END,
+                quic::STREAM_LOST,
+                quic::RESET,
+                quic::CLOSE,
+                quic::CERTIFICATE,
+                quic::ENCRYPTED_EXTENSIONS,
+                quic::KEYS_MISSING,
+            ] {
+                n.on(event, move |found: &mut Found, notice| {
+                    let id = notice.stream_id().map(|id| format!(" {id}"));
+                    let error = notice.value(quic::APPLICATION_ERROR);
+                    let error = error.map(|error| format!(" ({error})"));
+                    let parts = [id, error].map(Option::unwrap_or_default).concat();
+                    found.1.push(format!("{}{parts}", event.name()));
+                });
+            }
+            n
+        });
         let mut mola = builder.build().unwrap();
         for (reply, data) in parts {
             mola.process(&Packet {

@@ -9,11 +9,16 @@
 //!
 //! ```
 //! use mola_core::Tap;
-//! use mola_protocols::icmp;
+//! use mola_protocols::{ethernet::Ethernet, icmp, ipv4::Ipv4};
 //!
-//! Tap::new(Vec::new()).on(icmp::UNREACHABLE, |log: &mut Vec<String>, error| {
-//!     // Such as "port unreachable"
-//!     log.extend(error.value(icmp::REASON).map(|reason| reason.to_string()));
+//! Tap::new(Vec::new()).graph(|g| {
+//!     g.start(Ethernet)
+//!         .then(Ipv4)
+//!         .then(icmp::Icmp)
+//!         .on(icmp::UNREACHABLE, |log: &mut Vec<String>, error| {
+//!             // Such as "port unreachable"
+//!             log.extend(error.value(icmp::REASON).map(|reason| reason.to_string()));
+//!         });
 //! });
 //! ```
 

@@ -7,15 +7,21 @@
 //! protocol, the relay's first. Only the inner one has the other events:
 //!
 //! ```
-//! use mola_core::{Tap, Value};
-//! use mola_protocols::dhcpv6;
+//! use mola_core::Tap;
+//! use mola_protocols::{dhcpv6, ethernet::Ethernet, ipv6::Ipv6, udp::Udp};
 //!
-//! Tap::new(Vec::new()).on(dhcpv6::REPLY, |given: &mut Vec<String>, reply| {
-//!     reply.visit_fields(|field| {
-//!         if field.id() == dhcpv6::ADDRESS || field.id() == dhcpv6::PREFIX {
-//!             given.push(field.value().to_string());
-//!         }
-//!     });
+//! Tap::new(Vec::new()).graph(|g| {
+//!     g.start(Ethernet)
+//!         .then(Ipv6)
+//!         .then(Udp)
+//!         .then(dhcpv6::Dhcpv6)
+//!         .on(dhcpv6::REPLY, |given: &mut Vec<String>, reply| {
+//!             reply.visit_fields(|field| {
+//!                 if field.id() == dhcpv6::ADDRESS || field.id() == dhcpv6::PREFIX {
+//!                     given.push(field.value().to_string());
+//!                 }
+//!             });
+//!         });
 //! });
 //! ```
 

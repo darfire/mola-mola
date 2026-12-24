@@ -64,16 +64,15 @@ pub const GOAWAY: Event<Http2> = Event::new(HTTP2, "goaway");
 /// use mola_protocols::http2::Http2;
 /// use mola_protocols::{ethernet, ipv4, tcp, tls};
 ///
-/// Tap::new(0)
-///     .graph(|g| {
-///         g.start(ethernet::ETHERNET)
-///             .then(ipv4::IPV4)
-///             .then(tcp::TCP)
-///             .then(Http2::new().follow_connect())
-///             .then(Raw::new())
-///             .then(tls::Tls::new());
-///     })
-///     .on(tls::CLIENT_HELLO, |tunneled: &mut usize, _| *tunneled += 1);
+/// Tap::new(0).graph(|g| {
+///     g.start(ethernet::ETHERNET)
+///         .then(ipv4::IPV4)
+///         .then(tcp::TCP)
+///         .then(Http2::new().follow_connect())
+///         .then(Raw::new())
+///         .then(tls::Tls::new())
+///         .on(tls::CLIENT_HELLO, |tunneled: &mut usize, _| *tunneled += 1);
+/// });
 /// ```
 pub const STREAM_START: Event<Http2> = Event::new(HTTP2, "stream_start");
 /// A stream is over: both sides sent all they had, or one of them gave up on it. Then the

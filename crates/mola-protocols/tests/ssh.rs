@@ -44,37 +44,39 @@ fn run(builder: Pair<Log>, port: u16, parts: &[Part], size: usize) -> (Log, Stat
     (mola.finish(), stats)
 }
 
-/// SSH over TCP.
-fn over_tcp() -> Pair<Log> {
+/// SSH over TCP, its node set up by `setup`.
+fn over_tcp(setup: impl for<'g> FnOnce(Node<'g, Log, ssh::Ssh>)) -> Pair<Log> {
     pair(registry(), Default::default()).graph(|g| {
-        g.start(Ipv4).then(Tcp).then(ssh::Ssh::new());
+        setup(g.start(Ipv4).then(Tcp).then(ssh::Ssh::new()));
     })
 }
 
+/// Logs an event: its side, name and fields.
+fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
+    let Origin::Stream { direction, .. } = event.origin else {
+        panic!("{:?}", event.origin);
+    };
+    let side = match direction {
+        Direction::FromInitiator => '<',
+        Direction::FromResponder => '>',
+    };
+    let mut line = format!("{side} {}", event.id.name());
+    event.visit_fields(|field| line += &format!(" {}={}", field.id().name(), field.value()));
+    log.push(line);
+}
+
 fn events() -> Pair<Log> {
-    let mut builder = over_tcp();
-    for event in [
-        ssh::VERSION,
-        ssh::ALGORITHMS,
-        ssh::HOST_KEY,
-        ssh::ENCRYPTED,
-        ssh::DISCONNECT,
-    ] {
-        builder = builder.on(event, |log: &mut Log, event| {
-            let Origin::Stream { direction, .. } = event.origin else {
-                panic!("{:?}", event.origin);
-            };
-            let side = match direction {
-                Direction::FromInitiator => '<',
-                Direction::FromResponder => '>',
-            };
-            let mut line = format!("{side} {}", event.id.name());
-            event
-                .visit_fields(|field| line += &format!(" {}={}", field.id().name(), field.value()));
-            log.push(line);
-        });
-    }
-    builder
+    over_tcp(|n| {
+        for event in [
+            ssh::VERSION,
+            ssh::ALGORITHMS,
+            ssh::HOST_KEY,
+            ssh::ENCRYPTED,
+            ssh::DISCONNECT,
+        ] {
+            n.on(event, log);
+        }
+    })
 }
 
 /// On any port, in segments of any size, which must not matter.
@@ -235,8 +237,10 @@ fn damage_does_no_harm() {
 
 #[test]
 fn only_versions() {
-    let builder = over_tcp().on(ssh::VERSION, |log: &mut Log, version| {
-        log.push(version.value(ssh::SOFTWARE).unwrap().to_string());
+    let builder = over_tcp(|n| {
+        n.on(ssh::VERSION, |log: &mut Log, version| {
+            log.push(version.value(ssh::SOFTWARE).unwrap().to_string());
+        });
     });
     let (found, stats) = run(builder, 22, &recording(), 1400);
     assert_eq!(found.len(), 2);

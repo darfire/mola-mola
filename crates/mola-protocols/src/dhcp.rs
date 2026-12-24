@@ -8,14 +8,19 @@
 //! use std::collections::HashMap;
 //!
 //! use mola_core::Tap;
-//! use mola_protocols::dhcp;
+//! use mola_protocols::{dhcp, ethernet::Ethernet, ipv4::Ipv4, udp::Udp};
 //!
-//! Tap::new(HashMap::new()).on(dhcp::ACK, |leases: &mut HashMap<String, String>, ack| {
-//!     if let (Some(address), Some(machine)) =
-//!         (ack.value(dhcp::YOUR_IP), ack.value(dhcp::CLIENT_MAC))
-//!     {
-//!         leases.insert(address.to_string(), machine.to_string());
-//!     }
+//! Tap::new(HashMap::new()).graph(|g| {
+//!     g.start(Ethernet).then(Ipv4).then(Udp).then(dhcp::Dhcp).on(
+//!         dhcp::ACK,
+//!         |leases: &mut HashMap<String, String>, ack| {
+//!             if let (Some(address), Some(machine)) =
+//!                 (ack.value(dhcp::YOUR_IP), ack.value(dhcp::CLIENT_MAC))
+//!             {
+//!                 leases.insert(address.to_string(), machine.to_string());
+//!             }
+//!         },
+//!     );
 //! });
 //! ```
 //!

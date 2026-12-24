@@ -134,31 +134,37 @@ fn values(layer: &Layer<'_>, id: FieldId) -> Vec<Value<'static>> {
     found
 }
 
-const ALL: [EventId; 6] = [
-    tls::RECORD.id(),
-    tls::CLIENT_HELLO.id(),
-    tls::SERVER_HELLO.id(),
-    tls::CERTIFICATE.id(),
-    tls::ALERT.id(),
-    tls::CHANGE_CIPHER_SPEC.id(),
+type TlsEvent = mola_core::Event<tls::Tls>;
+
+const ALL: [TlsEvent; 6] = [
+    tls::RECORD,
+    tls::CLIENT_HELLO,
+    tls::SERVER_HELLO,
+    tls::CERTIFICATE,
+    tls::ALERT,
+    tls::CHANGE_CIPHER_SPEC,
 ];
 
 /// Everything but records.
-const MESSAGES: &[EventId] = ALL.split_at(1).1;
+const MESSAGES: &[TlsEvent] = ALL.split_at(1).1;
 
-/// TLS over TCP.
-fn graph(g: &GraphBuilder<Log>) {
-    g.start(Ipv4).then(Tcp).then(tls::Tls::new());
+/// TLS over TCP, its node set up by `setup`.
+fn over_tcp(
+    setup: impl for<'g> FnOnce(Node<'g, Log, tls::Tls>) -> Node<'g, Log, tls::Tls>,
+) -> Tap<Log> {
+    Tap::new(Log::new()).graph(|g| {
+        g.start(Ipv4).then(Tcp).then_with(tls::Tls::new(), setup);
+    })
 }
 
-fn over_tcp() -> Tap<Log> {
-    Tap::new(Log::new()).graph(graph)
-}
-
-fn wanting(events: &[EventId]) -> One<Log> {
-    let start = pair(registry(), Default::default()).graph(graph);
-    let with = events.iter().fold(start, |b, event| b.on(*event, log));
-    with.build().unwrap()
+fn wanting(events: &[TlsEvent]) -> One<Log> {
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        let tls = g.start(Ipv4).then(Tcp).then(tls::Tls::new());
+        for event in events {
+            tls.on(*event, log);
+        }
+    });
+    builder.build().unwrap()
 }
 
 /// Feeds a conversation: who speaks, and what, in segments of at most `size`.
@@ -187,7 +193,7 @@ fn feed(mola: &mut One<Log>, data: &[u8]) {
     });
 }
 
-fn heard(events: &[EventId], conversation: &[(bool, Vec<u8>)], size: usize) -> Log {
+fn heard(events: &[TlsEvent], conversation: &[(bool, Vec<u8>)], size: usize) -> Log {
     let mut mola = wanting(events);
     talk(&mut mola, PORT, conversation, size);
     assert_eq!(mola.connection_stats().buffered_bytes, 0, "by {size}");
@@ -260,7 +266,7 @@ fn messages_spread_over_records() {
         for size in [1, 10, 1460] {
             let found = heard(MESSAGES, &conversation, size);
             assert_eq!(found, FULL, "records of {limit} by {size}");
-            let found = heard(&[tls::CERTIFICATE.id()], &conversation, size);
+            let found = heard(&[tls::CERTIFICATE], &conversation, size);
             assert_eq!(found, [FULL[2], FULL[3]], "records of {limit} by {size}");
         }
     }
@@ -270,8 +276,8 @@ fn messages_spread_over_records() {
 fn fields_of_hellos() {
     let mut mola = one(
         Mola::new(registry()),
-        over_tcp()
-            .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
+        over_tcp(|n| {
+            n.on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
                 assert_eq!(hello.bytes, client_hello());
                 assert_eq!(hello.value(tls::VERSION), Some(0x0303u16.into()));
                 assert_eq!(hello.value(tls::RANDOM), Some([7u8; 32][..].into()));
@@ -296,7 +302,8 @@ fn fields_of_hellos() {
                 assert_eq!(hello.value(tls::SUPPORTED_VERSION), Some(0x0304u16.into()));
                 assert_eq!(values(&hello.layer, tls::EXTENSION), [43u16.into()]);
                 log.push("server".into());
-            }),
+            })
+        }),
     )
     .unwrap();
     let conversation = [
@@ -345,7 +352,7 @@ fn tls_1_3_with_a_retry() {
 #[test]
 fn it_stops_when_nothing_more_can_come() {
     // Later segments would wait for the missing ones, if anyone still listened.
-    let waits = |events: &[EventId], conversation: &[(bool, Vec<u8>)]| {
+    let waits = |events: &[TlsEvent], conversation: &[(bool, Vec<u8>)]| {
         let mut mola = wanting(events);
         talk(&mut mola, PORT, conversation, 1460);
         feed(&mut mola, &segment(PORT, true, 20_000, ACK, &[1; 9]));
@@ -356,18 +363,12 @@ fn it_stops_when_nothing_more_can_come() {
         (false, record(22, &client_hello())),
         (true, record(22, &server_hello([5; 32], true))),
     ];
-    assert!(
-        !waits(&[tls::CERTIFICATE.id()], &hello),
-        "encrypted in TLS 1.3"
-    );
-    assert!(!waits(&[tls::CLIENT_HELLO.id()], &hello));
-    assert!(
-        waits(&[tls::CLIENT_HELLO.id()], &hello[..1]),
-        "a retry may come"
-    );
-    assert!(waits(&[tls::ALERT.id()], &hello));
-    assert!(!waits(&[tls::SERVER_HELLO.id()], &full[..2]));
-    assert!(waits(&[tls::CERTIFICATE.id()], &full[..4]));
+    assert!(!waits(&[tls::CERTIFICATE], &hello), "encrypted in TLS 1.3");
+    assert!(!waits(&[tls::CLIENT_HELLO], &hello));
+    assert!(waits(&[tls::CLIENT_HELLO], &hello[..1]), "a retry may come");
+    assert!(waits(&[tls::ALERT], &hello));
+    assert!(!waits(&[tls::SERVER_HELLO], &full[..2]));
+    assert!(waits(&[tls::CERTIFICATE], &full[..4]));
     assert!(!waits(MESSAGES, &full[..5]), "both sides encrypt");
     assert!(waits(&ALL, &full), "there may be more records");
 }
@@ -386,7 +387,7 @@ fn alerts() {
 
 #[test]
 fn other_ports_go_by_content() {
-    let mut mola = wanting(&[tls::CERTIFICATE.id()]);
+    let mut mola = wanting(&[tls::CERTIFICATE]);
     talk(&mut mola, 9443, &full(), 1460);
     assert_eq!(mola.finish(), [FULL[2], FULL[3]]);
 
@@ -456,7 +457,7 @@ fn long_messages_are_limited() {
         };
         let mut mola = one(
             Mola::new(registry()).connection_limits(limits),
-            over_tcp().on(tls::CERTIFICATE, log).on(tls::ALERT, log),
+            over_tcp(|n| n.on(tls::CERTIFICATE, log).on(tls::ALERT, log)),
         )
         .unwrap();
         talk(&mut mola, PORT, &conversation, 1460);
@@ -490,15 +491,17 @@ fn damaged_data_does_no_harm() {
                 }
             }
         }
-        let mut tap = over_tcp();
-        for event in ALL {
-            tap = tap.on(event, |log: &mut Log, event| {
-                event.layer.visit_fields(|field| {
-                    std::hint::black_box(field.value());
+        let tap = over_tcp(|n| {
+            for event in ALL {
+                n.on(event, |log: &mut Log, event| {
+                    event.layer.visit_fields(|field| {
+                        std::hint::black_box(field.value());
+                    });
+                    log.push(String::new());
                 });
-                log.push(String::new());
-            });
-        }
+            }
+            n
+        });
         let mut mola = one(Mola::new(registry()), tap).unwrap();
         talk(&mut mola, PORT, &broken, 1 + next(1460));
         mola.tick(Timestamp::from_nanos(0));
@@ -510,12 +513,14 @@ fn damaged_data_does_no_harm() {
 fn a_certificate_knows_whose_it_is() {
     let mut mola = one(
         Mola::new(registry()),
-        over_tcp().on(tls::CERTIFICATE, |log: &mut Log, event| {
-            let Origin::Stream { direction, .. } = event.origin else {
-                panic!("not from a stream");
-            };
-            let connection = event.connection().unwrap();
-            log.push(connection.side(direction).to_string());
+        over_tcp(|n| {
+            n.on(tls::CERTIFICATE, |log: &mut Log, event| {
+                let Origin::Stream { direction, .. } = event.origin else {
+                    panic!("not from a stream");
+                };
+                let connection = event.connection().unwrap();
+                log.push(connection.side(direction).to_string());
+            })
         }),
     )
     .unwrap();
@@ -523,28 +528,30 @@ fn a_certificate_knows_whose_it_is() {
     assert_eq!(mola.finish(), ["10.0.0.2:443", "10.0.0.1:40000"]);
 }
 
-/// A tap that notes the events of TLS and HTTP that its filter lets through.
-fn going(stream: Option<ProtocolId>) -> Tap<Log> {
-    let graph = Graph::build(|g| {
-        let tcp = mola_protocols::over_ip(g, mola_protocols::tcp::TCP);
-        if let Some(stream) = stream {
-            tcp.then(stream);
-        }
-    });
-    let note = |log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>| {
+/// A tap that notes the hellos of TLS and the requests of HTTP, for what its graph
+/// has after TCP.
+fn going(tls: bool, http: bool) -> Tap<Log> {
+    fn note(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
         log.push(event.id.to_string());
-    };
-    let tap = Tap::new(Log::new()).graph(|g| g.include(graph));
-    tap.on(tls::CLIENT_HELLO, note)
-        .on(mola_protocols::http::REQUEST, note)
+    }
+    Tap::new(Log::new()).graph(|g| {
+        let tcp = g.start(Ipv4).then(Tcp);
+        if tls {
+            let node = tcp.branch().then(tls::Tls::new());
+            node.on(tls::CLIENT_HELLO, note);
+        }
+        if http {
+            let node = tcp.branch().then(mola_protocols::http::Http::new());
+            node.on(mola_protocols::http::REQUEST, note);
+        }
+    })
 }
 
 #[test]
 fn filters_go_on_into_streams() {
-    use mola_protocols::http::HTTP;
-    let (builder, tls_only) = pair(registry(), Default::default()).tap(going(Some(tls::TLS)));
-    let (builder, http_only) = builder.tap(going(Some(HTTP)));
-    let (builder, both) = builder.tap(going(None));
+    let (builder, tls_only) = pair(registry(), Default::default()).tap(going(true, false));
+    let (builder, http_only) = builder.tap(going(false, true));
+    let (builder, both) = builder.tap(going(true, true));
     let mut mola = builder.build().unwrap();
     talk(
         &mut mola,
@@ -574,37 +581,33 @@ fn stream_nodes_go_by_protocol_alone() {
 
 #[test]
 fn labels_of_stream_nodes_are_found() {
-    use mola_protocols::{ipv4, tcp::TCP};
-    let graph = Graph::build(|g| {
-        g.start(ipv4::IPV4)
-            .label("ip")
-            .then(TCP)
-            .label("tcp")
-            .then(tls::TLS)
-            .label("tls");
-    });
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Log::new()).graph(|g| g.include(graph)).on(
-            tls::RECORD,
-            |log: &mut Log, record| {
-                let stack = record.stack();
-                let found = |label| match stack.find_label(label) {
-                    Some(StackLayer::Packet(layer)) => format!("packet {}", layer.protocol),
-                    Some(StackLayer::Stream(layer)) => {
-                        format!("stream {layer} {:?}", layer.label())
-                    }
-                    None => "none".to_string(),
-                };
-                log.push(format!(
-                    "{} / {} / {} / {}",
-                    found("ip"),
-                    found("tcp"),
-                    found("tls"),
-                    found("nowhere")
-                ));
-            },
-        ),
+        Tap::new(Log::new()).graph(|g| {
+            g.start(Ipv4)
+                .label("ip")
+                .then(Tcp)
+                .label("tcp")
+                .then(tls::Tls::new())
+                .label("tls")
+                .on(tls::RECORD, |log: &mut Log, record| {
+                    let stack = record.stack();
+                    let found = |label| match stack.find_label(label) {
+                        Some(StackLayer::Packet(layer)) => format!("packet {}", layer.protocol),
+                        Some(StackLayer::Stream(layer)) => {
+                            format!("stream {layer} {:?}", layer.label())
+                        }
+                        None => "none".to_string(),
+                    };
+                    log.push(format!(
+                        "{} / {} / {} / {}",
+                        found("ip"),
+                        found("tcp"),
+                        found("tls"),
+                        found("nowhere")
+                    ));
+                });
+        }),
     )
     .unwrap();
     talk(&mut mola, PORT, &full(), 1000);

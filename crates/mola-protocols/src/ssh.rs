@@ -6,17 +6,22 @@
 //!
 //! ```
 //! use mola_core::Tap;
-//! use mola_protocols::ssh;
+//! use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4, ssh, tcp::Tcp};
 //!
-//! Tap::new(Vec::new())
-//!     .on(ssh::VERSION, |log: &mut Vec<String>, side| {
-//!         // Such as OpenSSH_9.2p1
-//!         log.extend(side.value(ssh::SOFTWARE).map(|software| software.to_string()));
-//!     })
-//!     .on(ssh::HOST_KEY, |log, key| {
-//!         // As ssh-keygen shows it: SHA256:...
-//!         log.extend(key.value(ssh::FINGERPRINT).map(|print| print.to_string()));
-//!     });
+//! Tap::new(Vec::new()).graph(|g| {
+//!     g.start(Ethernet)
+//!         .then(Ipv4)
+//!         .then(Tcp)
+//!         .then(ssh::Ssh::new())
+//!         .on(ssh::VERSION, |log: &mut Vec<String>, side| {
+//!             // Such as OpenSSH_9.2p1
+//!             log.extend(side.value(ssh::SOFTWARE).map(|software| software.to_string()));
+//!         })
+//!         .on(ssh::HOST_KEY, |log, key| {
+//!             // As ssh-keygen shows it: SHA256:...
+//!             log.extend(key.value(ssh::FINGERPRINT).map(|print| print.to_string()));
+//!         });
+//! });
 //! ```
 
 use std::ops::Range;

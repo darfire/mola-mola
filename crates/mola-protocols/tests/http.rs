@@ -91,22 +91,29 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     log.push(format!("{side} {name}{}", values.collect::<String>()));
 }
 
-/// HTTP over TCP.
-fn graph(g: &GraphBuilder<Log>) {
-    g.start(Ipv4).then(Tcp).then(http::Http::new());
+/// HTTP over TCP, its node set up by `setup`.
+fn graph(
+    setup: impl for<'g> FnOnce(Node<'g, Log, http::Http>) -> Node<'g, Log, http::Http>,
+) -> impl FnOnce(&GraphBuilder<Log>) {
+    move |g| {
+        g.start(Ipv4).then(Tcp).then_with(http::Http::new(), setup);
+    }
 }
 
-fn over_tcp() -> Pair<Log> {
-    pair(registry(), Default::default()).graph(graph)
+fn over_tcp(
+    setup: impl for<'g> FnOnce(Node<'g, Log, http::Http>) -> Node<'g, Log, http::Http>,
+) -> Pair<Log> {
+    pair(registry(), Default::default()).graph(graph(setup))
 }
 
 fn everything() -> Pair<Log> {
-    over_tcp()
-        .on(http::REQUEST, log)
-        .on(http::RESPONSE, log)
-        .on(http::BODY, log)
-        .on(http::END, log)
-        .on(http::UNCLEAR_LENGTH, log)
+    over_tcp(|n| {
+        n.on(http::REQUEST, log)
+            .on(http::RESPONSE, log)
+            .on(http::BODY, log)
+            .on(http::END, log)
+            .on(http::UNCLEAR_LENGTH, log)
+    })
 }
 
 fn run_with(builder: Pair<Log>, datas: &[Vec<u8>]) -> (Log, Stats) {
@@ -274,9 +281,8 @@ fn unclear_lengths_are_reported() {
 fn headers_can_be_looked_up() {
     let mut mola = one(
         Mola::new(registry()),
-        Tap::new(Log::new())
-            .graph(graph)
-            .on(http::REQUEST, |log: &mut Log, request| {
+        Tap::new(Log::new()).graph(graph(|n| {
+            n.on(http::REQUEST, |log: &mut Log, request| {
                 for name in ["host", "X-Long", "x-twice", "none"] {
                     let value = http::header(request, name).map(|value| value.to_string());
                     log.push(format!("{value:?}"));
@@ -289,7 +295,8 @@ fn headers_can_be_looked_up() {
                 assert_eq!(response.value(http::STATUS), Some(200u16.into()));
                 let reason = response.value(http::REASON);
                 log.push(format!("{reason:?}"));
-            }),
+            })
+        })),
     )
     .unwrap();
     // On a port that says nothing. With a name that has spaces, a line that is no
@@ -449,15 +456,19 @@ fn only_what_is_wanted() {
         Server(b"HTTP/1.1 201 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
         Server(b"HTTP/1.1 202 OK\r\n\r\n"),
     ];
-    let builder = over_tcp().on(http::RESPONSE, |log: &mut Log, response| {
-        log.push(response.value(http::STATUS).unwrap().to_string());
+    let builder = over_tcp(|n| {
+        n.on(http::RESPONSE, |log: &mut Log, response| {
+            log.push(response.value(http::STATUS).unwrap().to_string());
+        })
     });
     let (found, stats) = run_with(builder, &conversation(80, &parts, 1000));
     assert_eq!(found, ["200", "201", "202"]);
     assert_eq!(stats.connections.buffered_bytes, 0);
     // Ends of bodies can be had without the bodies.
-    let builder = over_tcp().on(http::END, |log: &mut Log, end| {
-        log.push(end.packet.to_string());
+    let builder = over_tcp(|n| {
+        n.on(http::END, |log: &mut Log, end| {
+            log.push(end.packet.to_string());
+        })
     });
     let (found, _) = run_with(builder, &conversation(80, &parts, 1000));
     assert_eq!(found, ["1", "1", "102", "103"]);
