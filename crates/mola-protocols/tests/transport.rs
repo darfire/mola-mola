@@ -1,6 +1,7 @@
 //! UDP, TCP and ICMP, through `Mola`.
 
 mod common;
+use common::one;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -146,12 +147,13 @@ fn services_are_found_by_port() {
             checksums: Checksums::Unknown,
             data: &data,
         };
-        let mut mola = Mola::new(registry)
-            .on(PACKET, |last, packet| {
+        let mut mola = one(
+            Mola::new(registry),
+            Tap::new(None).on(PACKET, |last, packet| {
                 *last = packet.packet_layers().last().map(|layer| layer.protocol);
-            })
-            .build(None)
-            .unwrap();
+            }),
+        )
+        .unwrap();
         mola.process(&packet);
         mola.finish().unwrap()
     };
@@ -185,7 +187,7 @@ fn packet_protocols_cannot_read_streams() {
     let low = ProtocolId::new("low");
     let mut registry = mola_protocols::registry();
     registry.register(Low).bind(tcp::service(80), low);
-    let error = Mola::new(registry).build(()).err();
+    let error = one(Mola::new(registry), Tap::new(())).err();
     assert_eq!(error, Some(BuildError::PacketInStream(low)));
     assert_eq!(
         error.unwrap().to_string(),

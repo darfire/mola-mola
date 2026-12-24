@@ -905,8 +905,8 @@ impl PacketBlock for Vec<Packet<'_>> {
 /// The pieces of a fragmented payload go where its first piece goes, which is
 /// where the first piece's key says: the same worker as the rest of its
 /// conversation.
-pub struct Parallel<S> {
-    setup: Setup<S>,
+pub struct Parallel {
+    setup: Setup<()>,
     workers: usize,
     keys: Vec<DistributionKey>,
     /// The stack keys among `keys`, compiled.
@@ -1053,9 +1053,9 @@ impl PacketCopy {
     }
 }
 
-impl<S> Parallel<S> {
+impl Parallel {
     pub(crate) fn new(
-        setup: Setup<S>,
+        setup: Setup<()>,
         workers: usize,
         keys: Vec<DistributionKey>,
     ) -> Result<Self, BuildError> {
@@ -1106,15 +1106,14 @@ impl<S> Parallel<S> {
     /// fixed offsets if the key's layers are enough to tell and the fields tested
     /// there have fixed positions. Other packets are walked layer by layer.
     ///
-    /// Matches as [`Builder::filter`](crate::Builder::filter) does, except for
+    /// Matches as [`Tap::filter`](crate::Tap::filter) does, except for
     /// fragments: those follow the first piece of their payload. Pieces that
     /// cannot be judged are let through, so use both filters if that matters.
     /// Packets with malformed lengths can be judged differently too, as stack keys
     /// do not check those.
     ///
-    /// Without it, if every [tap](crate::Tap) with callbacks has a filter,
-    /// the application's own included, packets that none of them can take are not
-    /// distributed. Workers still apply each filter.
+    /// Without it, if every [tap](crate::Tap) with callbacks has a filter, packets
+    /// that none of them can take are not distributed. Workers still apply each filter.
     pub fn distribute_only<G: Into<Graph>>(
         mut self,
         graphs: impl IntoIterator<Item = G>,
@@ -1169,11 +1168,10 @@ impl<S> Parallel<S> {
         self.workers > 1 || self.only.as_ref().is_some_and(|only| !only.union)
     }
 
-    /// Keeps the states of the taps, and returns the application's own.
-    fn keep(&self, states: Vec<(S, Vec<Slot>)>) -> Vec<S> {
-        let (states, taps): (Vec<_>, Vec<_>) = states.into_iter().unzip();
+    /// Keeps the states of the taps.
+    fn keep(&self, states: Vec<((), Vec<Slot>)>) {
+        let taps = states.into_iter().map(|((), taps)| taps).collect();
         *self.taps.lock().unwrap_or_else(PoisonError::into_inner) = taps;
-        states
     }
 
     /// Turns reading stack keys at fixed offsets on or off. Off, every packet
@@ -1226,19 +1224,12 @@ impl<S> Parallel<S> {
     ///
     /// Timeouts are noticed on a quiet link too, if the capture keeps its
     /// deadlines: time then goes on from the last packet's.
-    pub fn run<C: Capture>(
-        &self,
-        capture: &mut C,
-        make_state: impl Fn(usize) -> S + Sync,
-    ) -> Result<CaptureRun<S, C::Error>, WorkerPanicked>
-    where
-        S: Send,
-    {
+    pub fn run<C: Capture>(&self, capture: &mut C) -> Result<CaptureRun<C::Error>, WorkerPanicked> {
         let count = |stats| self.board.source().capture = stats;
         if !self.distributes() {
             self.board.clear();
-            let mut live = self.live(0, make_state(0));
-            let tell = |live: &Live<S>| live.stats(&self.setup, &mut self.board.worker(0));
+            let mut live = self.live(0);
+            let tell = |live: &Live<()>| live.stats(&self.setup, &mut self.board.worker(0));
             let error = pull(capture, count, |step| {
                 match step {
                     Pulled::Block(block) => {
@@ -1253,11 +1244,11 @@ impl<S> Parallel<S> {
             });
             live.end(&self.setup);
             tell(&live);
-            let states = self.keep(vec![live.into_states()]);
-            return Ok(CaptureRun { states, error });
+            self.keep(vec![live.into_states()]);
+            return Ok(CaptureRun { error });
         }
         let mut error = None;
-        let states = self.spawn::<C::Block>(make_state, |feeder| {
+        self.spawn::<C::Block>(|feeder| {
             error = pull(capture, count, |step| {
                 let result = match step {
                     Pulled::Block(block) => feeder.block(block),
@@ -1266,7 +1257,7 @@ impl<S> Parallel<S> {
                 result.is_ok()
             });
         })?;
-        Ok(CaptureRun { states, error })
+        Ok(CaptureRun { error })
     }
 
     /// Runs only the distributor, and counts the packets that each worker would
@@ -1291,9 +1282,13 @@ impl<S> Parallel<S> {
         counts
     }
 
-    fn live(&self, worker: usize, state: S) -> Live<S> {
-        let taps = self.setup.initial().iter().map(|c| Some(c.copy()));
-        let state = States::new(state, taps.collect());
+    fn live(&self, worker: usize) -> Live<()> {
+        let taps = self
+            .setup
+            .initial()
+            .iter()
+            .map(|c| Some(c.for_worker(worker)));
+        let state = States::new((), taps.collect());
         Live::new(&self.setup, state, worker, self.workers)
     }
 
@@ -1309,21 +1304,16 @@ impl<S> Parallel<S> {
     /// states.
     fn spawn<B: PacketBlock>(
         &self,
-        make_state: impl Fn(usize) -> S + Sync,
         feed: impl FnOnce(&mut Feeder<'_, B>),
-    ) -> Result<Vec<S>, WorkerPanicked>
-    where
-        S: Send,
-    {
+    ) -> Result<(), WorkerPanicked> {
         self.board.clear();
         std::thread::scope(|scope| {
             let mut queues = Vec::new();
             let mut handles = Vec::new();
             for worker in 0..self.workers {
                 let (send, receive) = sync_channel::<Message<B>>(QUEUE);
-                let make_state = &make_state;
                 handles.push(scope.spawn(move || {
-                    let live = self.live(worker, make_state(worker));
+                    let live = self.live(worker);
                     work(&self.setup, live, receive, &self.board, worker)
                 }));
                 queues.push(Queue { send });
@@ -1354,7 +1344,8 @@ impl<S> Parallel<S> {
                     }
                 }
             }
-            Ok(self.keep(states))
+            self.keep(states);
+            Ok(())
         })
     }
 }
@@ -1582,7 +1573,7 @@ impl<H> Drop for Distributor<'_, H> {
 }
 
 impl<'r, H> Distributor<'r, H> {
-    fn new<S>(parallel: &'r Parallel<S>, seed: u64, timeout: Duration) -> Self {
+    fn new(parallel: &'r Parallel, seed: u64, timeout: Duration) -> Self {
         let deepest = parallel
             .programs
             .iter()

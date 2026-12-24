@@ -82,7 +82,7 @@ impl RunStats {
 ///
 /// ```
 /// # use mola_core::*;
-/// # fn example(parallel: Parallel<()>, capture: &mut impl Capture) {
+/// # fn example(parallel: Parallel, capture: &mut impl Capture) {
 /// let metrics = parallel.metrics();
 /// std::thread::spawn(move || {
 ///     loop {
@@ -93,7 +93,7 @@ impl RunStats {
 ///         println!("{} connections", total.connections.open);
 ///     }
 /// });
-/// let run = parallel.run(capture, |_| ());
+/// let run = parallel.run(capture);
 /// # }
 /// ```
 ///

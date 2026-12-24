@@ -6,8 +6,7 @@ use crate::events::{At, Callback, Callbacks, UNPLACED};
 use crate::graph::Count;
 use crate::{EngineEvent, EventType, FieldId, Graph, NodeId, ProtocolId, Test, Value};
 
-/// Builds the graph of a [tap](crate::Tap::graph) or of the [application's own
-/// state](crate::Builder::graph): which protocols may follow which, as a
+/// Builds the graph of a [tap](crate::Tap::graph): which protocols may follow which, as a
 /// [`Graph`] does, and the events that its callbacks wait for, on its nodes.
 ///
 /// A callback on a node gets the events of the layers that node took, whether or not the

@@ -70,7 +70,7 @@ pub use graph::{Graph, NodeId, NodeMut, Test};
 pub use graph_builder::{Branch, Ends, GraphBuilder, Node};
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
 pub use keys::{FlowKey, KeyLayerOf, KeyPlace, Keys};
-pub use mola::{Builder, MAX_LAYERS, Mola, PacketEvent, PacketLayers};
+pub use mola::{Builder, Finished, MAX_LAYERS, Mola, PacketEvent, PacketLayers};
 pub use packet::{Checksums, LinkType, Packet, Timestamp};
 pub use panics::Panicked;
 pub use parallel::{
@@ -83,4 +83,4 @@ pub use stack::{LayerId, PacketLayer, Stack, StackLayer, StreamLayer};
 pub use stats::{Metrics, RunStats, Stats};
 pub use stream_stack::StackEntry;
 pub use streams::Segment;
-pub use tap::{MAX_TAPS, Tap, TapHandle};
+pub use tap::{MAX_TAPS, OneThread, PerWorker, Tap, TapHandle, Threads};

@@ -2,11 +2,12 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use common::distribution_keys;
+use common::{Pair, distribution_keys, pair};
 use mola_core::*;
 use mola_protocols::{registry, tcp, udp};
 
 mod common;
+use common::one;
 
 /// Panics at whatever its data says, in datagrams and in streams.
 const BAD: ProtocolId = ProtocolId::new("bad");
@@ -172,15 +173,15 @@ fn with_bad() -> Registry {
 type Log = Vec<String>;
 
 /// Logs panics.
-fn told(registry: Registry) -> Builder<Log> {
-    Mola::new(registry).on(PANICKED, |log: &mut Log, panic| {
+fn told(registry: Registry) -> Pair<Log> {
+    pair(registry, Default::default()).on(PANICKED, |log: &mut Log, panic| {
         let by = panic.protocol.map_or("callback", |p| p.name());
         log.push(format!("{} {by}: {}", panic.packet, panic.message));
     })
 }
 
-fn logged(builder: Builder<Log>, datas: &[Vec<u8>]) -> Log {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn logged(builder: Pair<Log>, datas: &[Vec<u8>]) -> Log {
+    let mut mola = builder.build().unwrap();
     for packet in packets(datas) {
         mola.process(&packet);
     }
@@ -190,10 +191,11 @@ fn logged(builder: Builder<Log>, datas: &[Vec<u8>]) -> Log {
 
 #[test]
 fn panics_go_on_unless_wanted() {
-    let mut mola = Mola::new(with_bad())
-        .on(PACKET, |(), _| panic!("on purpose"))
-        .build(())
-        .unwrap();
+    let mut mola = one(
+        Mola::new(with_bad()),
+        Tap::new(()).on(PACKET, |(), _| panic!("on purpose")),
+    )
+    .unwrap();
     let datas = [datagram(1, b"x")];
     let run = AssertUnwindSafe(|| mola.process(&packets(&datas)[0]));
     assert!(catch_unwind(run).is_err());
@@ -331,23 +333,24 @@ fn a_stream_dissector_that_panics_is_left_out_of_that_connection() {
 fn nothing_is_held_for_ever() {
     // Every callback about streams panics, with early data, flushed at the end of
     // its connection, or given up for lack of room.
-    let mut mola = Mola::new(with_bad())
-        .connection_limits(ConnectionLimits {
+    let mut mola = one(
+        Mola::new(with_bad()).connection_limits(ConnectionLimits {
             connections: 5,
             stream_memory: 4000,
             ..ConnectionLimits::default()
-        })
-        .on(PANICKED, |panics: &mut [u64; 2], _| panics[0] += 1)
-        .on(tcp::STREAM_DATA, |_, _| panic!("data"))
-        .on(tcp::STREAM_GAP, |_, _| panic!("gap"))
-        .on(tcp::STREAM_OUT_OF_ORDER, |_, _| panic!("early"))
-        .on(CONNECTION_END, |panics, _| {
-            panics[1] += 1;
-            panic!("end");
-        })
-        .on(MESSAGE, |_, _| panic!("message"))
-        .build([0; 2])
-        .unwrap();
+        }),
+        Tap::new([0; 2])
+            .on(PANICKED, |panics: &mut [u64; 2], _| panics[0] += 1)
+            .on(tcp::STREAM_DATA, |_, _| panic!("data"))
+            .on(tcp::STREAM_GAP, |_, _| panic!("gap"))
+            .on(tcp::STREAM_OUT_OF_ORDER, |_, _| panic!("early"))
+            .on(CONNECTION_END, |panics, _| {
+                panics[1] += 1;
+                panic!("end");
+            })
+            .on(MESSAGE, |_, _| panic!("message")),
+    )
+    .unwrap();
     let mut datas = Vec::new();
     for client in 1..=50 {
         datas.push(segment(client, 10, ACK, b"one\n"));
@@ -405,7 +408,7 @@ fn workers_and_the_distributor_go_on() {
     for keys in [distribution_keys().into_iter().collect(), vec![custom]] {
         for workers in [1, 3] {
             let parallel = builder().parallel(workers, keys.clone()).unwrap();
-            let run = parallel.run(&mut MemoryCapture::new(packets(&datas)), |_| Log::new());
+            let run = parallel.run(&mut MemoryCapture::new(packets(&datas)));
             let mut all = run.unwrap().states.concat();
             all.sort();
             assert_eq!(all, one, "{workers} workers");
@@ -414,18 +417,4 @@ fn workers_and_the_distributor_go_on() {
     // What the distributor caught was not left for others on this thread.
     let quiet = told(registry()).on(PACKET, |_, _| {});
     assert_eq!(logged(quiet, &datas[..1]), Log::new());
-}
-
-#[test]
-fn state_can_be_borrowed() {
-    let name = String::from("borrowed");
-    let mut mola = Mola::new(registry())
-        .on(PACKET, |names: &mut Vec<&str>, _| {
-            names.extend(names.first().copied())
-        })
-        .on(PANICKED, |_, _| {})
-        .build(vec![name.as_str()])
-        .unwrap();
-    mola.process(&packets(&[datagram(1, b"x")])[0]);
-    assert_eq!(mola.finish(), ["borrowed"; 2]);
 }

@@ -6,7 +6,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use mola_core::bench::Benchmark;
-use mola_core::{Builder, CONNECTION_PACKET, Layer, MemoryCapture, Mola, PACKET, Packet, Parallel};
+use mola_core::{
+    Builder, CONNECTION_PACKET, Layer, MemoryCapture, Mola, PACKET, Packet, Parallel, PerWorker,
+    Tap,
+};
 use mola_io::CaptureSlice;
 use mola_protocols::tcp;
 
@@ -57,7 +60,7 @@ pub fn run(file: &Path, json: bool, time: Duration, workers: usize) -> Result<()
         }
     })?;
     for (name, setup) in modes() {
-        let mut mola = setup.build(()).expect("nothing unregistered is asked for");
+        let mut mola = setup.build().expect("nothing unregistered is asked for");
         bench.mode(name, |packets| {
             for packet in packets {
                 mola.process(packet);
@@ -76,7 +79,7 @@ fn run_parallel(
 ) -> Result<(), Failure> {
     let repeats = MIN_PARALLEL_PASS.div_ceil(packets.len());
     let many: Vec<Packet<'_>> = (0..repeats).flat_map(|_| packets.iter().copied()).collect();
-    let parallel = |setup: Builder<()>| -> Parallel<()> {
+    let parallel = |setup: Builder| -> Parallel {
         let parallel = setup.parallel(workers, crate::keys::distribution_keys());
         parallel.expect("nothing unregistered is asked for")
     };
@@ -122,20 +125,21 @@ fn run_parallel(
     for (name, setup) in modes() {
         let parallel = parallel(setup);
         bench.mode(name, |packets| {
-            let _ =
-                black_box(parallel.run(&mut MemoryCapture::new(packets.iter().copied()), |_| ()));
+            let _ = black_box(parallel.run(&mut MemoryCapture::new(packets.iter().copied())));
         })?;
     }
     Ok(())
 }
 
-/// What to measure, by name: a setup for each.
-fn modes() -> [(&'static str, Builder<()>); 5] {
-    let setup = || Mola::new(mola_protocols::registry());
+/// What to measure, by name: a setup for each, with one tap.
+fn modes() -> [(&'static str, Builder); 5] {
+    let setup = |tap: Tap<(), PerWorker>| Mola::new(mola_protocols::registry()).tap(tap).0;
+    let tap = || Tap::per_worker(|_| ());
     let each_layer = |look: fn(&Layer<'_>)| {
-        setup().defragment().on(PACKET, move |(), packet| {
+        let tap = tap().on(PACKET, move |(), packet| {
             packet.packet_layers().for_each(|layer| look(&layer));
-        })
+        });
+        setup(tap).defragment()
     };
     [
         (
@@ -162,15 +166,15 @@ fn modes() -> [(&'static str, Builder<()>); 5] {
         ),
         (
             "connections",
-            setup().on(CONNECTION_PACKET, |(), connection| {
+            setup(tap().on(CONNECTION_PACKET, |(), connection| {
                 black_box(&connection.what);
-            }),
+            })),
         ),
         (
             "streams",
-            setup().on(tcp::STREAM_DATA, |(), data| {
+            setup(tap().on(tcp::STREAM_DATA, |(), data| {
                 black_box(&data.bytes);
-            }),
+            })),
         ),
     ]
 }

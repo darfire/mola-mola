@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
-use common::distribution_keys;
+use common::{Pair, distribution_keys, pair};
 use mola_core::*;
 use mola_protocols::{dns, ipv4, registry, tcp, tls, udp};
 
@@ -73,8 +73,8 @@ fn packets(datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
     (1..).zip(datas).map(|(n, data)| packet(n, data)).collect()
 }
 
-fn builder() -> Builder<u64> {
-    Mola::new(registry())
+fn builder() -> Pair<u64> {
+    pair(registry(), Default::default())
         .on(CONNECTION_END, |ends: &mut u64, _| *ends += 1)
         .on(tcp::STREAM_DATA, |_, _| {})
         .on(dns::QUERY, |_, _| {})
@@ -85,7 +85,7 @@ fn builder() -> Builder<u64> {
 #[test]
 fn one_mola_counts_what_it_sees() {
     let datas = traffic();
-    let mut mola = builder().build(0).unwrap();
+    let mut mola = builder().build().unwrap();
     for packet in packets(&datas) {
         mola.process(&packet);
         let stats = mola.connection_stats();
@@ -117,8 +117,7 @@ fn sorted(mut stats: Stats) -> Stats {
 fn workers_add_up_to_one() {
     let datas = traffic();
     let one = builder().parallel(1, distribution_keys()).unwrap();
-    one.run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
-        .unwrap();
+    one.run(&mut MemoryCapture::new(packets(&datas))).unwrap();
     let one = sorted(one.metrics().read().total());
     assert_eq!((one.packets, one.connections.open), (700, 0));
     for workers in [1, 3] {
@@ -128,7 +127,7 @@ fn workers_add_up_to_one() {
         // Each run starts over.
         for _ in 0..2 {
             parallel
-                .run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
+                .run(&mut MemoryCapture::new(packets(&datas)))
                 .unwrap();
             let now = metrics.read();
             assert_eq!(now.workers.len(), workers);
@@ -137,7 +136,7 @@ fn workers_add_up_to_one() {
             assert_eq!((now.filtered_out, now.fragments_waiting), (0, 0));
         }
         let mut memory = MemoryCapture::new(packets(&datas));
-        parallel.run(&mut memory, |_| 0).unwrap();
+        parallel.run(&mut memory).unwrap();
         let now = metrics.read();
         assert_eq!(sorted(now.total()), one);
         assert_eq!(now.capture, memory.stats());
@@ -154,12 +153,12 @@ fn the_distributor_counts_too() {
     let parallel = parallel.seed(1).distribute_only(only_tcp).unwrap();
     let metrics = parallel.metrics();
     parallel
-        .run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
+        .run(&mut MemoryCapture::new(packets(&datas)))
         .unwrap();
     let now = metrics.read();
     assert_eq!((now.filtered_out, now.total().packets), (200, 500));
     parallel
-        .run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
+        .run(&mut MemoryCapture::new(packets(&datas)))
         .unwrap();
     assert_eq!(metrics.read(), now);
 
@@ -175,7 +174,7 @@ fn the_distributor_counts_too() {
         .parallel(2, [key])
         .unwrap();
     parallel
-        .run(&mut MemoryCapture::new(packets(&datas)), |_| 0)
+        .run(&mut MemoryCapture::new(packets(&datas)))
         .unwrap();
     let now = parallel.metrics().read();
     assert_eq!((now.key_panics, now.total().panics), (100, 10));
@@ -239,7 +238,7 @@ fn metrics_are_live() {
             datas: datas.collect(),
             sent: 0,
         };
-        let run = parallel.run(&mut capture, |_| 0).unwrap();
+        let run = parallel.run(&mut capture).unwrap();
         assert_eq!(run.states.iter().sum::<u64>(), 5);
         assert_eq!(parallel.metrics().read().total().connections.open, 0);
     }

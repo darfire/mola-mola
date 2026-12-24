@@ -7,6 +7,7 @@ use mola_core::*;
 use mola_protocols::tcp;
 
 mod common;
+use common::{One, Pair, pair};
 
 const A: [u8; 4] = [10, 0, 0, 1];
 const B: [u8; 4] = [10, 0, 0, 2];
@@ -54,7 +55,7 @@ fn packets(datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
 
 /// Each direction's stream as text: data as is, gaps as `_` per byte, the end
 /// as `|`. Checks that offsets follow on.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 struct Streams {
     text: BTreeMap<(u64, bool), String>,
     next: BTreeMap<(u64, bool), u64>,
@@ -79,8 +80,8 @@ impl Streams {
         self.text.entry(key).or_default()
     }
 
-    fn builder() -> Builder<Self> {
-        Mola::new(mola_protocols::registry())
+    fn builder() -> Pair<Self> {
+        pair(mola_protocols::registry(), Default::default())
             .on(tcp::STREAM_DATA, |streams: &mut Self, data| {
                 let len = data.bytes.len() as u64;
                 let text = streams.follow(data.connection, data.direction, data.offset, len);
@@ -110,14 +111,14 @@ impl Streams {
     }
 }
 
-fn run(engine: &mut Mola<Streams>, datas: &[Vec<u8>]) {
+fn run(engine: &mut One<Streams>, datas: &[Vec<u8>]) {
     for packet in packets(datas) {
         engine.process(&packet);
     }
 }
 
-fn engine() -> Mola<Streams> {
-    Streams::builder().build(Streams::default()).unwrap()
+fn engine() -> One<Streams> {
+    Streams::builder().build().unwrap()
 }
 
 /// The streams of a whole capture.
@@ -234,7 +235,7 @@ fn a_full_buffer_gives_up_on_the_hole() {
         segment(A, 8, ACK, b"ijklmnop"),
     ];
     let builder = Streams::builder().connection_limits(limits);
-    let mut engine = builder.build(Streams::default()).unwrap();
+    let mut engine = builder.build().unwrap();
     run(&mut engine, &datas);
     // Before the end, which would pass it on too.
     assert_eq!(engine.state().both().0, "ab__ef__ijklmnop");
@@ -283,9 +284,7 @@ fn several_workers_give_the_same_streams() {
         let states = Streams::builder()
             .parallel(workers, common::distribution_keys())
             .unwrap()
-            .run(&mut MemoryCapture::new(packets.iter().copied()), |_| {
-                Streams::default()
-            })
+            .run(&mut MemoryCapture::new(packets.iter().copied()))
             .unwrap()
             .states;
         // How often each text was seen on each side.

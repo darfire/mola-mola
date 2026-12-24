@@ -64,14 +64,14 @@ pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
 /// [`Notice::read_as`](mola_core::Notice::read_as):
 ///
 /// ```
-/// use mola_core::{Guess, Mola};
+/// use mola_core::{Guess, Tap};
 /// use mola_protocols::keys::KeyLog;
 /// use mola_protocols::{http, registry, tls};
 ///
 /// let keys = KeyLog::new();
 /// let mut registry = registry();
 /// registry.register_stream(tls::Tls::with_keys(keys));
-/// Mola::new(registry)
+/// Tap::new(Vec::new())
 ///     .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
 ///     .on(http::REQUEST, |paths: &mut Vec<String>, request| {
 ///         paths.extend(request.value(http::TARGET).map(|path| path.to_string()));
@@ -333,12 +333,12 @@ pub(crate) const HANDSHAKE_FIELDS: [FieldId; 12] = [
 /// Another event alone.
 ///
 /// ```
-/// use mola_core::Mola;
-/// use mola_protocols::{registry, tls};
+/// use mola_core::Tap;
+/// use mola_protocols::tls;
 ///
-/// let mut builder = Mola::new(registry());
+/// let mut names = Tap::new(Vec::new());
 /// for hello in tls::everywhere(tls::CLIENT_HELLO) {
-///     builder = builder.on(hello, |names: &mut Vec<String>, hello| {
+///     names = names.on(hello, |names: &mut Vec<String>, hello| {
 ///         names.extend(tls::value(hello, tls::SERVER_NAME).map(|name| name.to_string()));
 ///     });
 /// }

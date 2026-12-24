@@ -7,10 +7,10 @@ use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use common::distribution_keys;
+use common::{Pair, distribution_keys, pair};
 use mola_core::{
-    Builder, CONNECTION_PACKET, Capture, CaptureStats, Captured, Checksums, LinkType, Mola, Packet,
-    PacketBlock, Stats, Timestamp,
+    CONNECTION_PACKET, Capture, CaptureStats, Captured, Checksums, LinkType, Packet, PacketBlock,
+    Stats, Timestamp,
 };
 use mola_protocols::{http, http2, registry, tcp};
 
@@ -293,19 +293,19 @@ impl Capture for Source {
 }
 
 #[cfg(not(feature = "decrypt"))]
-fn with_secrets(registry: mola_core::Registry) -> Builder<()> {
-    Mola::new(registry)
+fn with_secrets(registry: mola_core::Registry) -> Pair<()> {
+    pair(registry, ())
 }
 
 #[cfg(feature = "decrypt")]
-fn with_secrets(mut registry: mola_core::Registry) -> Builder<()> {
+fn with_secrets(mut registry: mola_core::Registry) -> Pair<()> {
     use mola_protocols::{keys::KeyLog, tls};
     let keys = KeyLog::new();
     for line in RECORDING.lines().filter(|l| !l.starts_with(['<', '>'])) {
         keys.add(line);
     }
     registry.register_stream(tls::Tls::with_keys(keys));
-    Mola::new(registry).on(tls::DECRYPTED, |(), inside| {
+    pair(registry, ()).on(tls::DECRYPTED, |(), inside| {
         DECRYPTED.fetch_add(1, Ordering::Relaxed);
         inside.read_as(http::HTTP);
     })
@@ -317,7 +317,7 @@ static DECRYPTED: AtomicUsize = AtomicUsize::new(0);
 /// How many requests were in HTTP/2.
 static HTTP2: AtomicUsize = AtomicUsize::new(0);
 
-fn builder(limit: usize) -> Builder<()> {
+fn builder(limit: usize) -> Pair<()> {
     let mut registry = registry();
     veil::register(&mut registry);
     with_secrets(registry)
@@ -348,7 +348,7 @@ fn the_limit_holds() {
     for &(name, flood) in FLOODS {
         let mut most = Stats::default();
         let one = peak(|| {
-            let mut mola = builder(limit).build(()).unwrap();
+            let mut mola = builder(limit).build().unwrap();
             for i in 0..count {
                 mola.process(&packet(i, &flood(i)));
                 if i == count / 2 {
@@ -367,7 +367,7 @@ fn the_limit_holds() {
                 sent: 0,
                 count,
             };
-            parallel.run(&mut source, |_| ()).unwrap();
+            parallel.run(&mut source).unwrap();
         });
         // Threads, and packets on their way.
         let rest = 3 * MB;

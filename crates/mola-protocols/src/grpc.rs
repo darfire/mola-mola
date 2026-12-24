@@ -4,10 +4,10 @@
 //! last message says in `grpc-status` how the call went.
 //!
 //! ```
-//! use mola_core::Mola;
-//! use mola_protocols::{grpc, http, http2, registry};
+//! use mola_core::Tap;
+//! use mola_protocols::{grpc, http, http2};
 //!
-//! Mola::new(registry())
+//! Tap::new(Vec::new())
 //!     .on(http2::STREAM_START, |_, stream| {
 //!         let kind = http::header(stream, "content-type").map(|kind| kind.to_string());
 //!         if kind.is_some_and(|kind| kind.starts_with("application/grpc")) {

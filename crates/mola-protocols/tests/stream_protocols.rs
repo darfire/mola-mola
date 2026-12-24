@@ -4,6 +4,7 @@ use mola_core::*;
 use mola_protocols::{registry, tcp, udp};
 
 mod common;
+use common::{Pair, one, pair};
 
 /// Each message is the length of its text, a letter that says what to do with it,
 /// and the text.
@@ -181,19 +182,19 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     ));
 }
 
-fn notes() -> Builder<Log> {
+fn notes() -> Pair<Log> {
     let mut registry = registry();
     registry
         .register_stream(Notes)
         .bind(tcp::service(PORT), NOTES);
-    Mola::new(registry)
+    pair(registry, Default::default())
         .on(NOTE, log)
         .on(LARGE, log)
         .on(JOINED, log)
 }
 
 fn run(datas: &[Vec<u8>]) -> Log {
-    let mut mola = notes().build(Log::new()).unwrap();
+    let mut mola = notes().build().unwrap();
     packets(datas)
         .iter()
         .for_each(|packet| mola.process(packet));
@@ -246,8 +247,9 @@ fn both_sides_and_early_segments() {
 fn fields_are_found_when_asked_for() {
     let mut registry = registry();
     registry.register_stream(Notes);
-    let mut mola = Mola::new(registry)
-        .on(NOTE, |log: &mut Log, note| {
+    let mut mola = one(
+        Mola::new(registry),
+        Tap::new(Log::new()).on(NOTE, |log: &mut Log, note| {
             assert_eq!(note.value(LENGTH), Some(2u8.into()));
             assert_eq!(note.value(tcp::SRC_PORT), None);
             let text = note.field(TEXT).unwrap();
@@ -256,9 +258,9 @@ fn fields_are_found_when_asked_for() {
             let owned = note.layer.clone().into_owned();
             assert_eq!(owned.fields().len(), 2);
             assert_eq!(owned, note.layer);
-        })
-        .build(Log::new())
-        .unwrap();
+        }),
+    )
+    .unwrap();
     // Nothing is bound to the port: the bytes tell.
     let datas = [ask(0, b"\x02nhi")];
     packets(&datas).iter().for_each(|p| mola.process(p));
@@ -267,7 +269,7 @@ fn fields_are_found_when_asked_for() {
 
 #[test]
 fn skipped_bytes_are_neither_kept_nor_missed() {
-    let mut mola = notes().build(Log::new()).unwrap();
+    let mut mola = notes().build().unwrap();
     let datas = [
         ask(0, b"\xc8Lsome"),
         ask(6, &[b'x'; 96]),
@@ -343,7 +345,7 @@ fn a_connection_is_left_alone_once_nothing_more_comes() {
             reply(0, b"\x01nc"),
             reply(9, b"\x01nd"),
         ];
-        let mut mola = notes().build(Log::new()).unwrap();
+        let mut mola = notes().build().unwrap();
         packets(&datas).iter().for_each(|p| mola.process(p));
         let stats = mola.connection_stats();
         assert_eq!((stats.out_of_order, stats.buffered_bytes), (0, 0), "{why}");
@@ -353,10 +355,7 @@ fn a_connection_is_left_alone_once_nothing_more_comes() {
         let bytes = |log: &mut Log, data: &mut Notice<'_, StreamData<'_>>| {
             log.push(format!("{} bytes", data.bytes.len()));
         };
-        let mut mola = notes()
-            .on(tcp::STREAM_DATA, bytes)
-            .build(Log::new())
-            .unwrap();
+        let mut mola = notes().on(tcp::STREAM_DATA, bytes).build().unwrap();
         packets(&datas).iter().for_each(|p| mola.process(p));
         assert_eq!(
             mola.state()[..],
@@ -381,7 +380,7 @@ fn only_wanted_protocols_are_followed() {
         segment(40000, 80, true, 9, ACK, b"HTTP/1.1 200 OK"),
         segment(40000, 80, true, 90, ACK, b"early"),
     ];
-    let mut mola = notes().build(Log::new()).unwrap();
+    let mut mola = notes().build().unwrap();
     packets(&datas).iter().for_each(|p| mola.process(p));
     let stats = mola.connection_stats();
     assert_eq!((stats.open, stats.out_of_order), (1, 0));
@@ -392,10 +391,7 @@ fn only_wanted_protocols_are_followed() {
     registry
         .register_stream(Notes)
         .bind(tcp::service(PORT), NOTES);
-    let mut mola = Mola::new(registry)
-        .on(udp::LAYER, |(), _| {})
-        .build(())
-        .unwrap();
+    let mut mola = one(Mola::new(registry), Tap::new(()).on(udp::LAYER, |(), _| {})).unwrap();
     let datas = [ask(0, b"\x02nhi")];
     packets(&datas).iter().for_each(|p| mola.process(p));
     assert_eq!(mola.connection_stats(), ConnectionStats::default());
@@ -407,7 +403,7 @@ fn unfinished_messages_are_limited() {
         stream_buffer: 16,
         ..ConnectionLimits::default()
     };
-    let mut mola = notes().connection_limits(limits).build(Log::new()).unwrap();
+    let mut mola = notes().connection_limits(limits).build().unwrap();
     let datas = [
         ask(0, b"\x01na\x64n12345"),
         ask(10, b"67890"),
@@ -432,16 +428,18 @@ fn a_callback_can_skip_the_connection() {
     registry
         .register_stream(Notes)
         .bind(tcp::service(PORT), NOTES);
-    let mut mola = Mola::new(registry)
-        .on(NOTE, |log: &mut Log, note| {
-            log.push(format!("{}", note.value(TEXT).unwrap()));
-            if let Some(connection) = note.connection() {
-                connection.skip();
-            }
-        })
-        .on(CONNECTION_END, |log, _| log.push("end".into()))
-        .build(Log::new())
-        .unwrap();
+    let mut mola = one(
+        Mola::new(registry),
+        Tap::new(Log::new())
+            .on(NOTE, |log: &mut Log, note| {
+                log.push(format!("{}", note.value(TEXT).unwrap()));
+                if let Some(connection) = note.connection() {
+                    connection.skip();
+                }
+            })
+            .on(CONNECTION_END, |log, _| log.push("end".into())),
+    )
+    .unwrap();
     let datas = [ask(0, b"\x01na\x01nb\x09n"), ask(8, b"\x01nc")];
     packets(&datas).iter().for_each(|p| mola.process(p));
     let stats = mola.connection_stats();
@@ -464,7 +462,7 @@ fn several_workers_find_the_same() {
         let keys = common::distribution_keys();
         let logs = notes().parallel(workers, keys).unwrap();
         let logs = logs
-            .run(&mut MemoryCapture::new(packets(&datas)), |_| Log::new())
+            .run(&mut MemoryCapture::new(packets(&datas)))
             .unwrap()
             .states;
         let mut all: Log = logs.into_iter().flatten().collect();

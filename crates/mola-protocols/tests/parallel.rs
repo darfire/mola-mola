@@ -1,13 +1,14 @@
 //! Analysis on several threads gives the same events as on one.
 
 mod common;
+use common::one;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{Event, EventKind, keep_connections, keep_layers, keep_streams};
+use common::{Event, EventKind, Workers, keep_connections, keep_layers, keep_streams, pair};
 use mola_core::*;
 use mola_protocols::{ethernet, ipv4, ipv6, tcp, udp, vlan, vxlan};
 
@@ -103,7 +104,7 @@ fn packets(frames: &[Vec<u8>]) -> Vec<Packet<'_>> {
 }
 
 /// Workers that keep every event.
-fn parallel(workers: usize) -> Parallel<Vec<Event>> {
+fn parallel(workers: usize) -> Workers<Vec<Event>> {
     by(workers, common::distribution_keys()).unwrap()
 }
 
@@ -111,16 +112,14 @@ fn parallel(workers: usize) -> Parallel<Vec<Event>> {
 fn by(
     workers: usize,
     keys: impl IntoIterator<Item = DistributionKey>,
-) -> Result<Parallel<Vec<Event>>, BuildError> {
+) -> Result<Workers<Vec<Event>>, BuildError> {
     keep_streams(keep_connections(keep_layers(mola_protocols::registry()))).parallel(workers, keys)
 }
 
 /// Each worker's events.
-fn events(parallel: Parallel<Vec<Event>>, packets: &[Packet<'_>]) -> Vec<Vec<Event>> {
+fn events(parallel: Workers<Vec<Event>>, packets: &[Packet<'_>]) -> Vec<Vec<Event>> {
     parallel
-        .run(&mut MemoryCapture::new(packets.iter().copied()), |_| {
-            Vec::new()
-        })
+        .run(&mut MemoryCapture::new(packets.iter().copied()))
         .unwrap()
         .states
 }
@@ -320,7 +319,7 @@ fn blocks_are_given_back_at_once() {
     for workers in [1, 4] {
         let mut source = Source::new(&frames, 3);
         source.single = true;
-        let run = parallel(workers).run(&mut source, |_| Vec::new());
+        let run = parallel(workers).run(&mut source);
         assert_eq!(merged(run.unwrap().states), one, "{workers} workers");
         assert_eq!(source.alive.load(Ordering::SeqCst), 0);
     }
@@ -339,7 +338,7 @@ fn timeouts_happen_on_a_quiet_link() {
     for workers in [1, 3] {
         let mut source = Source::new(&frames, 1);
         source.quiet = 2;
-        let run = Mola::new(mola_protocols::registry())
+        let run = pair(mola_protocols::registry(), Default::default())
             .connection_limits(ConnectionLimits {
                 idle: Some(Duration::from_millis(500)),
                 ..ConnectionLimits::default()
@@ -349,7 +348,7 @@ fn timeouts_happen_on_a_quiet_link() {
             })
             .parallel(workers, common::distribution_keys())
             .unwrap()
-            .run(&mut source, |_| Vec::new())
+            .run(&mut source)
             .unwrap();
         assert_eq!(run.states.concat(), [EndReason::Timeout], "{workers}");
         // What came before the error is there all the same.
@@ -363,16 +362,16 @@ fn every_capture_gives_the_same_events() {
     let packets = packets(&frames);
     let one = merged(events(parallel(1), &packets));
     for workers in [1, 4] {
-        let run = parallel(workers).run(&mut Source::new(&frames, 97), |_| Vec::new());
+        let run = parallel(workers).run(&mut Source::new(&frames, 97));
         assert_eq!(merged(run.unwrap().states), one, "{workers} workers");
         let mut memory = MemoryCapture::new(packets.iter().copied());
-        let run = parallel(workers).run(&mut memory, |_| Vec::new());
+        let run = parallel(workers).run(&mut memory);
         assert_eq!(merged(run.unwrap().states), one, "{workers} workers");
         assert_eq!(memory.stats().received, packets.len() as u64);
         // Blocks of any size.
         for size in [1, 7, 100_000] {
             let mut memory = MemoryCapture::new(packets.iter().copied()).block_size(size);
-            let run = parallel(workers).run(&mut memory, |_| Vec::new());
+            let run = parallel(workers).run(&mut memory);
             assert_eq!(
                 merged(run.unwrap().states),
                 one,
@@ -414,19 +413,22 @@ fn a_custom_key_decides_too() {
 fn a_panicking_worker_ends_the_run_with_an_error() {
     let frames = traffic();
     let packets = packets(&frames);
-    let result = Mola::new(mola_protocols::registry())
-        .on(PACKET, |worker: &mut usize, event| {
-            if *worker == 1 && event.packet.number > 100 {
+    let workers = pair(mola_protocols::registry(), ())
+        .on(PACKET, |_, event| {
+            if event.packet.number == 101 {
                 panic!("on purpose");
             }
         })
         .parallel(3, common::distribution_keys())
         .unwrap()
-        .run(&mut MemoryCapture::new(packets.iter().copied()), |worker| {
-            worker
-        });
+        .seed(1);
+    let worker = workers.assignments(packets.iter().copied())[100].unwrap();
+    let result = workers.run(&mut MemoryCapture::new(packets.iter().copied()));
     let error = result.err().unwrap();
-    assert_eq!((error.worker, error.message.as_str()), (1, "on purpose"));
+    assert_eq!(
+        (error.worker, error.message.as_str()),
+        (worker, "on purpose")
+    );
 }
 
 #[test]
@@ -706,7 +708,7 @@ fn stack_keys_that_cannot_compile_are_refused() {
 /// The packets that reach workers with a filter, by whether it is also decided
 /// at fixed offsets.
 fn distributed(filter: &[Graph], packets: &[Packet<'_>], fast: bool) -> Vec<u64> {
-    let states = Mola::new(mola_protocols::registry())
+    let states = pair(mola_protocols::registry(), Default::default())
         .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number);
         })
@@ -715,9 +717,7 @@ fn distributed(filter: &[Graph], packets: &[Packet<'_>], fast: bool) -> Vec<u64>
         .fixed_offsets(fast)
         .distribute_only(filter.to_vec())
         .unwrap()
-        .run(&mut MemoryCapture::new(packets.iter().copied()), |_| {
-            Vec::new()
-        })
+        .run(&mut MemoryCapture::new(packets.iter().copied()))
         .unwrap()
         .states;
     let mut seen: Vec<u64> = states.into_iter().flatten().collect();
@@ -789,13 +789,15 @@ fn only_matching_packets_are_distributed() {
         vec![address([9, 9, 9, 9])],
     ] {
         // The same as the filter of a single engine.
-        let mut mola = Mola::new(mola_protocols::registry())
-            .filter(filter.clone())
-            .on(PACKET, |seen: &mut Vec<u64>, event| {
-                seen.push(event.packet.number);
-            })
-            .build(Vec::new())
-            .unwrap();
+        let mut mola = one(
+            Mola::new(mola_protocols::registry()),
+            Tap::new(Vec::new())
+                .filter(filter.clone())
+                .on(PACKET, |seen: &mut Vec<u64>, event| {
+                    seen.push(event.packet.number);
+                }),
+        )
+        .unwrap();
         packets.iter().for_each(|packet| mola.process(packet));
         let expected = mola.finish();
         for fast in [true, false] {
@@ -846,9 +848,7 @@ fn one_worker_filters_too() {
     let counts = parallel(1)
         .distribute_only([ip(&[tcp::TCP], [tcp::port(2000)])])
         .unwrap()
-        .run(&mut MemoryCapture::new(packets.iter().copied()), |_| {
-            Vec::new()
-        })
+        .run(&mut MemoryCapture::new(packets.iter().copied()))
         .unwrap()
         .states;
     let mut seen: Vec<u64> = counts[0].iter().map(|e| e.packet).collect();
@@ -872,8 +872,8 @@ fn a_cut_first_fragment_is_judged_as_it_is() {
 }
 
 /// A tap that notes the numbers of the packets that pass its filter.
-fn noting(filter: Graph) -> Tap<Vec<u64>> {
-    Tap::new(Vec::new())
+fn noting(filter: Graph) -> Tap<Vec<u64>, PerWorker> {
+    Tap::per_worker(|_| Vec::new())
         .filter([filter])
         .on(PACKET, |seen: &mut Vec<u64>, event| {
             seen.push(event.packet.number)
@@ -892,7 +892,7 @@ fn workers_give_each_tap_what_one_engine_does() {
         (builder, web, dns)
     };
     let (one, web, dns) = builder();
-    let mut one = one.build(()).unwrap();
+    let mut one = one.build().unwrap();
     packets.iter().for_each(|packet| one.process(packet));
     let expected = (one.take(web), one.take(dns));
     assert!(!expected.0.is_empty() && !expected.1.is_empty());
@@ -907,7 +907,7 @@ fn workers_give_each_tap_what_one_engine_does() {
             .parallel(workers, common::distribution_keys())
             .unwrap();
         parallel
-            .run(&mut MemoryCapture::new(packets.iter().copied()), |_| ())
+            .run(&mut MemoryCapture::new(packets.iter().copied()))
             .unwrap();
         let web = parallel.take(web);
         assert_eq!(web.len(), workers, "a state for each worker");
@@ -923,13 +923,13 @@ fn packets_that_no_tap_takes_are_not_distributed() {
         let web = noting(ip(&[tcp::TCP], [tcp::port(443)]));
         let (mut builder, _) = Mola::new(mola_protocols::registry()).tap(web);
         if everything {
-            let count = Tap::new(0u64).on(PACKET, |count, _| *count += 1);
+            let count = Tap::per_worker(|_| 0u64).on(PACKET, |count, _| *count += 1);
             builder = builder.tap(count).0;
         }
         let parallel = builder.parallel(2, common::distribution_keys()).unwrap();
         let metrics = parallel.metrics();
         parallel
-            .run(&mut MemoryCapture::new(packets.iter().copied()), |_| ())
+            .run(&mut MemoryCapture::new(packets.iter().copied()))
             .unwrap();
         metrics.read().filtered_out
     };

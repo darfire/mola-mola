@@ -15,8 +15,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use mola_core::{
-    BuildError, CONNECTION_END, ConnectionId, Mola, Notice, Parallel, ProtocolEvent, Timestamp,
-    Value,
+    BuildError, CONNECTION_END, ConnectionId, Mola, Notice, Parallel, ProtocolEvent, Tap,
+    TapHandle, Timestamp, Value,
 };
 use mola_io::ChunkReader;
 use mola_protocols::dns::{self, Section};
@@ -75,8 +75,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn matcher(workers: usize) -> Result<Parallel<Found>, BuildError> {
-    Mola::new(registry())
+fn matcher(workers: usize) -> Result<(Parallel, TapHandle<Found>), BuildError> {
+    let tap = Tap::per_worker(|_| Found::default())
         .on(dns::QUERY, |found: &mut Found, query| {
             if let (Some(connection), Some(asked)) = (query.connection_id(), asked(query)) {
                 let open = found.open.entry(connection).or_default();
@@ -124,8 +124,9 @@ fn matcher(workers: usize) -> Result<Parallel<Found>, BuildError> {
                     answers: Vec::new(),
                 });
             }
-        })
-        .parallel(workers, distribution_keys())
+        });
+    let (builder, found) = Mola::new(registry()).tap(tap);
+    Ok((builder.parallel(workers, distribution_keys())?, found))
 }
 
 /// The ID and first question of a message, if it has one.
@@ -160,14 +161,12 @@ fn named(field: mola_core::FieldId, number: u64) -> String {
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     let mut capture = ChunkReader::open(file)?;
-    let run = matcher(workers)?.run(&mut capture, |_| Found::default())?;
+    let (matcher, found) = matcher(workers)?;
+    let run = matcher.run(&mut capture)?;
+    let found = matcher.take(found);
 
-    let unexpected: u64 = run.states.iter().map(|found| found.unexpected).sum();
-    let mut lines: Vec<_> = run
-        .states
-        .into_iter()
-        .flat_map(|found| found.lines)
-        .collect();
+    let unexpected: u64 = found.iter().map(|found| found.unexpected).sum();
+    let mut lines: Vec<_> = found.into_iter().flat_map(|found| found.lines).collect();
     // A packet can have several queries over TCP.
     lines.sort_by_key(|line| (line.packet, line.asked.id));
     println!("packet   milliseconds  result     type   name, answers");

@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mola_core::{
-    Builder, Checksums, ConnectionLimits, Guess, LinkType, Mola, Notice, Packet, Stats,
+    Builder, Checksums, ConnectionLimits, Guess, LinkType, Mola, Notice, Packet, Stats, Tap,
 };
 
 use super::keys::PacketKeys;
@@ -46,20 +46,20 @@ fn hello(name: &str) -> Vec<u8> {
 
 /// The names that these datagrams ask for, each with the packet's type.
 fn names(datagrams: &[Vec<u8>]) -> Vec<String> {
-    let mut mola = Mola::new(crate::registry())
+    let tap = Tap::new(Vec::new())
         .on(PACKET, |log: &mut Vec<String>, packet| {
             log.extend(packet.value(PACKET_TYPE).map(|kind| kind.to_string()));
         })
         .on(super::CLIENT_HELLO, |log, hello| {
             assert!(hello.stack().from_connection().contains(QUIC));
             log.extend(hello.value(super::SERVER_NAME).map(|name| name.to_string()));
-        })
-        .build(Vec::new())
-        .unwrap();
+        });
+    let (builder, log) = Mola::new(crate::registry()).tap(tap);
+    let mut mola = builder.build().unwrap();
     for datagram in datagrams {
         send(&mut mola, 40000, false, datagram);
     }
-    mola.finish()
+    mola.finish().take(log)
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn nonsense() {
     assert_eq!(names(&[far]), ["initial"]);
 }
 
-fn send<S>(mola: &mut Mola<S>, client: u16, reply: bool, datagram: &[u8]) {
+fn send(mola: &mut Mola, client: u16, reply: bool, datagram: &[u8]) {
     let len = datagram.len() as u16;
     let mut data = vec![0x45, 0];
     data.extend((28 + len).to_be_bytes());
@@ -275,7 +275,7 @@ fn stream(id: u8, offset: u16, data: &[u8], end: bool) -> Vec<u8> {
 type Log = Vec<String>;
 
 /// Notes everything that takes secrets.
-fn events(keys: Known) -> Builder<Log> {
+fn events(keys: Known) -> (Builder, Tap<Log>) {
     let mut registry = crate::registry();
     registry.register_stream(Quic::with_keys(keys));
     let side = |direction| match direction {
@@ -286,7 +286,7 @@ fn events(keys: Known) -> Builder<Log> {
         let stream = notice.stream_id().map(|id| format!(" {id}"));
         stream.unwrap_or_default()
     }
-    let mut builder = Mola::new(registry).on(STREAM_DATA, move |log: &mut Log, data| {
+    let mut tap = Tap::new(Log::new()).on(STREAM_DATA, move |log: &mut Log, data| {
         let text = match data.bytes.len() {
             ..20 => String::from_utf8_lossy(&data.bytes).into_owned(),
             len => format!("{len} bytes"),
@@ -304,7 +304,7 @@ fn events(keys: Known) -> Builder<Log> {
         STOP_SENDING,
         CLOSE,
     ] {
-        builder = builder.on(event, move |log: &mut Log, notice| {
+        tap = tap.on(event, move |log: &mut Log, notice| {
             let mola_core::Origin::Stream { direction, .. } = notice.origin else {
                 panic!("not in a connection");
             };
@@ -326,16 +326,17 @@ fn events(keys: Known) -> Builder<Log> {
             log.push(line);
         });
     }
-    builder
+    (Mola::new(registry), tap)
 }
 
-fn run(builder: Builder<Log>, parts: &[Part]) -> (Log, Stats) {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn run((builder, tap): (Builder, Tap<Log>), parts: &[Part]) -> (Log, Stats) {
+    let (builder, log) = builder.tap(tap);
+    let mut mola = builder.build().unwrap();
     for (reply, datagram) in parts {
         send(&mut mola, 40000, *reply, datagram);
     }
     let stats = mola.stats();
-    (mola.finish(), stats)
+    (mola.finish().take(log), stats)
 }
 
 /// Only what happens after the handshake.
@@ -416,7 +417,9 @@ fn waiting_for_keys() {
     }
 
     // Or they never come. Then what waits is dropped at some point.
-    let mut mola = events(FAKE.known(usize::MAX)).build(Log::new()).unwrap();
+    let (builder, tap) = events(FAKE.known(usize::MAX));
+    let (builder, log) = builder.tap(tap);
+    let mut mola = builder.build().unwrap();
     for (reply, datagram) in &parts {
         send(&mut mola, 40000, *reply, datagram);
     }
@@ -424,7 +427,7 @@ fn waiting_for_keys() {
         let (reply, datagram) = FAKE.data(number % 2 == 0, number, &[0; 1000]);
         send(&mut mola, 40000, reply, &datagram);
     }
-    assert_eq!(mola.finish().len(), 1);
+    assert_eq!(mola.finish().take(log).len(), 1);
 }
 
 #[test]
@@ -528,8 +531,8 @@ fn too_much_missing() {
     parts.push(FAKE.data(false, 4, &stream(0, 3600, &[b'x'; 900], false)));
     parts.push(FAKE.data(false, 5, &stream(0, 1800, &[b'x'; 900], true)));
     parts.push(FAKE.data(true, 1, &stream(0, 0, b"fine", true)));
-    let builder = events(FAKE.known(0)).connection_limits(limits);
-    let (log, _) = run(builder, &parts);
+    let (builder, tap) = events(FAKE.known(0));
+    let (log, _) = run((builder.connection_limits(limits), tap), &parts);
     let expected = [
         "> 0 stream_start, stream_type client, both ways",
         "> 0 1800 bytes",
@@ -548,9 +551,10 @@ fn memory() {
         stream_memory: 40 << 10,
         ..ConnectionLimits::default()
     };
-    let mut builder = events(FAKE.known(0)).connection_limits(limits);
-    builder = builder.on(STREAM_START, |_, stream| stream.read_as(Guess));
-    let mut mola = builder.build(Log::new()).unwrap();
+    let (builder, tap) = events(FAKE.known(0));
+    let tap = tap.on(STREAM_START, |_, stream| stream.read_as(Guess));
+    let (builder, log) = builder.connection_limits(limits).tap(tap);
+    let mut mola = builder.build().unwrap();
     let big = [7; 800];
     let ends = [
         vec![],
@@ -573,11 +577,11 @@ fn memory() {
             send(&mut mola, 1000 + round as u16, *reply, datagram);
         }
     }
-    let before = mola.state().len();
+    let before = mola.state_of(log).len();
     for (reply, datagram) in &[FAKE.handshake(), exchange(FAKE)].concat() {
         send(&mut mola, 999, *reply, datagram);
     }
-    let log = &mola.finish()[before..];
+    let log = &mola.finish().take(log)[before..];
     for line in HANDSHAKE.iter().chain(&EXCHANGE) {
         assert!(log.iter().any(|l| l == line), "{log:?}");
     }
@@ -597,11 +601,11 @@ fn one_after_another() {
     header.push(0);
     let keys = PacketKeys::initial(V1, &id).unwrap();
     let second = (false, keys[0].seal(&header, &frames));
-    let mut builder = events(FAKE.known(0));
-    builder = builder.on(super::CLIENT_HELLO, |log, hello| {
+    let (builder, tap) = events(FAKE.known(0));
+    let tap = tap.on(super::CLIENT_HELLO, |log, hello| {
         log.extend(hello.value(super::SERVER_NAME).map(|name| name.to_string()));
     });
-    let (log, _) = run(builder, &[&first[..], &[second]].concat());
+    let (log, _) = run((builder, tap), &[&first[..], &[second]].concat());
     assert_eq!(
         (&log[0][..], &log[log.len() - 1][..]),
         ("a.example", "b.example")

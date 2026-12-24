@@ -6,6 +6,7 @@ use mola_core::*;
 use mola_protocols::{http, http2, ipv4, registry, tcp};
 
 mod common;
+use common::{Pair, one, pair};
 
 /// A side's bytes: whether they are the server's, what they are, and whether they were
 /// seen.
@@ -79,11 +80,11 @@ fn opening() -> [Part; 2] {
 
 type Log = Vec<String>;
 
-fn process<S>(mola: &mut Mola<S>, parts: &[Part], size: usize) {
+fn process(mola: &mut Mola, parts: &[Part], size: usize) {
     process_on(9000, mola, parts, size);
 }
 
-fn process_on<S>(port: u16, mola: &mut Mola<S>, parts: &[Part], size: usize) {
+fn process_on(port: u16, mola: &mut Mola, parts: &[Part], size: usize) {
     for data in segments(port, parts, size) {
         mola.process(&packet(&data));
     }
@@ -129,15 +130,15 @@ fn segments(port: u16, parts: &[Part], size: usize) -> Vec<Vec<u8>> {
     segments
 }
 
-fn run_in(builder: Builder<Log>, parts: &[Part], size: usize) -> (Log, Stats) {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn run_in(builder: Pair<Log>, parts: &[Part], size: usize) -> (Log, Stats) {
+    let mut mola = builder.build().unwrap();
     process(&mut mola, parts, size);
     let stats = mola.stats();
     (mola.finish(), stats)
 }
 
 /// Runs it in segments of several sizes, which must not matter.
-fn run(builder: impl Fn() -> Builder<Log>, parts: &[Part]) -> Log {
+fn run(builder: impl Fn() -> Pair<Log>, parts: &[Part]) -> Log {
     let (found, stats) = run_in(builder(), parts, 1400);
     assert_eq!(stats.errors, []);
     assert_eq!(stats.connections.buffered_bytes, 0);
@@ -149,7 +150,7 @@ fn run(builder: impl Fn() -> Builder<Log>, parts: &[Part]) -> Log {
     }
     // Nor must a port that usually means something else.
     for (port, size) in [(80, 1400), (80, 1), (80, 10), (443, 1400), (443, 1)] {
-        let mut mola = builder().build(Log::new()).unwrap();
+        let mut mola = builder().build().unwrap();
         process_on(port, &mut mola, parts, size);
         assert_eq!(mola.connection_stats().buffered_bytes, 0);
         let again = mola.finish();
@@ -209,8 +210,8 @@ fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     log.push(format!("{} data {text}", start(data)));
 }
 
-fn streams() -> Builder<Log> {
-    Mola::new(registry())
+fn streams() -> Pair<Log> {
+    pair(registry(), Default::default())
         .on(http2::STREAM_START, log)
         .on(http2::STREAM_END, log)
         .on(http2::STREAM_DATA, log_data)
@@ -218,15 +219,15 @@ fn streams() -> Builder<Log> {
         .on(http2::GOAWAY, log)
 }
 
-fn messages() -> Builder<Log> {
-    Mola::new(registry())
+fn messages() -> Pair<Log> {
+    pair(registry(), Default::default())
         .on(http2::REQUEST, log)
         .on(http2::RESPONSE, log)
         .on(http2::BODY, log)
         .on(http2::END, log)
 }
 
-fn everything() -> Builder<Log> {
+fn everything() -> Pair<Log> {
     streams()
         .on(http2::FRAME, log)
         .on(http2::SETTINGS, log)
@@ -278,7 +279,7 @@ fn paths_and_fields() {
     let header = |event: &Notice<'_, ProtocolEvent<'_>>, name| {
         http::header(event, name).map(|value| value.to_string())
     };
-    let builder = Mola::new(registry())
+    let builder = pair(registry(), Default::default())
         .on(http2::STREAM_START, move |count: &mut usize, event| {
             check(event, "tcp > http2 > http2[1]");
             assert_eq!(header(event, ":path").unwrap(), "/a");
@@ -300,13 +301,13 @@ fn paths_and_fields() {
             assert_eq!(event.value(http2::VERSION).unwrap().to_string(), "2");
             *count += 1;
         });
-    let mut mola = builder.build(0).unwrap();
+    let mut mola = builder.build().unwrap();
     process(&mut mola, &exchange(), 1400);
     assert_eq!(mola.finish(), 3);
 }
 
 /// What one stream of the recording had.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Seen {
     heads: String,
     bodies: [Vec<u8>; 2],
@@ -324,11 +325,11 @@ fn recording() -> Vec<Part> {
     include_str!("data/http2.txt").lines().map(part).collect()
 }
 
-fn collect() -> Builder<BTreeMap<u64, Seen>> {
+fn collect() -> Pair<BTreeMap<u64, Seen>> {
     fn of<'s, T>(all: &'s mut BTreeMap<u64, Seen>, event: &Notice<'_, T>) -> &'s mut Seen {
         all.entry(event.stream_id().unwrap_or(0)).or_default()
     }
-    Mola::new(registry())
+    pair(registry(), Default::default())
         .on(http2::REQUEST, |all, event| {
             let (method, target) = (event.value(http2::METHOD), event.value(http2::TARGET));
             let head = format!("{} {}", method.unwrap(), target.unwrap());
@@ -376,7 +377,7 @@ fn a_recorded_session() {
         ("GET /first 200", vec![], b"hello /first".to_vec(), ""),
     ];
     for size in [1400, 1, 50] {
-        let mut mola = collect().build(BTreeMap::new()).unwrap();
+        let mut mola = collect().build().unwrap();
         process(&mut mola, &recording(), size);
         let stats = mola.stats();
         assert_eq!(
@@ -405,7 +406,7 @@ fn frames_take_no_decompression() {
         frame(99, 0, 3, b"unknown"),
         frame(GOAWAY, 0, 0, &[0; 8]),
     ]));
-    let frames = || Mola::new(registry()).on(http2::FRAME, log);
+    let frames = || pair(registry(), Default::default()).on(http2::FRAME, log);
     let expected = [
         "<0 frame 4",
         ">0 frame 4",
@@ -614,21 +615,21 @@ fn tunnel_parts() -> Vec<Part> {
 }
 
 /// Calls `callback` on requests of HTTP/2, and of HTTP/1.1 in its tunnels.
-fn requests<S>(
-    builder: Builder<S>,
+fn requests<S: Clone + Send + 'static>(
+    builder: Pair<S>,
     callback: impl for<'a, 'b> Fn(&'b mut S, &'b mut Notice<'a, ProtocolEvent<'a>>)
     + Clone
     + Send
     + Sync
     + 'static,
-) -> Builder<S> {
+) -> Pair<S> {
     builder
         .on(http2::REQUEST, callback.clone())
         .on(http::REQUEST, callback)
 }
 
-fn tunnels() -> Builder<Log> {
-    Mola::new(registry()).on(http2::STREAM_START, |_, stream| {
+fn tunnels() -> Pair<Log> {
+    pair(registry(), Default::default()).on(http2::STREAM_START, |_, stream| {
         if http::header(stream, ":method") == Some("CONNECT".into()) {
             stream.read_as(Guess);
         }
@@ -802,11 +803,13 @@ fn headers_stay_apart() {
         assert_eq!(value, "b  host: evil");
         *count += 1;
     };
-    let mut mola = Mola::new(registry())
-        .on(http2::REQUEST, check)
-        .on(http2::STREAM_START, check)
-        .build(0)
-        .unwrap();
+    let mut mola = one(
+        Mola::new(registry()),
+        Tap::new(0)
+            .on(http2::REQUEST, check)
+            .on(http2::STREAM_START, check),
+    )
+    .unwrap();
     process(&mut mola, &parts, 1400);
     assert_eq!(mola.stats().errors, [(http2::HTTP2, 1)]);
     assert_eq!(mola.finish(), 2);
@@ -821,9 +824,10 @@ fn headers_that_expand() {
     let mut parts = opening().to_vec();
     parts.push(client(&[frame(HEADERS, LAST, 1, &block)]));
     parts.push(client(&[frame(HEADERS, LAST, 3, &get("/next"))]));
-    let builder = Mola::new(registry()).on(http2::REQUEST, |log: &mut Log, request| {
-        log.push((request.bytes.len() < 60_000).to_string());
-    });
+    let builder =
+        pair(registry(), Default::default()).on(http2::REQUEST, |log: &mut Log, request| {
+            log.push((request.bytes.len() < 60_000).to_string());
+        });
     let (found, stats) = run_in(builder, &parts, 1400);
     assert_eq!(found, ["true", "true"]);
     assert_eq!(stats.errors, [(http2::HTTP2, 1)]);
@@ -897,7 +901,7 @@ fn a_skipped_stream_goes_quiet() {
         ">3 stream_end",
     ];
     assert_eq!(run(skipping, &taking_turns()), expected);
-    let mut mola = skipping().build(Log::new()).unwrap();
+    let mut mola = skipping().build().unwrap();
     process(&mut mola, &taking_turns(), 1400);
     let stats = mola.connection_stats();
     assert_eq!((stats.streams_skipped, stats.skipped), (1, 0));
@@ -909,10 +913,10 @@ fn another_tap_still_sees_a_skipped_stream() {
         .on(http2::STREAM_START, log)
         .on(http2::STREAM_END, log)
         .on(http2::STREAM_DATA, log_data);
-    let (builder, all) = Mola::new(registry())
+    let (builder, all) = pair(registry(), ())
         .on(http2::STREAM_START, skip_first)
         .tap(all);
-    let mut mola = builder.build(()).unwrap();
+    let mut mola = builder.build().unwrap();
     process(&mut mola, &taking_turns(), 7);
     // Still followed, for the other.
     assert_eq!(mola.connection_stats().streams_skipped, 0);
@@ -947,13 +951,14 @@ fn headers_of_skipped_streams_are_still_read() {
 
 #[test]
 fn a_skipped_connection_has_no_streams_to_skip() {
-    let mut mola = Mola::new(registry())
-        .on(http2::STREAM_START, |(), start| {
+    let mut mola = one(
+        Mola::new(registry()),
+        Tap::new(()).on(http2::STREAM_START, |(), start| {
             start.connection().unwrap().skip();
             start.stream().unwrap().skip();
-        })
-        .build(())
-        .unwrap();
+        }),
+    )
+    .unwrap();
     process(&mut mola, &taking_turns(), 1400);
     let stats = mola.connection_stats();
     assert_eq!((stats.skipped, stats.streams_skipped), (1, 0));
@@ -966,14 +971,14 @@ fn workers_skip_streams_as_one_engine_does() {
         .flat_map(|port| segments(port, &taking_turns(), 100))
         .collect();
     let skipping = || streams().on(http2::STREAM_START, skip_first);
-    let mut one = skipping().build(Log::new()).unwrap();
+    let mut one = skipping().build().unwrap();
     segments.iter().for_each(|data| one.process(&packet(data)));
     let mut expected = one.finish();
     expected.sort();
     let parallel = skipping().parallel(3, common::distribution_keys()).unwrap();
     let packets = segments.iter().map(|data| packet(data));
     let mut all = parallel
-        .run(&mut MemoryCapture::new(packets), |_| Log::new())
+        .run(&mut MemoryCapture::new(packets))
         .unwrap()
         .states
         .concat();
@@ -991,7 +996,7 @@ fn connection_events_are_in_no_stream() {
             let stack = e.stack().from_connection();
             log.push(format!("{} {stack} {:?}", e.id.name(), e.stream_id()));
         };
-        Mola::new(registry())
+        pair(registry(), Default::default())
             .on(http2::SETTINGS, note)
             .on(http2::STREAM_START, note)
     };
@@ -1019,7 +1024,7 @@ fn stream_of<'a>(request: &Notice<'a, ProtocolEvent<'a>>) -> StreamLayer<'a> {
 }
 
 /// Logs each request's target; `act` decides what to do at the CONNECT.
-fn acting_at_connect(act: fn(&Notice<'_, ProtocolEvent<'_>>) -> bool) -> impl Fn() -> Builder<Log> {
+fn acting_at_connect(act: fn(&Notice<'_, ProtocolEvent<'_>>) -> bool) -> impl Fn() -> Pair<Log> {
     move || {
         requests(tunnels(), move |log: &mut Log, request| {
             let target = http::value(request, http::TARGET).unwrap().to_string();
@@ -1078,7 +1083,7 @@ fn stream_rules_reach_other_connections() {
                 assert!(act(request));
             }
         });
-        let mut mola = builder.build(Log::new()).unwrap();
+        let mut mola = builder.build().unwrap();
         for port in ports {
             process_on(*port, &mut mola, &parts, 1400);
         }
@@ -1169,7 +1174,7 @@ fn layers_of_either_kind_drop_alike() {
 /// Logs each request's target, after `act` at the CONNECT.
 fn tunnels_acting(
     act: impl Fn(&Notice<'_, ProtocolEvent<'_>>) -> bool + Clone + Send + Sync + 'static,
-) -> Builder<Log> {
+) -> Pair<Log> {
     requests(tunnels(), move |log: &mut Log, request| {
         let target = http::value(request, http::TARGET).unwrap().to_string();
         if target == "b.example:80" {
@@ -1217,7 +1222,8 @@ fn tunnel_graph(g: &GraphBuilder<Log>, inner: bool) {
 
 #[test]
 fn tunnels_are_read_as_the_graph_goes_on() {
-    let graph = |inner| move || Mola::new(registry()).graph(move |g| tunnel_graph(g, inner));
+    let graph =
+        |inner| move || pair(registry(), Default::default()).graph(move |g| tunnel_graph(g, inner));
     let found = run(graph(true), &tunnel_answered("200"));
     assert_eq!(
         found,
@@ -1234,8 +1240,8 @@ fn tunnels_are_read_as_the_graph_goes_on() {
 #[test]
 fn a_tunnel_that_one_tap_reads_others_see() {
     let builder = || {
-        let reads = Tap::new(Log::new()).graph(|g| tunnel_graph(g, true));
-        let (builder, _) = Mola::new(registry())
+        let reads = Tap::per_worker(|_| Log::new()).graph(|g| tunnel_graph(g, true));
+        let (builder, _) = pair(registry(), Default::default())
             .graph(|g| tunnel_graph(g, false))
             // Not on a node: wherever HTTP/1.1 is read.
             .on(http::REQUEST, |log: &mut Log, request| {
@@ -1255,7 +1261,7 @@ fn a_tunnel_that_one_tap_reads_others_see() {
 fn callbacks_choose_before_the_graph() {
     // A callback that leaves the tunnel alone wins over the graph.
     let builder = || {
-        Mola::new(registry())
+        pair(registry(), Default::default())
             .graph(|g| tunnel_graph(g, true))
             .on(http2::TUNNEL, |_, tunnel| {
                 assert_eq!(tunnel.value(http2::TARGET), Some("b.example:80".into()));

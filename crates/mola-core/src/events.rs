@@ -56,8 +56,8 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry, filter: Graph, ip: ProtocolId) -> Builder<Vec<String>> {
-    /// Mola::new(registry).filter([filter]).on(OnLayer::new(ip), |log: &mut Vec<String>, layer| {
+    /// # fn example(registry: Registry, filter: Graph, ip: ProtocolId) -> Tap<Vec<String>> {
+    /// Tap::new(Vec::new()).filter([filter]).on(OnLayer::new(ip), |log: &mut Vec<String>, layer| {
     ///     let labels: Vec<_> = layer.labels().collect();
     ///     log.push(labels.join(" "));
     /// })
@@ -121,9 +121,9 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry, filter: Graph, request: EventId) -> Builder<u64> {
+    /// # fn example(registry: Registry, filter: Graph, request: EventId) -> Tap<u64> {
     /// // Ten events in all; after that, each inner flow is dropped as it comes.
-    /// Mola::new(registry).filter([filter]).on(request, |count: &mut u64, event| {
+    /// Tap::new(0).filter([filter]).on(request, |count: &mut u64, event| {
     ///     *count += 1;
     ///     if *count >= 10 {
     ///         event.drop_at("inner");
@@ -178,8 +178,8 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry) -> Builder<Vec<String>> {
-    /// Mola::new(registry).on(CONNECTION_END, |log: &mut Vec<String>, end| {
+    /// # fn example(registry: Registry) -> Tap<Vec<String>> {
+    /// Tap::new(Vec::new()).on(CONNECTION_END, |log: &mut Vec<String>, end| {
     ///     if let Some(connection) = end.connection() {
     ///         let (from, to) = (connection.initiator(), connection.responder());
     ///         log.push(format!("{from} to {to}: {:?}", connection.bytes()));
@@ -215,9 +215,9 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry, request: EventId) -> Builder<Vec<String>> {
+    /// # fn example(registry: Registry, request: EventId) -> Tap<Vec<String>> {
     /// // Such as "ethernet > ipv4 > tcp > tls > http2 > http2[5]".
-    /// Mola::new(registry).on(request, |log: &mut Vec<String>, event| {
+    /// Tap::new(Vec::new()).on(request, |log: &mut Vec<String>, event| {
     ///     log.push(event.stack().to_string());
     /// })
     /// # }
@@ -238,8 +238,8 @@ impl<'a, T> Notice<'a, T> {
     ///
     /// ```
     /// # use mola_core::*;
-    /// # fn example(registry: Registry, ours: ProtocolId) -> Builder<()> {
-    /// Mola::new(registry).on(CONNECTION_START, move |_, start| {
+    /// # fn example(registry: Registry, ours: ProtocolId) -> Tap<()> {
+    /// Tap::new(Default::default()).on(CONNECTION_START, move |_, start| {
     ///     let Some(to) = start.connection().map(|c| c.responder()) else {
     ///         return;
     ///     };
@@ -908,7 +908,7 @@ mod sealed {
 /// [graph](crate::GraphBuilder::on) can wait for as a whole.
 pub trait EngineEvent: EventType {}
 
-/// A kind of event, for [`Builder::on`](crate::Builder::on).
+/// A kind of event, for [`Tap::on`](crate::Tap::on).
 pub trait EventType: Copy + sealed::Sealed + 'static {
     /// What callbacks get.
     type Data<'a>: Asking;
@@ -1049,7 +1049,7 @@ pub mod global {
         /// panic from ending the run; without it, panics go on as usual.
         ///
         /// A callback that panics is left at that point, and may leave the
-        /// application's state half changed. The others still run. A dissector that
+        /// state of its tap half changed. The others still run. A dissector that
         /// panics counts as one that found an [error](crate::DissectError::Panicked):
         /// the layer is reported, and the rest of the packet is not looked at. If it
         /// was following a stream, it no longer follows that connection.

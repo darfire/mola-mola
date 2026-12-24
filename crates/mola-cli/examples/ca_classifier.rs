@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use mola_core::{
     BuildError, CONNECTION_END, ConnectionId, Graph, Mola, Notice, Origin, Parallel, ProtocolEvent,
-    Value,
+    Tap, TapHandle, Value,
 };
 use mola_io::ChunkReader;
 use mola_protocols::x509::{Certificate, Name};
@@ -56,8 +56,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn classifier(workers: usize) -> Result<Parallel<Found>, BuildError> {
-    Mola::new(registry())
+fn classifier(workers: usize) -> Result<(Parallel, TapHandle<Found>), BuildError> {
+    let tap = Tap::per_worker(|_| Found::default())
         .filter([https()])
         .on(tls::CLIENT_HELLO, |found: &mut Found, hello| {
             if let Some(id) = hello.connection_id() {
@@ -80,11 +80,11 @@ fn classifier(workers: usize) -> Result<Parallel<Found>, BuildError> {
             if let Some(server) = handshake.server {
                 *found.hidden.entry((server, handshake.name)).or_default() += 1;
             }
-        })
-        // Both sides of a connection go to the same worker. Other packets go to
-        // none.
-        .parallel(workers, distribution_keys())?
-        .distribute_only([https()])
+        });
+    let (builder, found) = Mola::new(registry()).tap(tap);
+    // Both sides of a connection go to the same worker. Other packets go to none.
+    let parallel = builder.parallel(workers, distribution_keys())?;
+    Ok((parallel.distribute_only([https()])?, found))
 }
 
 /// TCP on port 443, over whatever link the capture has.
@@ -148,10 +148,11 @@ fn show(name: &Name<'_>) -> String {
 
 fn classify(file: &std::path::Path, workers: usize) -> Result<(), Box<dyn Error>> {
     let mut capture = ChunkReader::open(file)?;
-    let run = classifier(workers)?.run(&mut capture, |_| Found::default())?;
+    let (classifier, found) = classifier(workers)?;
+    let run = classifier.run(&mut capture)?;
 
     let mut all = Found::default();
-    for found in run.states {
+    for found in classifier.take(found) {
         for (key, count) in found.seen {
             *all.seen.entry(key).or_default() += count;
         }

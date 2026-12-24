@@ -59,10 +59,10 @@ pub const GOAWAY: EventId = EventId::new(HTTP2, "goaway");
 /// or a protocol of your own:
 ///
 /// ```
-/// use mola_core::{Guess, Mola};
-/// use mola_protocols::{http, http2, registry, tls};
+/// use mola_core::{Guess, Tap};
+/// use mola_protocols::{http, http2, tls};
 ///
-/// Mola::new(registry())
+/// Tap::new(0)
 ///     .on(http2::STREAM_START, |_, stream| {
 ///         if http::header(stream, ":method") == Some("CONNECT".into()) {
 ///             stream.read_as(Guess);

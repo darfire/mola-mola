@@ -87,21 +87,25 @@ Count the server names that TLS clients ask for:
 ```rust
 use std::collections::HashMap;
 
-use mola_core::Mola;
+use mola_core::{Mola, Tap};
 use mola_io::ChunkReader;
 use mola_protocols::{registry, tls};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut mola = Mola::new(registry())
-        .on(tls::CLIENT_HELLO, |names: &mut HashMap<String, u64>, hello| {
+    // An analysis: its state, and callbacks on the events it wants.
+    let names = Tap::new(HashMap::new()).on(
+        tls::CLIENT_HELLO,
+        |names: &mut HashMap<String, u64>, hello| {
             if let Some(name) = hello.value(tls::SERVER_NAME) {
                 *names.entry(name.to_string()).or_default() += 1;
             }
-        })
-        .build(HashMap::new())?;
+        },
+    );
+    let (builder, names) = Mola::new(registry()).tap(names);
+    let mut mola = builder.build()?;
 
     mola.run(&mut ChunkReader::open("capture.pcap")?)?;
-    for (name, count) in mola.finish() {
+    for (name, count) in mola.finish().take(names) {
         println!("{count:>6}  {name}");
     }
     Ok(())
@@ -119,7 +123,7 @@ its layer, its values, or the key of the flow up to there, and drop that flow:
 ```rust
 use std::collections::HashMap;
 
-use mola_core::{FlowKey, Graph, Mola, PACKET};
+use mola_core::{FlowKey, Graph, Mola, PACKET, Tap};
 use mola_protocols::{ethernet, ipv4, registry, tcp, udp, vxlan};
 
 // TCP inside VXLAN; only the inner layers make up the flow.
@@ -133,7 +137,7 @@ let tunnel = Graph::build(|graph| {
         .then(ipv4::IPV4)
         .then(tcp::TCP).label("inner");
 });
-let mut mola = Mola::new(registry())
+let flows = Tap::new(HashMap::new())
     .filter([tunnel])
     .on(PACKET, |seen: &mut HashMap<FlowKey, u64>, packet| {
         let Some(key) = packet.key_at("inner") else { return };
@@ -143,8 +147,9 @@ let mut mola = Mola::new(registry())
         if *count == 10 {
             packet.drop_at("inner");
         }
-    })
-    .build(HashMap::new())?;
+    });
+let (builder, flows) = Mola::new(registry()).tap(flows);
+let mut mola = builder.build()?;
 ```
 
 Both directions of a flow have the same key. A key can leave out labelled layers, as in
@@ -152,12 +157,14 @@ Both directions of a flow have the same key. A key can leave out labelled layers
 
 ### Several threads
 
-`Parallel` takes the keys that decide which packets go together. A stack key is read at
+`Parallel` takes the keys that decide which packets go together. Each worker makes its
+own state for each tap, with `Tap::per_worker`; a tap with a single state, from `Tap::new`,
+leaves no `parallel` to call. A stack key is read at
 fixed offsets, which is the fastest; there are also keys that walk the packet's layers, and
 custom ones:
 
 ```rust
-use mola_core::{DistributionKey, Mola};
+use mola_core::{DistributionKey, Mola, Tap};
 use mola_io::ChunkReader;
 use mola_protocols::{ethernet, ipv4, ipv6, registry, tcp, tls, vlan};
 
@@ -171,13 +178,13 @@ let keys = [ipv4::IPV4, ipv6::IPV6].map(|ip| {
         .then(tcp::TCP)
         .into()
 });
-let parallel = Mola::new(registry())
-    .on(tls::CLIENT_HELLO, |hellos: &mut u64, _| *hellos += 1)
-    .parallel(4, keys)?;
+let hellos = Tap::per_worker(|_worker| 0u64).on(tls::CLIENT_HELLO, |hellos, _| *hellos += 1);
+let (builder, hellos) = Mola::new(registry()).tap(hellos);
+let parallel = builder.parallel(4, keys)?;
 
 let mut capture = ChunkReader::open("capture.pcap")?;
-let run = parallel.run(&mut capture, |_worker| 0)?;
-println!("{} client hellos", run.states.iter().sum::<u64>());
+parallel.run(&mut capture)?;
+println!("{} client hellos", parallel.take(hellos).iter().sum::<u64>());
 ```
 
 Packets that fit no key go to any worker.

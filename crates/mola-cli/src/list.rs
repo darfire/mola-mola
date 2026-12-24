@@ -10,14 +10,15 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
 use mola_core::{
-    Builder, Capture, DISCARDED, Discard, Field, Layer, Mola, OnLayer, Origin, PACKET, Packet,
-    Piece, ProtocolId, Registry, UNDISSECTED, Undissected, UndissectedReason, Until, Value,
+    Capture, DISCARDED, Discard, Field, Layer, Mola, OnLayer, Origin, PACKET, Packet, Piece,
+    ProtocolId, Registry, Tap, UNDISSECTED, Undissected, UndissectedReason, Until, Value,
 };
 use mola_io::{CaptureReader, ChunkReader};
 
 use crate::{Failure, in_file};
 
 /// What to show, and how deep to look.
+#[derive(Clone)]
 pub struct Options {
     pub json: bool,
     /// Every field, not just the main ones.
@@ -39,8 +40,10 @@ pub fn run(file: &Path, options: &Options) -> Result<(), Failure> {
     }
     let mut reader = CaptureReader::open(file).map_err(|e| in_file(file, e))?;
     let printer = Printer::new(registry.clone(), options, stops.clone());
-    let mut mola = events(&registry, stops)
-        .build(printer)
+    let tap = events(Tap::new(printer), &registry);
+    let (builder, printer) = Mola::new(registry).stop_after(stops).tap(tap);
+    let mut mola = builder
+        .build()
         .expect("only registered protocols are asked for");
     let mut out = BufWriter::new(io::stdout().lock());
     let mut last = 0;
@@ -49,7 +52,7 @@ pub fn run(file: &Path, options: &Options) -> Result<(), Failure> {
             Ok(Some(packet)) => {
                 last = packet.number;
                 mola.process(&packet);
-                if let Some((_, text)) = mola.state_mut().finish() {
+                if let Some((_, text)) = mola.state_of_mut(printer).finish() {
                     out.write_all(text.as_bytes())?;
                 }
             }
@@ -69,9 +72,8 @@ trait Print: 'static {
 }
 
 /// Prints every layer, what is left over, and the packets themselves.
-fn events<S: Print>(registry: &Registry, stops: Vec<ProtocolId>) -> Builder<S> {
-    let mut builder = Mola::new(registry.clone())
-        .stop_after(stops)
+fn events<S: Print + Send, K>(tap: Tap<S, K>, registry: &Registry) -> Tap<S, K> {
+    let mut tap = tap
         .on(UNDISSECTED, |state: &mut S, rest| {
             state.at(rest.packet).undissected(&rest.origin, &rest.what);
         })
@@ -82,11 +84,11 @@ fn events<S: Print>(registry: &Registry, stops: Vec<ProtocolId>) -> Builder<S> {
             state.at(event.packet.number).packet(event.packet);
         });
     for protocol in registry.protocols() {
-        builder = builder.on(OnLayer::new(protocol), |state, layer| {
+        tap = tap.on(OnLayer::new(protocol), |state, layer| {
             state.at(layer.packet).layer(&layer.origin, &layer.what);
         });
     }
-    builder
+    tap
 }
 
 /// Packets per batch of text that a worker hands to the writer.
@@ -103,9 +105,6 @@ fn run_parallel(
     stops: Vec<ProtocolId>,
 ) -> Result<(), Failure> {
     let reader = ChunkReader::open(file).map_err(|e| in_file(file, e))?;
-    let parallel = events(&registry, stops.clone())
-        .parallel(options.workers, crate::keys::distribution_keys())
-        .expect("only registered protocols are asked for");
     let (send, receive) = sync_channel::<Batch>(options.workers * 4);
     let pool = Arc::new(Mutex::new(Vec::new()));
     // Set when output fails, so that reading stops.
@@ -115,16 +114,27 @@ fn run_parallel(
         std::thread::spawn(move || write_in_order(receive, &pool, &stopped))
     };
     let mut capture = Until::new(reader, stopped);
-    let make_output = |_| Output {
-        printer: Printer::new(registry.clone(), options, stops.clone()),
-        batch: Batch::default(),
-        send: send.clone(),
-        pool: Arc::clone(&pool),
+    let output = {
+        let (registry, options, stops) = (registry.clone(), options.clone(), stops.clone());
+        let (send, pool) = (send.clone(), Arc::clone(&pool));
+        move |_| Output {
+            printer: Printer::new(registry.clone(), &options, stops.clone()),
+            batch: Batch::default(),
+            send: send.clone(),
+            pool: Arc::clone(&pool),
+        }
     };
-    let result = parallel.run(&mut capture, make_output).map(|run| {
-        run.states.into_iter().for_each(Output::close);
+    let tap = events(Tap::per_worker(output), &registry);
+    let (builder, outputs) = Mola::new(registry).stop_after(stops).tap(tap);
+    let parallel = builder
+        .parallel(options.workers, crate::keys::distribution_keys())
+        .expect("only registered protocols are asked for");
+    let result = parallel.run(&mut capture).map(|run| {
+        parallel.take(outputs).into_iter().for_each(Output::close);
         run.error
     });
+    // The writer stops once every sender is gone, those that the taps kept included.
+    drop(parallel);
     drop(send);
     let written = writer.join().expect("the writer does not panic");
     let error = result.map_err(|panic| Failure::Other(panic.to_string()))?;

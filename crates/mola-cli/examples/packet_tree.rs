@@ -19,7 +19,7 @@ use std::process::ExitCode;
 
 use mola_core::{
     BuildError, CONNECTION_START, Field, Mola, Notice, Origin, PACKET, PacketEvent, ProtocolEvent,
-    UNDISSECTED, UndissectedReason, Value,
+    Tap, TapHandle, UNDISSECTED, UndissectedReason, Value,
 };
 use mola_io::CaptureReader;
 use mola_protocols::{dns, registry, tcp, tls};
@@ -63,15 +63,14 @@ fn is_broken_pipe(error: &(dyn Error + 'static)) -> bool {
     error.is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
 }
 
-fn analyzer(only: Option<u64>) -> Result<Mola<Tree>, BuildError> {
+fn analyzer(only: Option<u64>) -> Result<(Mola, TapHandle<Tree>), BuildError> {
     let tree = Tree {
         only,
         ..Tree::default()
     };
-    Mola::new(registry())
+    let tap = Tap::new(tree)
         // After everything else about the packet, so that the notes are complete.
         .on(PACKET, packet)
-        .defragment()
         .on(UNDISSECTED, |tree: &mut Tree, rest| {
             let range = rest.offset..rest.offset + rest.len;
             let reason = match rest.reason {
@@ -119,8 +118,9 @@ fn analyzer(only: Option<u64>) -> Result<Mola<Tree>, BuildError> {
         .on(tls::SERVER_HELLO, message)
         .on(tls::CERTIFICATE, message)
         .on(tls::ALERT, message)
-        .on(tls::CHANGE_CIPHER_SPEC, message)
-        .build(tree)
+        .on(tls::CHANGE_CIPHER_SPEC, message);
+    let (builder, tree) = Mola::new(registry()).defragment().tap(tap);
+    Ok((builder.build()?, tree))
 }
 
 impl Tree {
@@ -230,7 +230,7 @@ impl fmt::Display for At<'_> {
 
 fn show(file: &Path, only: Option<u64>) -> Result<(), Box<dyn Error>> {
     let mut reader = CaptureReader::open(file)?;
-    let mut mola = analyzer(only)?;
+    let (mut mola, tree) = analyzer(only)?;
     let mut out = BufWriter::new(io::stdout().lock());
     let mut last = 0;
     let result = loop {
@@ -243,12 +243,12 @@ fn show(file: &Path, only: Option<u64>) -> Result<(), Box<dyn Error>> {
             Ok(_) => break Ok(()),
             Err(error) => break Err(error),
         }
-        let text = &mut mola.state_mut().text;
+        let text = &mut mola.state_of_mut(tree).text;
         out.write_all(text.as_bytes())?;
         text.clear();
     };
     // Messages that waited for packets that never came.
-    let tree = mola.finish();
+    let tree = mola.finish().take(tree);
     if only.is_none() && !tree.notes.is_empty() {
         write!(out, "after the last packet\n{}", tree.notes)?;
     }

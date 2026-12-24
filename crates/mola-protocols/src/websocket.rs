@@ -5,10 +5,10 @@
 //! HTTP/1.1 or in HTTP/2:
 //!
 //! ```
-//! use mola_core::Mola;
-//! use mola_protocols::{http, http2, registry, websocket};
+//! use mola_core::Tap;
+//! use mola_protocols::{http, http2, websocket};
 //!
-//! Mola::new(registry())
+//! Tap::new(Vec::new())
 //!     .on(http::UPGRADE, |_, upgrade| {
 //!         if http::header(upgrade, "upgrade").is_some_and(|to| to.to_string() == "websocket") {
 //!             upgrade.read_as(websocket::WEBSOCKET);

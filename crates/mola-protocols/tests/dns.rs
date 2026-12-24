@@ -1,6 +1,7 @@
 //! DNS, in handmade messages over UDP and TCP.
 
 mod common;
+use common::one;
 
 use std::net::IpAddr;
 
@@ -103,9 +104,9 @@ fn prefixed(message: &[u8]) -> Vec<u8> {
 type Seen = Vec<(&'static str, String)>;
 
 fn analyze(events: &[EventId], packets: &[Vec<u8>]) -> Seen {
-    let mut builder = Mola::<Seen>::new(registry());
+    let mut tap = Tap::<Seen>::new(Vec::new());
     for event in events {
-        builder = builder.on(*event, |seen, event| {
+        tap = tap.on(*event, |seen, event| {
             let mut asked = String::new();
             event.visit_fields(|field| {
                 if field.id() == dns::QUESTION_NAME && asked.is_empty() {
@@ -116,7 +117,7 @@ fn analyze(events: &[EventId], packets: &[Vec<u8>]) -> Seen {
             seen.push((event.id.name(), asked));
         });
     }
-    let mut mola = builder.build(Vec::new()).unwrap();
+    let mut mola = one(Mola::new(registry()), tap).unwrap();
     for (number, data) in (1..).zip(packets) {
         mola.process(&Packet {
             number,

@@ -5,10 +5,10 @@
 //! followed any further then, so a long session takes no memory.
 //!
 //! ```
-//! use mola_core::Mola;
-//! use mola_protocols::{registry, ssh};
+//! use mola_core::Tap;
+//! use mola_protocols::ssh;
 //!
-//! Mola::new(registry())
+//! Tap::new(Vec::new())
 //!     .on(ssh::VERSION, |log: &mut Vec<String>, side| {
 //!         // Such as OpenSSH_9.2p1
 //!         log.extend(side.value(ssh::SOFTWARE).map(|software| software.to_string()));

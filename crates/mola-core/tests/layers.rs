@@ -103,7 +103,7 @@ impl PacketDissector for Inner {
 }
 
 /// What was found in a packet.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Found {
     Layer(Layer<'static>),
     Rest(Undissected),
@@ -120,12 +120,12 @@ fn registry() -> Registry {
     registry
 }
 
-fn mola() -> Builder<Vec<Found>> {
+fn mola() -> Tap<Vec<Found>> {
     let keep = |found: &mut Vec<Found>, layer: &mut Notice<'_, Layer<'_>>| {
         assert_eq!(layer.packet, 7);
         found.push(Found::Layer(layer.what.clone().into_owned()));
     };
-    Mola::new(registry())
+    Tap::new(Vec::new())
         .on(OnLayer::new(OUTER), keep)
         .on(OnLayer::new(INNER), keep)
         .on(UNDISSECTED, |found, rest| {
@@ -133,8 +133,9 @@ fn mola() -> Builder<Vec<Found>> {
         })
 }
 
-fn run_with<S>(builder: Builder<S>, state: S, data: &[u8]) -> S {
-    let mut mola = builder.build(state).unwrap();
+fn run_with<C: Clone + Send + 'static>(builder: Builder, tap: Tap<C>, data: &[u8]) -> C {
+    let (builder, tap) = builder.tap(tap);
+    let mut mola = builder.build().unwrap();
     mola.process(&Packet {
         number: 7,
         timestamp: None,
@@ -144,11 +145,11 @@ fn run_with<S>(builder: Builder<S>, state: S, data: &[u8]) -> S {
         checksums: Checksums::Unknown,
         data,
     });
-    mola.finish()
+    mola.finish().take(tap)
 }
 
 fn run(data: &[u8]) -> Vec<Found> {
-    run_with(mola(), Vec::new(), data)
+    run_with(Mola::new(registry()), mola(), data)
 }
 
 fn layer(found: &Found) -> &Layer<'static> {
@@ -198,27 +199,30 @@ fn reports_bytes_nobody_claims() {
 #[test]
 fn payloads_can_be_left_alone() {
     let data = b"\x05\x06\x01hello";
-    let found = run_with(mola().stop_after([OUTER]), Vec::new(), data);
+    let found = run_with(Mola::new(registry()).stop_after([OUTER]), mola(), data);
     assert_eq!(protocols(&found), [OUTER], "and nothing left over");
 
-    let count = |builder: Builder<usize>| {
-        let builder = builder.on(PACKET, |count, packet| {
+    let count = |builder: Builder, tap: Tap<usize>| {
+        let tap = tap.on(PACKET, |count, packet| {
             *count += packet.packet_layers().count()
         });
-        run_with(builder, 0, data)
+        run_with(builder, tap, data)
     };
-    assert_eq!(count(Mola::new(registry())), 2);
-    assert_eq!(count(Mola::new(registry()).stop_after([OUTER])), 1);
+    let all = || Tap::new(0);
+    assert_eq!(count(Mola::new(registry()), all()), 2);
+    assert_eq!(count(Mola::new(registry()).stop_after([OUTER]), all()), 1);
     // A filter sees no further either.
     let graph = Graph::build(|g| {
         g.start(OUTER).then(INNER).with(LAST, b'o');
     });
-    let inside = || Mola::new(registry()).filter([graph.clone()]);
-    assert_eq!(count(inside()), 2);
-    assert_eq!(count(inside().stop_after([OUTER])), 0);
+    let inside = || Tap::new(0).filter([graph.clone()]);
+    assert_eq!(count(Mola::new(registry()), inside()), 2);
+    let stopped = Mola::new(registry()).stop_after([OUTER]);
+    assert_eq!(count(stopped, inside()), 0);
 
     let elsewhere = ProtocolId::new("elsewhere");
-    let refused = mola().stop_after([elsewhere]).build(Vec::new()).err();
+    let (builder, _) = Mola::new(registry()).stop_after([elsewhere]).tap(mola());
+    let refused = builder.build().err();
     assert_eq!(refused, Some(BuildError::UnknownProtocol(elsewhere)));
 }
 
@@ -259,8 +263,7 @@ fn filters_can_use_keys_without_a_fixed_position() {
         let graph = Graph::build(|g| {
             g.start(OUTER).then(INNER).with(LAST, b'x');
         });
-        let builder = mola().filter([graph]);
-        run_with(builder, Vec::new(), data).len()
+        run_with(Mola::new(registry()), mola().filter([graph]), data).len()
     };
     assert_eq!(count(b"\x05\x06\x01>abx"), 3);
     assert_eq!(count(b"\x05\x06\x01>aby"), 0);
@@ -285,7 +288,8 @@ fn fields_of_another_protocol_are_not_read() {
 fn filters_test_only_what_is_known_while_walking() {
     let refused = |build: &dyn Fn(NodeMut<'_>)| {
         let graph = Graph::build(|g| build(g.start(OUTER)));
-        mola().filter([graph]).build(Vec::new()).err()
+        let (builder, _) = Mola::new(registry()).tap(mola().filter([graph]));
+        builder.build().err()
     };
     // Fixed fields can be tested, keys or not.
     assert_eq!(

@@ -34,9 +34,9 @@ use crate::{ConnectionId, FlowKey, Layer, Notice, ProtocolId};
 ///
 /// ```
 /// # use mola_core::*;
-/// # fn example(registry: Registry, tls: ProtocolId, request: EventId) -> Builder<usize> {
+/// # fn example(registry: Registry, tls: ProtocolId, request: EventId) -> Tap<usize> {
 /// // Those that were encrypted.
-/// Mola::new(registry).on(request, move |count: &mut usize, event| {
+/// Tap::new(0).on(request, move |count: &mut usize, event| {
 ///     *count += usize::from(event.stack().contains(tls));
 /// })
 /// # }

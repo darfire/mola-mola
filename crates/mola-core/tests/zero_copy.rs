@@ -97,8 +97,8 @@ const RUNS: usize = 2 * 3;
 fn run(look: impl Fn(&Layer<'_>, &[u8]) + Copy + Send + Sync + 'static) -> usize {
     let mut registry = Registry::new();
     registry.register(Chunk);
-    let builder = || {
-        Mola::new(registry.clone())
+    let tap = || {
+        Tap::new(0)
             // Looks at keys.
             .filter([Graph::build(|g| {
                 g.start(CHUNK).with(BYTES, b"only".to_vec());
@@ -111,11 +111,12 @@ fn run(look: impl Fn(&Layer<'_>, &[u8]) + Copy + Send + Sync + 'static) -> usize
                 }
             })
     };
-    run_with(builder()) + run_with(builder().defragment())
+    let builder = || Mola::new(registry.clone());
+    run_with(builder().tap(tap())) + run_with(builder().defragment().tap(tap()))
 }
 
-fn run_with(builder: Builder<usize>) -> usize {
-    let mut mola = builder.build(0).unwrap();
+fn run_with((builder, tap): (Builder<OneThread>, TapHandle<usize>)) -> usize {
+    let mut mola = builder.build().unwrap();
     let mut allocations = 0;
     for round in 0..3 {
         // New each time, to show that nothing keeps hold of a packet.
@@ -135,7 +136,7 @@ fn run_with(builder: Builder<usize>) -> usize {
         if round > 0 {
             allocations += ALLOCATIONS.get() - before;
         }
-        assert_eq!(std::mem::take(mola.state_mut()), 4);
+        assert_eq!(std::mem::take(mola.state_of_mut(tap)), 4);
     }
     allocations
 }

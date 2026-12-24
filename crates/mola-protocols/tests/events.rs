@@ -3,6 +3,9 @@
 use std::cell::Cell;
 
 use mola_core::*;
+
+mod common;
+use common::{Pair, one, pair};
 use mola_protocols::{ethernet, ipv4, registry, tcp, udp};
 
 /// A made-up protocol: each byte is a message, `H` for hello or `B` for bye,
@@ -109,14 +112,14 @@ impl StreamDissector for ChatSides {
 
 const PORT: u16 = 7000;
 
-fn chat<S>() -> Builder<S> {
+fn chat<S: Clone + Send + Sync + Default + 'static>() -> Pair<S> {
     let mut registry = registry();
     registry
         .register(Chat)
         .register_stream(ChatStream)
         .bind(tcp::service(PORT), CHAT)
         .bind(udp::service(PORT), CHAT);
-    Mola::new(registry)
+    pair(registry, Default::default())
 }
 
 /// An Ethernet frame with `payload` in IPv4, to port 7000.
@@ -143,7 +146,7 @@ fn udp(client: u16, payload: &[u8]) -> Vec<u8> {
     frame(17, client, &[len[0], len[1], 0, 0], payload)
 }
 
-fn run<S>(mola: &mut Mola<S>, datas: &[Vec<u8>]) {
+fn run(mola: &mut Mola, datas: &[Vec<u8>]) {
     for (i, data) in datas.iter().enumerate() {
         mola.process(&Packet {
             number: i as u64 + 1,
@@ -170,7 +173,7 @@ fn protocols_report_their_own_events() {
                 event.packet, event.id, event.range
             ));
         })
-        .build(Log::new())
+        .build()
         .unwrap();
     let before = BYE_WORK.get();
     run(&mut mola, &[udp(1, &[9, b'H', b'B', b'H']), udp(1, &[8])]);
@@ -201,7 +204,7 @@ fn protocol_events_respect_the_filter() {
         .on(HELLO, |log, event| {
             log.push(format!("hello {}", event.packet));
         })
-        .build(Log::new())
+        .build()
         .unwrap();
     run(&mut mola, &datas);
     assert_eq!(mola.finish(), ["ethernet 2", "hello 2", "bye 2"]);
@@ -209,10 +212,11 @@ fn protocol_events_respect_the_filter() {
 
 #[test]
 fn unknown_events_are_refused() {
-    let error = Mola::new(registry())
-        .on(HELLO, |_: &mut (), _| {})
-        .build(())
-        .err();
+    let error = one(
+        Mola::new(registry()),
+        Tap::new(()).on(HELLO, |_: &mut (), _| {}),
+    )
+    .err();
     assert_eq!(error, Some(BuildError::UnknownEvent(HELLO)));
     assert_eq!(
         error.unwrap().to_string(),
@@ -264,7 +268,7 @@ fn a_skipped_connection_only_ends() {
         .on(CONNECTION_END, |log, end| {
             log.push(format!("end {} {:?}", end.id.0, end.packets));
         })
-        .build(Log::new())
+        .build()
         .unwrap();
     let datas = conversations();
     run(&mut mola, &datas[..8]);
@@ -304,8 +308,8 @@ fn any_event_can_skip_its_connection() {
     let hello = |log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>| {
         log.push(format!("hello {}", event.packet));
     };
-    let check = |builder: Builder<Log>, want: &[&str]| {
-        let mut mola = builder.build(Log::new()).unwrap();
+    let check = |builder: Pair<Log>, want: &[&str]| {
+        let mut mola = builder.build().unwrap();
         run(&mut mola, &conversations()[..6]);
         assert_eq!(mola.connection_stats().skipped, 1);
         assert_eq!(mola.finish(), want);
@@ -354,16 +358,17 @@ fn skipping_does_nothing_without_tracking() {
         .collect();
     let mut registry = registry();
     registry.register(Chat).bind(udp::service(PORT), CHAT);
-    let mut mola = Mola::new(registry)
-        .on(HELLO, |count: &mut usize, event| {
+    let mut mola = one(
+        Mola::new(registry),
+        Tap::new(0).on(HELLO, |count: &mut usize, event| {
             assert_eq!(event.connection_id(), None);
             if let Some(connection) = event.connection() {
                 connection.skip();
             }
             *count += 1;
-        })
-        .build(0)
-        .unwrap();
+        }),
+    )
+    .unwrap();
     run(&mut mola, &datagrams);
     assert_eq!(mola.connection_stats(), ConnectionStats::default());
     assert_eq!(mola.finish(), 4);
@@ -382,7 +387,7 @@ fn a_skip_waits_for_the_other_callbacks_of_the_event() {
             log.push(format!("then at {}", data.offset));
         })
         .on(HELLO, |log, _| log.push("hello".to_owned()))
-        .build(Log::new())
+        .build()
         .unwrap();
     let one: Vec<_> = conversations().into_iter().step_by(2).collect();
     run(&mut mola, &one);
@@ -400,7 +405,7 @@ fn a_new_connection_on_the_same_ports_is_not_skipped() {
                 connection.skip();
             }
         })
-        .build(Log::new())
+        .build()
         .unwrap();
     let one: Vec<_> = conversations().into_iter().step_by(2).collect();
     run(&mut mola, &one);

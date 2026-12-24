@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use mola_afpacket::{AfPacket, Block, Settings};
 use mola_core::{
     CONNECTION_END, Capture, Captured, Checksums, ConnectionLimits, EndReason, LinkType, Mola,
-    PacketBlock, Until,
+    PacketBlock, Tap, Until,
 };
 use mola_protocols::{tcp, udp};
 
@@ -250,25 +250,26 @@ fn workers_follow_connections_until_stopped() {
             stop.store(true, Ordering::Relaxed);
             Instant::now()
         });
-        let run = Mola::new(mola_protocols::registry())
+        let tap = Tap::per_worker(|_| (0, Vec::new()))
+            .on(tcp::LAYER, |found: &mut (usize, Vec<EndReason>), _| {
+                found.0 += 1;
+            })
+            .on(CONNECTION_END, |found, end| found.1.push(end.reason));
+        let (builder, found) = Mola::new(mola_protocols::registry())
             .connection_limits(ConnectionLimits {
                 linger: Duration::from_millis(1),
                 ..ConnectionLimits::default()
             })
-            .on(tcp::LAYER, |found: &mut (usize, Vec<EndReason>), _| {
-                found.0 += 1;
-            })
-            .on(CONNECTION_END, |found, end| found.1.push(end.reason))
-            .parallel(workers, distribution_keys())
-            .unwrap()
-            .run(&mut capture, |_| Default::default())
-            .unwrap();
+            .tap(tap);
+        let parallel = builder.parallel(workers, distribution_keys()).unwrap();
+        let run = parallel.run(&mut capture).unwrap();
+        let found = parallel.take(found);
         let stopped = traffic.join().unwrap().elapsed();
         assert!(stopped < Duration::from_secs(1), "{stopped:?}");
         assert!(run.error.is_none());
-        let packets: usize = run.states.iter().map(|found| found.0).sum();
+        let packets: usize = found.iter().map(|found| found.0).sum();
         assert_eq!(packets as u64, capture.stats().received);
-        let ends: Vec<_> = run.states.into_iter().flat_map(|found| found.1).collect();
+        let ends: Vec<_> = found.into_iter().flat_map(|found| found.1).collect();
         assert_eq!(ends, [EndReason::Closed; 10], "{workers} workers");
     }
 }
@@ -285,13 +286,12 @@ fn fragments_are_put_together() {
     let from = UdpSocket::bind("127.0.0.1:0").unwrap();
     from.send_to(&[7; 65_507], to.local_addr().unwrap())
         .unwrap();
-    let mut mola = Mola::new(mola_protocols::registry())
-        .on(udp::LAYER, |found: &mut Vec<(u64, usize)>, layer| {
-            found.push((layer.packet, layer.len));
-        })
-        .build(Vec::new())
-        .unwrap();
-    while mola.state().is_empty() {
+    let tap = Tap::new(Vec::new()).on(udp::LAYER, |found: &mut Vec<(u64, usize)>, layer| {
+        found.push((layer.packet, layer.len));
+    });
+    let (builder, found) = Mola::new(mola_protocols::registry()).tap(tap);
+    let mut mola = builder.build().unwrap();
+    while mola.state_of(found).is_empty() {
         let block = block(&mut capture);
         for i in 0..block.len() {
             assert!(block.packet(i).data.len() <= 1514);
@@ -299,7 +299,7 @@ fn fragments_are_put_together() {
         }
     }
     // 1,480 bytes of it fit in each packet.
-    assert_eq!(mola.finish(), [(45, 65_515)]);
+    assert_eq!(mola.finish().take(found), [(45, 65_515)]);
 }
 
 #[test]
@@ -342,14 +342,13 @@ fn the_kernel_says_which_checksums_are_unfinished() {
     // SAFETY: opened above, and not used again.
     unsafe { close(raw) };
 
-    let mut mola = Mola::new(mola_protocols::registry())
-        .on(udp::BAD_CHECKSUM, |found: &mut usize, _| *found += 1)
-        .build(0)
-        .unwrap();
+    let tap = Tap::new(0).on(udp::BAD_CHECKSUM, |found: &mut usize, _| *found += 1);
+    let (builder, found) = Mola::new(mola_protocols::registry()).tap(tap);
+    let mut mola = builder.build().unwrap();
     mola.process(&packet);
-    assert_eq!(*mola.state(), 0);
+    assert_eq!(*mola.state_of(found), 0);
     mola.process(&again.packet(0));
-    assert_eq!(mola.finish(), 1);
+    assert_eq!(mola.finish().take(found), 1);
 }
 
 #[test]

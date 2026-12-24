@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
-use mola_core::{BuildError, Graph, Mola, PACKET, PacketEvent, Value};
+use mola_core::{BuildError, Graph, Mola, PACKET, PacketEvent, Tap, TapHandle, Value};
 use mola_io::ChunkReader;
 use mola_protocols::{ethernet, ipv4, ipv6, registry, udp, vxlan};
 
@@ -82,35 +82,37 @@ fn ends(
     address(v4, ipv4::SRC, ipv4::DST).or_else(|| address(v6, ipv6::SRC, ipv6::DST))
 }
 
-fn counter() -> Result<Mola<Pairs>, BuildError> {
-    Mola::new(registry())
-        .filter([in_vxlan()])
-        .on(PACKET, |pairs: &mut Pairs, packet| {
-            let inner = ends(packet, ("inner4", "inner6"));
-            let outer = ends(packet, ("outer4", "outer6"));
-            if let (Some((inner, label)), Some((outer, _))) = (inner, outer) {
-                let count = pairs.entry((inner, outer)).or_default();
-                *count += 1;
-                // The flow is dropped both ways, so the count of its replies stops too,
-                // and through any tunnel: whatever the routers and the tunnel ends.
-                if *count == ENOUGH {
-                    if let Some(key) = packet.key_at(label) {
-                        let key = key
-                            .without_label("link")
-                            .without_label("outer4")
-                            .without_label("outer6");
-                        packet.drop(key);
+fn counter() -> Result<(Mola, TapHandle<Pairs>), BuildError> {
+    let tap =
+        Tap::new(Pairs::new())
+            .filter([in_vxlan()])
+            .on(PACKET, |pairs: &mut Pairs, packet| {
+                let inner = ends(packet, ("inner4", "inner6"));
+                let outer = ends(packet, ("outer4", "outer6"));
+                if let (Some((inner, label)), Some((outer, _))) = (inner, outer) {
+                    let count = pairs.entry((inner, outer)).or_default();
+                    *count += 1;
+                    // The flow is dropped both ways, so the count of its replies stops too,
+                    // and through any tunnel: whatever the routers and the tunnel ends.
+                    if *count == ENOUGH {
+                        if let Some(key) = packet.key_at(label) {
+                            let key = key
+                                .without_label("link")
+                                .without_label("outer4")
+                                .without_label("outer6");
+                            packet.drop(key);
+                        }
                     }
                 }
-            }
-        })
-        .build(Pairs::new())
+            });
+    let (builder, pairs) = Mola::new(registry()).tap(tap);
+    Ok((builder.build()?, pairs))
 }
 
 fn list(file: &Path) -> Result<(), Box<dyn Error>> {
-    let mut mola = counter()?;
+    let (mut mola, pairs) = counter()?;
     mola.run(&mut ChunkReader::open(file)?)?;
-    let mut pairs: Vec<_> = mola.finish().into_iter().collect();
+    let mut pairs: Vec<_> = mola.finish().take(pairs).into_iter().collect();
     pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut out = String::new();
     for ((inner, outer), count) in pairs {

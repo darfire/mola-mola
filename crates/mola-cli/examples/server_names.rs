@@ -14,7 +14,7 @@ use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 
-use mola_core::{BuildError, CONNECTION_END, ConnectionId, Mola, Parallel, Value};
+use mola_core::{BuildError, CONNECTION_END, ConnectionId, Mola, Parallel, Tap, TapHandle, Value};
 use mola_io::ChunkReader;
 use mola_protocols::{registry, tls};
 
@@ -45,8 +45,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn harvester(workers: usize) -> Result<Parallel<Found>, BuildError> {
-    Mola::new(registry())
+fn harvester(workers: usize) -> Result<(Parallel, TapHandle<Found>), BuildError> {
+    let tap = Tap::per_worker(|_| Found::default())
         .on(tls::CLIENT_HELLO, |found: &mut Found, hello| {
             let Some(id) = hello.connection_id() else {
                 return;
@@ -85,16 +85,22 @@ fn harvester(workers: usize) -> Result<Parallel<Found>, BuildError> {
             if let Some(name) = found.open.remove(&end.id) {
                 *found.names.entry((name, None)).or_default() += 1;
             }
-        })
-        .parallel(workers, distribution_keys())
+        });
+    let (builder, found) = Mola::new(registry()).tap(tap);
+    Ok((builder.parallel(workers, distribution_keys())?, found))
 }
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
     let mut capture = ChunkReader::open(file)?;
-    let run = harvester(workers)?.run(&mut capture, |_| Found::default())?;
+    let (harvester, found) = harvester(workers)?;
+    let run = harvester.run(&mut capture)?;
 
     let mut all: BTreeMap<(String, Option<u16>), u64> = BTreeMap::new();
-    for (key, count) in run.states.into_iter().flat_map(|found| found.names) {
+    for (key, count) in harvester
+        .take(found)
+        .into_iter()
+        .flat_map(|found| found.names)
+    {
         *all.entry(key).or_default() += count;
     }
     println!("connections  version   server name");

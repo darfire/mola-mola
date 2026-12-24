@@ -6,6 +6,9 @@
 use std::sync::Arc;
 
 use mola_core::*;
+
+mod common;
+use common::{One, Pair, pair};
 use mola_protocols::keys::KeyLog;
 use mola_protocols::tls::{self, Tls};
 use mola_protocols::{http, http2, registry};
@@ -60,18 +63,13 @@ fn packet(reply: bool, seq: u32, data: &[u8]) -> Vec<u8> {
 type Log = Vec<String>;
 
 /// Feeds a connection, `size` bytes at a time, without those that are `lost`.
-fn talk(
-    mola: &mut Mola<Log>,
-    parts: &[(bool, Vec<u8>)],
-    size: usize,
-    lost: impl Fn(usize) -> bool,
-) {
+fn talk(mola: &mut One<Log>, parts: &[(bool, Vec<u8>)], size: usize, lost: impl Fn(usize) -> bool) {
     talk_from(mola, [1; 2], parts, size, lost);
 }
 
 /// The same from some sequence numbers on. Returns the next ones.
 fn talk_from(
-    mola: &mut Mola<Log>,
+    mola: &mut One<Log>,
     mut next: [u32; 2],
     parts: &[(bool, Vec<u8>)],
     size: usize,
@@ -98,20 +96,20 @@ fn talk_from(
     next
 }
 
-fn with(keys: Arc<KeyLog>) -> Builder<Log> {
+fn with(keys: Arc<KeyLog>) -> Pair<Log> {
     let mut registry = registry();
     registry.register_stream(Tls::with_keys(keys));
-    Mola::new(registry)
+    pair(registry, Default::default())
 }
 
-fn knowing(keys: &str) -> Builder<Log> {
+fn knowing(keys: &str) -> Pair<Log> {
     let log = KeyLog::new();
     log.add(keys);
     with(Arc::new(log))
 }
 
-fn run(builder: Builder<Log>, recording: &Recording, size: usize) -> (Log, Stats) {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn run(builder: Pair<Log>, recording: &Recording, size: usize) -> (Log, Stats) {
+    let mut mola = builder.build().unwrap();
     talk(&mut mola, &recording.parts, size, |_| false);
     let stats = mola.stats();
     (mola.finish(), stats)
@@ -158,7 +156,7 @@ fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     }
 }
 
-fn reading(builder: Builder<Log>) -> Builder<Log> {
+fn reading(builder: Pair<Log>) -> Pair<Log> {
     builder
         .on(tls::DECRYPTED, log)
         .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
@@ -212,7 +210,7 @@ fn tls_1_2_with_late_or_wrong_secrets() {
     assert!(found.is_empty(), "{found:?}");
     // The first encrypted records are already over.
     let log = Arc::new(KeyLog::new());
-    let mut mola = reading(with(Arc::clone(&log))).build(Log::new()).unwrap();
+    let mut mola = reading(with(Arc::clone(&log))).build().unwrap();
     let (first, rest) = recording.parts.split_at(4);
     let next = talk_from(&mut mola, [1; 2], first, 1400, |_| false);
     log.add(&recording.keys);
@@ -318,7 +316,7 @@ fn missing_secrets() {
 fn secrets_can_come_a_little_late() {
     let recording = aes128();
     let log = Arc::new(KeyLog::new());
-    let mut mola = reading(with(Arc::clone(&log))).build(Log::new()).unwrap();
+    let mut mola = reading(with(Arc::clone(&log))).build().unwrap();
     // The client's and the server's hellos, with the start of what is encrypted.
     let (first, rest) = recording.parts.split_at(2);
     let next = talk_from(&mut mola, [1; 2], first, 1400, |_| false);
@@ -340,7 +338,7 @@ fn lost_bytes_end_one_side() {
     let lost = recording.parts.iter().position(lost).unwrap();
     let mut mola = knowing(&recording.keys)
         .on(tls::STREAM_DATA, log_data)
-        .build(Log::new())
+        .build()
         .unwrap();
     talk(&mut mola, &recording.parts, 1400, |i| i == lost);
     let found = mola.finish();
@@ -399,7 +397,7 @@ fn only_as_much_as_is_wanted() {
     let expected = ["< decrypted example.org http/1.1"];
     assert_eq!(run(builder, &recording, 1400).0, expected);
     // Without keys, it is the same as without decryption.
-    let builder = Mola::new(registry())
+    let builder = pair(registry(), Default::default())
         .on(tls::DECRYPTED, log)
         .on(tls::KEYS_MISSING, log)
         .on(tls::STREAM_DATA, log_data);

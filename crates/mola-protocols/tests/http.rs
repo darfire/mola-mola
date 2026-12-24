@@ -1,6 +1,9 @@
 //! HTTP/1.0 and HTTP/1.1.
 
 use mola_core::*;
+
+mod common;
+use common::{Pair, one, pair};
 use mola_protocols::{http, registry};
 
 const ACK: u8 = 0x10;
@@ -88,8 +91,8 @@ fn log(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {
     log.push(format!("{side} {name}{}", values.collect::<String>()));
 }
 
-fn everything() -> Builder<Log> {
-    Mola::new(registry())
+fn everything() -> Pair<Log> {
+    pair(registry(), Default::default())
         .on(http::REQUEST, log)
         .on(http::RESPONSE, log)
         .on(http::BODY, log)
@@ -97,8 +100,8 @@ fn everything() -> Builder<Log> {
         .on(http::UNCLEAR_LENGTH, log)
 }
 
-fn run_with(builder: Builder<Log>, datas: &[Vec<u8>]) -> (Log, Stats) {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn run_with(builder: Pair<Log>, datas: &[Vec<u8>]) -> (Log, Stats) {
+    let mut mola = builder.build().unwrap();
     for (number, data) in (1..).zip(datas) {
         mola.process(&Packet {
             number,
@@ -260,23 +263,25 @@ fn unclear_lengths_are_reported() {
 
 #[test]
 fn headers_can_be_looked_up() {
-    let mut mola = Mola::new(registry())
-        .on(http::REQUEST, |log: &mut Log, request| {
-            for name in ["host", "X-Long", "x-twice", "none"] {
-                let value = http::header(request, name).map(|value| value.to_string());
-                log.push(format!("{value:?}"));
-            }
-            assert_eq!(request.value(http::METHOD), Some("GET".into()));
-            let connection = request.connection().unwrap();
-            assert_eq!(connection.responder().to_string(), "10.0.0.2:8000");
-        })
-        .on(http::RESPONSE, |log, response| {
-            assert_eq!(response.value(http::STATUS), Some(200u16.into()));
-            let reason = response.value(http::REASON);
-            log.push(format!("{reason:?}"));
-        })
-        .build(Log::new())
-        .unwrap();
+    let mut mola = one(
+        Mola::new(registry()),
+        Tap::new(Log::new())
+            .on(http::REQUEST, |log: &mut Log, request| {
+                for name in ["host", "X-Long", "x-twice", "none"] {
+                    let value = http::header(request, name).map(|value| value.to_string());
+                    log.push(format!("{value:?}"));
+                }
+                assert_eq!(request.value(http::METHOD), Some("GET".into()));
+                let connection = request.connection().unwrap();
+                assert_eq!(connection.responder().to_string(), "10.0.0.2:8000");
+            })
+            .on(http::RESPONSE, |log, response| {
+                assert_eq!(response.value(http::STATUS), Some(200u16.into()));
+                let reason = response.value(http::REASON);
+                log.push(format!("{reason:?}"));
+            }),
+    )
+    .unwrap();
     // On a port that says nothing. With a name that has spaces, a line that is no
     // header, and one that goes on.
     let request = b"GET /a b HTTP/1.1\r\nHOST : h\r\nnothing\r\n: none\r\nX-Long: a\r\n\tb \r\n  c\r\nX-Twice: 1\r\nX-Twice: 2\r\n\r\n";
@@ -434,14 +439,15 @@ fn only_what_is_wanted() {
         Server(b"HTTP/1.1 201 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"),
         Server(b"HTTP/1.1 202 OK\r\n\r\n"),
     ];
-    let builder = Mola::new(registry()).on(http::RESPONSE, |log: &mut Log, response| {
-        log.push(response.value(http::STATUS).unwrap().to_string());
-    });
+    let builder =
+        pair(registry(), Default::default()).on(http::RESPONSE, |log: &mut Log, response| {
+            log.push(response.value(http::STATUS).unwrap().to_string());
+        });
     let (found, stats) = run_with(builder, &conversation(80, &parts, 1000));
     assert_eq!(found, ["200", "201", "202"]);
     assert_eq!(stats.connections.buffered_bytes, 0);
     // Ends of bodies can be had without the bodies.
-    let builder = Mola::new(registry()).on(http::END, |log: &mut Log, end| {
+    let builder = pair(registry(), Default::default()).on(http::END, |log: &mut Log, end| {
         log.push(end.packet.to_string());
     });
     let (found, _) = run_with(builder, &conversation(80, &parts, 1000));
@@ -482,14 +488,14 @@ fn anything_goes_in() {
 
 /// Logs requests on the outer HTTP node and, if `inner`, on one after it, which reads what
 /// goes through tunnels.
-fn tunnel_graph(inner: bool) -> Builder<Log> {
+fn tunnel_graph(inner: bool) -> Pair<Log> {
     let note = |what: &'static str| {
         move |log: &mut Log, request: &mut Notice<'_, ProtocolEvent<'_>>| {
             let target = request.value(http::TARGET).unwrap();
             log.push(format!("{what} {target}"));
         }
     };
-    Mola::new(registry()).graph(move |g| {
+    pair(registry(), Default::default()).graph(move |g| {
         let outer = g
             .start(mola_protocols::ipv4::IPV4)
             .then(mola_protocols::tcp::TCP)

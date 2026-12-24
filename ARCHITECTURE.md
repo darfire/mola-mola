@@ -33,8 +33,8 @@ graph LR
 | Structure | In a phrase |
 |---|---|
 | `Registry` | The dissectors the engine can use, and how protocols find each other: ports, EtherTypes, probes. |
-| `Builder<S>` | Collects the filter, callbacks and taps, then builds a `Mola` or a `Parallel`. |
-| `Tap<C>`, `TapHandle<C>` | One analysis with its own state, filter and callbacks; the handle takes its state back. |
+| `Builder<T>` | The engine's settings (registry, limits, memory, zones) and its taps; builds a `Mola`, or a `Parallel` when `T` is `PerWorker`. No state or callbacks of its own: every analysis is a tap. |
+| `Tap<C, K>`, `TapHandle<C>` | One analysis with its own state, filter or graph, and callbacks; the handle takes its state back (`Mola::state_of`, `Finished::take`, `Parallel::take`). `Tap::new(state)` (`K = OneThread`, state only `Send + 'static`) turns the builder into `Builder<OneThread>`, which has no `parallel`: a compile error. `Tap::per_worker(|worker| …)` (`K = PerWorker`) makes a state for each worker and each run. |
 | `Plan` (internal) | What the filters and callbacks together need parsed, worked out once when building. |
 | `BuildError` | Why building failed: an unknown protocol, event or field; a filter field that cannot be tested, is of another node's protocol or of a stream protocol; a filter that loops, or has a label twice; a stream event of a protocol without streams; a distribution key field that is not a key, or no distribution key; too many taps. |
 
@@ -56,7 +56,7 @@ graph LR
 
 | Structure | In a phrase |
 |---|---|
-| `Mola<S>` | One engine on one thread: a `Setup` and a `Live`. `process(packet)` is the entry point. |
+| `Mola` | One engine on one thread: a `Setup` and a `Live`. `process(packet)` is the entry point; `finish()` ends what is open and gives the taps' states as a `Finished`. |
 | `Setup<S>` (internal) | What does not change: the plan, the callbacks, the taps' filters and starting states. |
 | `Live<S>` (internal) | What does: the states, the connection table, the drop rules, fragment reassembly, statistics. |
 | `Walk` (internal) | One packet's pass through its layers: which taps took it, which are undecided, which skipped its connection. |
@@ -67,7 +67,7 @@ graph LR
 
 | Structure | In a phrase |
 |---|---|
-| `Parallel<S>` | Several engines, one per worker thread, sharing the `Setup`; each has its own `Live` and its own copy of each tap's state. |
+| `Parallel` | Several engines, one per worker thread, sharing the `Setup`; each has its own `Live` and a state of each tap that the tap made for it. |
 | `Distributor` (internal) | Reads only the layers that the key needs, and sends each packet to its worker. |
 | `DistributionKey`, `KeyBuilder`, `StackKey` | The distribution keys, which keep both sides of a conversation on one worker; the application builds them, the first that fits a packet counts. A stack key is a chain of layers, some optional, each adding its dissector's keys unless `unkeyed()`; a walked key names fields; a custom one is a function. |
 | `Program`, `Index` (internal) | One stack of a stack key compiled to masks over the packet's first bytes: protocol bits (no match: next stack), shape bits and fragment numbers (no match: walk the packet), whichever fails first deciding; the programs by link type and first next-protocol number, so that a packet tries only those that can fit it, in order. |
@@ -88,7 +88,7 @@ graph LR
 |---|---|
 | `Tracker` (internal) | The connection table, from a key to a `Flow`: timeouts, eviction, skips. Owns the `Asks` cell. |
 | Connection zones | A connection is told apart by its own endpoints (ports), those of the nearest layer below (addresses), and its zone: by default the `zones()` keys of the layers below, which protocols declare (VLAN ID, VXLAN VNI), so the same addresses in two networks are two connections. `Builder::connection_zone(graph, labels)` chooses instead, on that graph's paths, the layers whose whole keys count, such as outer tunnel addresses (pairs in one order), or none. Hashed into one word of the key. |
-| Graph taps | `Tap::graph(|g| …)` and `Builder::graph(…)` build a graph whose nodes carry callbacks: `start/then/maybe(P)` with `.label(..).with(..).on(event, cb)` on the node just added, or `then_with(P, |n| n.label(..)…)` to group them, alternatives with `node.branch()`, tried in order, and `g.join([..])`. A node callback gets the events of the layers that node took, even when the packet goes no further up; `g.on` takes only events of the engine (`EngineEvent`, a compile error otherwise): whole-packet ones always, connection ones where a node of the graph took the connection's layer. The engine advances these graphs at every layer, as zones; connection events use the node of the connection's layer, remembered in the connection for ends and expiry, and stream events walk the graph from there over the stream's protocols (a numbered stream, `http2[1]`, is its protocol's layer, once with `http2 > http2[1]`). Subgraphs are functions taking `impl Into<Ends>` (a node, a branch, joined ends or the start), used with `sub(f)`. Building checks that each node callback is of its node's protocol (`BuildError::NotAtNode`), and, for every graph, that no alternative is hidden by an earlier one of the same protocol and fewer tests after which less can follow (`BuildError::Hidden`, e.g. `maybe(X)` then `X`; two `maybe(X)` in a row pass). |
+| Graph taps | `Tap::graph(|g| …)` builds a graph whose nodes carry callbacks: `start/then/maybe(P)` with `.label(..).with(..).on(event, cb)` on the node just added, or `then_with(P, |n| n.label(..)…)` to group them, alternatives with `node.branch()`, tried in order, and `g.join([..])`. A node callback gets the events of the layers that node took, even when the packet goes no further up; `g.on` takes only events of the engine (`EngineEvent`, a compile error otherwise): whole-packet ones always, connection ones where a node of the graph took the connection's layer. The engine advances these graphs at every layer, as zones; connection events use the node of the connection's layer, remembered in the connection for ends and expiry, and stream events walk the graph from there over the stream's protocols (a numbered stream, `http2[1]`, is its protocol's layer, once with `http2 > http2[1]`). Subgraphs are functions taking `impl Into<Ends>` (a node, a branch, joined ends or the start), used with `sub(f)`. Building checks that each node callback is of its node's protocol (`BuildError::NotAtNode`), and, for every graph, that no alternative is hidden by an earlier one of the same protocol and fewer tests after which less can follow (`BuildError::Hidden`, e.g. `maybe(X)` then `X`; two `maybe(X)` in a row pass). |
 | Tunnels | A stream protocol names its `opening_events` (HTTP: `TUNNEL`, `UPGRADE`; HTTP/2: `TUNNEL`, at a 2xx answer to a `CONNECT`; TLS and QUIC: `DECRYPTED`). Where a graph has nodes after one of its nodes, the engine wants those events, and when no callback chose with `read_as`, reads what opened as the protocols of the nodes after the one that took the layer: one gives that protocol, several a guess among them only. With no node after, what is in a tunnel is not read. `TCP → HTTP2 → TLS` reads TLS inside CONNECT streams, at `tcp > http2[1] > tls`. |
 | `Flow` (internal) | One connection: its `Facts`, its two reassembled byte streams, and the `Follower` of what they carry. |
 | `Facts` (internal) | What is known of a connection: number, endpoints, counts, times, and which taps saw it or are done with it or with streams in it. |
@@ -105,7 +105,7 @@ graph LR
 | `EventId`, `EventType` | Names an event, global (`PACKET`, `CONNECTION_START`) or a protocol's (`tls::CLIENT_HELLO`), and what its callbacks get. |
 | Own events | Every event is of the protocol that reports it, and sits on its layer. HTTP/2 and HTTP/3 have their own `REQUEST`, `RESPONSE`, `BODY` and `END`, with fields of their own (`http2 > http2[1]`, no `http` layer); QUIC has its own TLS-like handshake events (`quic::CLIENT_HELLO`, `quic::DECRYPTED`, …) and fields. The parsers are shared: `FieldList::renaming` lists one protocol's fields as another's. For code that does not care which, `http::every_version`, `http::value`, `http::header`, `tls::everywhere` and `tls::value`. |
 | `Callbacks<S>`, `Callback` (internal) | Every registered callback, by event, each marked with its tap's bit. |
-| `States<S>` (internal) | The application's state, a slot for each tap's, and the bits of the taps that the current event is for. |
+| `States<S>` (internal) | A slot for each tap's state, and the bits of the taps that the current event is for; `S` is a leftover main state, now `()`. |
 | `Notice<'a, T>` | What a callback gets: the event, with its packet, stack, connection, stream, fields and values. |
 | `PacketEvent` | What `PACKET` callbacks get: the packet, whose layers are found as they are asked for. |
 | `Layer`, `Field`, `Value` | A layer found in a packet, one of its fields, and that field's value. |
@@ -123,7 +123,7 @@ graph LR
 ```mermaid
 graph LR
     Registry --> Builder
-    Graph -->|filter| Builder
+    Graph -->|"filter, graph"| Tap
     Tap -->|"tap()"| Builder
     Builder -->|"build()"| Mola
     subgraph Mola
@@ -179,22 +179,22 @@ once no tap wants a connection or a stream, it stops reassembling and following 
 ### Taps
 
 Each tap has its own state, filter and callbacks, while packets are read and dissected
-once for all of them. Each tap has a bit; the application's own callbacks have the first.
+once for all of them. Each tap has a bit; the first bit is left from the builder's own
+callbacks, which are gone, so there are at most `MAX_TAPS` (63) taps.
 
 ```mermaid
 graph TD
     P[packet] --> W[Walk: one dissection]
     W -->|"filter of tap A matches"| A[callbacks of tap A<br/>state A]
     W -->|"filter of tap B matches"| B[callbacks of tap B<br/>state B]
-    W -->|"no filter"| M[application's callbacks<br/>its state]
     A -->|"connection.skip()"| K[Asks]
     K --> T["Tracker: Facts.done |= bit A"]
     T -->|"every tap that saw it is done"| X[stop following the connection]
 ```
 
 In a parallel run the distributor uses the union of the taps' filters, or one of its own
-given with `Parallel::filter`, and each worker
-has its own copy of each tap's state; `Parallel::take` gives them all back.
+given with `Parallel::distribute_only`, and each worker
+has the state that each tap made for it; `Parallel::take` gives them all back.
 
 ### Labels and stream nodes
 

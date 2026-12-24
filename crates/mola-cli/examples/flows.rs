@@ -34,7 +34,7 @@ use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 
-use mola_core::{FlowKey, Guess, Mola, Stack, StackLayer};
+use mola_core::{FlowKey, Guess, Mola, Stack, StackLayer, Tap};
 use mola_io::ChunkReader;
 use mola_protocols::{http, http2, ipv6, registry};
 
@@ -97,7 +97,11 @@ fn is(named: &str, name: &str) -> bool {
 }
 
 fn walk(file: &Path, drop_at: Option<String>) -> Result<(), Box<dyn Error>> {
-    let mut mola = Mola::new(registry())
+    let start = Seen {
+        drop_at,
+        ..Seen::default()
+    };
+    let tap = Tap::new(start)
         .on(http2::STREAM_START, |_: &mut Seen, stream| {
             if http::header(stream, ":method").is_some_and(|method| method == "CONNECT".into()) {
                 stream.read_as(Guess);
@@ -173,13 +177,11 @@ fn walk(file: &Path, drop_at: Option<String>) -> Result<(), Box<dyn Error>> {
                     seen.drop_at = None;
                 }
             }
-        })
-        .build(Seen {
-            drop_at,
-            ..Seen::default()
-        })?;
+        });
+    let (builder, seen) = Mola::new(registry()).tap(tap);
+    let mut mola = builder.build()?;
     mola.run(&mut ChunkReader::open(file)?)?;
-    let seen = mola.finish();
+    let seen = mola.finish().take(seen);
     for line in &seen.lines {
         println!("{line}");
     }

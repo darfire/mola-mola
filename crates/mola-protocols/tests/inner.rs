@@ -1,6 +1,9 @@
 //! Streams that a protocol makes from what it carries.
 
 use mola_core::*;
+
+mod common;
+use common::{Pair, pair};
 use mola_protocols::{http, registry, tcp, udp};
 
 #[path = "common/veil.rs"]
@@ -91,13 +94,13 @@ fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     log.push(format!("{} {text}", place(data, false)));
 }
 
-fn new() -> Builder<Log> {
+fn new() -> Pair<Log> {
     let mut registry = registry();
     veil::register(&mut registry);
-    Mola::new(registry)
+    pair(registry, Default::default())
 }
 
-fn everything() -> Builder<Log> {
+fn everything() -> Pair<Log> {
     new()
         .on(OPENED, log)
         .on(http::REQUEST, log)
@@ -105,12 +108,12 @@ fn everything() -> Builder<Log> {
         .on(http::END, log)
 }
 
-fn guessing() -> Builder<Log> {
+fn guessing() -> Pair<Log> {
     everything().on(OPENED, |_, opened| opened.read_as(Guess))
 }
 
-fn run_on(port: u16, builder: Builder<Log>, parts: &[Part<'_>], size: usize) -> (Log, Stats) {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn run_on(port: u16, builder: Pair<Log>, parts: &[Part<'_>], size: usize) -> (Log, Stats) {
+    let mut mola = builder.build().unwrap();
     for (number, data) in (1..).zip(&packets(port, parts, size)) {
         mola.process(&Packet {
             number,
@@ -126,7 +129,7 @@ fn run_on(port: u16, builder: Builder<Log>, parts: &[Part<'_>], size: usize) -> 
     (mola.finish(), stats)
 }
 
-fn run(builder: Builder<Log>, parts: &[Part<'_>]) -> Log {
+fn run(builder: Pair<Log>, parts: &[Part<'_>]) -> Log {
     run_on(PORT, builder, parts, 1400).0
 }
 
@@ -291,7 +294,7 @@ fn log_numbered_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     ));
 }
 
-fn numbered() -> Builder<Log> {
+fn numbered() -> Pair<Log> {
     new()
         .on(OPENED, log_numbered)
         .on(http::REQUEST, log_numbered)
@@ -490,7 +493,7 @@ fn only_what_is_asked_for_is_followed() {
 
 #[test]
 fn stream_events_need_a_protocol_with_streams() {
-    let refused = |builder: Builder<Log>| builder.build(Log::new()).err();
+    let refused = |builder: Pair<Log>| builder.build().err();
     let data = |protocol| new().on(OnStreamData::new(protocol), |_, _| {});
     assert_eq!(refused(data(tcp::TCP)), None);
     assert_eq!(refused(data(VEIL)), None);
@@ -512,7 +515,7 @@ fn paths_have_every_protocol() {
     fn note(log: &mut Log, path: Stack<'_>) {
         log.push(path.to_string());
     }
-    let watch = |builder: Builder<Log>| {
+    let watch = |builder: Pair<Log>| {
         builder
             .on(OPENED, |_, opened| opened.read_as(Guess))
             .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
@@ -596,7 +599,7 @@ fn earlier_protocols_do_not_use_up_memory() {
             tunnel.read_as(Guess);
         })
         .on(OPENED, |log, _| log.push("opened".into()))
-        .build(Log::new())
+        .build()
         .unwrap();
     for n in 0..count {
         let mut all = parts.to_vec();

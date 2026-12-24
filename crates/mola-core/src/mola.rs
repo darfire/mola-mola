@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -13,8 +14,8 @@ use crate::connections::{Id, Out, Seen, Tracker, connection_key};
 use crate::drops::{At, Drops, LayersPlace, Rule, StreamsPlace};
 use crate::event::FieldSource;
 use crate::events::{
-    Asking, Asks, At as WaitsAt, Callback, Callbacks, ConnectionStart, Kind, ProtocolEvent, Slot,
-    States, UNPLACED as UNPLACED_GRAPH, bit,
+    Asking, Asks, At as WaitsAt, Callbacks, ConnectionStart, Kind, ProtocolEvent, Slot, States,
+    UNPLACED as UNPLACED_GRAPH, bit,
 };
 use crate::graph::{Matching, OnPath};
 use crate::keys::Key;
@@ -29,10 +30,11 @@ use crate::registry::Entry;
 use crate::stream_stack::StreamStack;
 use crate::streams::StreamOut;
 use crate::tap::Source as Initial;
+use crate::tap::{PerWorker, Threads};
 use crate::{
     BuildError, Capture, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction,
-    Discard, DissectError, DistributionKey, EventId, EventType, FieldId, Fragment, Graph, Keys,
-    Layer, LayerContext, Next, Notice, Origin, Packet, PacketBlock, Parallel, Piece, ProbeContext,
+    Discard, DissectError, DistributionKey, EventId, FieldId, Fragment, Graph, Keys, Layer,
+    LayerContext, Next, Notice, Origin, Packet, PacketBlock, Parallel, Piece, ProbeContext,
     ProtocolId, ReadAs, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal,
     Stats, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
     StreamRetransmission, Tap, TapHandle, Timestamp, Undissected, UndissectedReason, Value,
@@ -47,30 +49,31 @@ pub(crate) const OTHER: &str = "the handle is of another engine";
 /// bounds the work that nested tunnels can cause.
 pub const MAX_LAYERS: usize = 32;
 
-/// Analyzes packets, and calls back on events.
+/// Analyzes packets, and calls back on events: those of its [taps](Tap), each an
+/// analysis with a state of its own.
 ///
 /// ```
 /// # use mola_core::*;
 /// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
-/// let mut mola = Mola::new(registry)
-///     .on(PACKET, |bytes: &mut usize, event| *bytes += event.packet.data.len())
-///     .build(0)?;
+/// let sizes = Tap::new(0usize).on(PACKET, |bytes, event| *bytes += event.packet.data.len());
+/// let (builder, bytes) = Mola::new(registry).tap(sizes);
+/// let mut mola = builder.build()?;
 /// for packet in packets {
 ///     mola.process(packet);
 /// }
-/// println!("{} bytes", mola.finish());
+/// println!("{} bytes", mola.finish().take(bytes));
 /// # Ok(())
 /// # }
 /// ```
 ///
-/// Does only the work that the filter and the registered events need. For
+/// Does only the work that the taps' filters and registered events need. For
 /// example, streams are put back in order only if a stream event is registered.
 ///
-/// Callbacks run inside [`process`](Self::process), on its thread. They share the
-/// application's state, `S`. To use several threads, see [`Builder::parallel`].
-pub struct Mola<S> {
-    setup: Setup<S>,
-    live: Live<S>,
+/// Callbacks run inside [`process`](Self::process), on its thread. To use several
+/// threads, see [`Builder::parallel`].
+pub struct Mola {
+    setup: Setup<()>,
+    live: Live<()>,
 }
 
 /// What stays the same during a run. Workers share it.
@@ -195,11 +198,20 @@ pub(crate) struct Live<S> {
     panics: u64,
 }
 
-/// Sets up a [`Mola`].
-pub struct Builder<S> {
+/// Sets up a [`Mola`]. `T` says whether it can have workers: [`PerWorker`] until a tap
+/// with a single state is added, which makes it [`OneThread`](crate::OneThread), and
+/// [`parallel`](Builder::parallel) is only there for the former.
+///
+/// ```compile_fail
+/// # use mola_core::*;
+/// # fn example(registry: Registry, keys: Vec<DistributionKey>) {
+/// let (builder, _) = Mola::new(registry).tap(Tap::new(0u64));
+/// builder.parallel(2, keys);
+/// # }
+/// ```
+pub struct Builder<T = PerWorker> {
     registry: Registry,
-    filter: Option<Vec<Graph>>,
-    callbacks: Callbacks<S>,
+    callbacks: Callbacks<()>,
     taps: Vec<Initial>,
     tap_filters: Vec<Option<Vec<Graph>>>,
     stop_after: Vec<ProtocolId>,
@@ -209,18 +221,17 @@ pub struct Builder<S> {
     connection_limits: ConnectionLimits,
     memory: Option<usize>,
     zones: Vec<(Graph, Vec<&'static str>)>,
-    /// The graph of the application's own callbacks, and those of taps.
-    graph: Option<Graph>,
+    /// The graphs of taps.
     tap_graphs: Vec<Option<Graph>>,
+    threads: PhantomData<T>,
 }
 
-impl<S> Mola<S> {
+impl Mola {
     /// Starts setting one up, with the protocols in `registry`.
     #[allow(clippy::new_ret_no_self)] // Where everyone looks first.
-    pub fn new(registry: Registry) -> Builder<S> {
+    pub fn new(registry: Registry) -> Builder {
         Builder {
             registry,
-            filter: None,
             callbacks: Callbacks::default(),
             taps: Vec::new(),
             tap_filters: Vec::new(),
@@ -231,38 +242,37 @@ impl<S> Mola<S> {
             connection_limits: ConnectionLimits::default(),
             memory: None,
             zones: Vec::new(),
-            graph: None,
             tap_graphs: Vec::new(),
+            threads: PhantomData,
         }
     }
 }
 
-impl<S> Builder<S> {
-    /// Looks only at packets that match one of these [graphs](Graph). The others cause
-    /// no events, and never become part of a connection or stream. Replaces any earlier
-    /// filter.
+impl Builder<PerWorker> {
+    /// Finishes the setup for a run on this many worker threads. They share the
+    /// callbacks, and each has a state of its own, and a copy of each
+    /// [tap](crate::Tap)'s; [`Parallel::take`] gives those back.
     ///
-    /// A packet is out as soon as no graph can match its layers so far, and in as soon
-    /// as one has matched, unless it [ends](crate::NodeMut::end) there. Fragments that cannot be
-    /// judged alone are judged once their payload is whole, as part of the packet that
-    /// completed it.
-    pub fn filter<G: Into<Graph>>(mut self, graphs: impl IntoIterator<Item = G>) -> Self {
-        self.filter = Some(graphs.into_iter().map(Into::into).collect());
-        self
+    /// `keys` say which packets belong together, and so go to the same worker: the
+    /// first key that fits a packet counts. Packets that fit none go to any
+    /// worker. At least one key is needed; there is no default, as which layers a
+    /// capture has, and what should stay together, is the application's to say. See
+    /// [`DistributionKey`], and [stack keys](DistributionKey::stack) for the fastest.
+    ///
+    /// # Panics
+    ///
+    /// If a [stack key](crate::DistributionKey::stack) does not work with the registered
+    /// protocols; the message says why.
+    pub fn parallel(
+        self,
+        workers: usize,
+        keys: impl IntoIterator<Item = DistributionKey>,
+    ) -> Result<Parallel, BuildError> {
+        Parallel::new(self.setup()?, workers, keys.into_iter().collect())
     }
+}
 
-    /// Calls `callback` on each `event`, with the application's state. Any number
-    /// can be registered, also for the same event, which then calls them in this
-    /// order.
-    pub fn on<E: EventType>(
-        mut self,
-        event: E,
-        callback: impl for<'a, 'b> Fn(&'b mut S, &'b mut E::Data<'a>) + Send + Sync + 'static,
-    ) -> Self {
-        event.register(Callback::new(Box::new(callback)), &mut self.callbacks);
-        self
-    }
-
+impl<T> Builder<T> {
     /// Says what tells connections apart on the paths of `graph`, beyond their own
     /// endpoints and those of the nearest layer below, such as TCP's ports and IP's
     /// addresses: the [keys](crate::PacketDissector::keys) of the layers with these
@@ -289,7 +299,7 @@ impl<S> Builder<S> {
     /// let graph = Graph::build(|g| {
     ///     g.start(ipv4).label("outer").then(ipv4).then(tcp);
     /// });
-    /// let builder = Mola::<()>::new(registry).connection_zone(&graph, ["outer"]);
+    /// let builder = Mola::new(registry).connection_zone(&graph, ["outer"]);
     /// # }
     /// ```
     pub fn connection_zone(
@@ -302,31 +312,36 @@ impl<S> Builder<S> {
         self
     }
 
-    /// Gives the application's own callbacks a graph, built by `build`, that says which
-    /// protocols may follow which and, node by node, the events they wait for; see
-    /// [`GraphBuilder`](crate::GraphBuilder). Replaces any [filter](Self::filter): the
-    /// application's callbacks then see every packet, and those on nodes the layers their
-    /// nodes took.
-    pub fn graph(mut self, build: impl FnOnce(&crate::GraphBuilder<S>)) -> Self {
-        let builder = crate::GraphBuilder::new();
-        build(&builder);
-        let (graph, callbacks) = builder.finish();
-        self.callbacks.append(callbacks);
-        self.graph = Some(graph);
-        self.filter = None;
-        self
-    }
-
-    /// Adds a tap: another analysis of the same packets, with a state of its
-    /// own. The handle gives that state back, from the engine that this builds.
-    pub fn tap<C: Clone + Send + 'static>(mut self, tap: Tap<C>) -> (Self, TapHandle<C>) {
+    /// Adds a tap: an analysis of the packets, with a state of its own. The handle
+    /// gives that state back, from the engine that this builds. A tap with a single
+    /// state makes this a builder for [one thread](crate::OneThread).
+    #[allow(clippy::type_complexity)] // Says what it is.
+    pub fn tap<C: Send + 'static, K: Threads>(
+        mut self,
+        tap: Tap<C, K>,
+    ) -> (Builder<K::With<T>>, TapHandle<C>) {
         let index = self.taps.len();
         let (initial, (filter, graph), callbacks) = tap.into_parts();
         self.taps.push(initial);
         self.tap_filters.push(filter);
         self.tap_graphs.push(graph);
         self.callbacks.add(callbacks, index);
-        (self, TapHandle::new(index))
+        let builder = Builder {
+            registry: self.registry,
+            callbacks: self.callbacks,
+            taps: self.taps,
+            tap_filters: self.tap_filters,
+            stop_after: self.stop_after,
+            defragment: self.defragment,
+            verify: self.verify,
+            fragment_limits: self.fragment_limits,
+            connection_limits: self.connection_limits,
+            memory: self.memory,
+            zones: self.zones,
+            tap_graphs: self.tap_graphs,
+            threads: PhantomData,
+        };
+        (builder, TapHandle::new(index))
     }
 
     /// Leaves alone what these protocols carry, in every packet. Neither the filter
@@ -390,7 +405,7 @@ impl<S> Builder<S> {
     /// in streams are given up, all of which events and
     /// [metrics](crate::Metrics) tell.
     ///
-    /// Not included: the application's own state, packets on their way to workers,
+    /// Not included: the states of taps, packets on their way to workers,
     /// what a [`Capture`](crate::Capture) holds, and whatever a [stream
     /// dissector](crate::StreamDissector) keeps for itself beyond half a kilobyte.
     /// Less than a megabyte for each worker makes little sense.
@@ -399,40 +414,18 @@ impl<S> Builder<S> {
         self
     }
 
-    /// Finishes the setup. `state` is what callbacks get to work with, and
-    /// [`Mola::finish`] returns it.
-    pub fn build(self, state: S) -> Result<Mola<S>, BuildError> {
+    /// Finishes the setup. Each [tap](crate::Tap) starts with its state, which
+    /// [`Mola::state_of`] shows and [`Finished::take`] gives back.
+    pub fn build(self) -> Result<Mola, BuildError> {
         let mut setup = self.setup()?;
         let taps = setup.initial.drain(..).map(|c| Some(c.into_state()));
-        let state = States::new(state, taps.collect());
+        let state = States::new((), taps.collect());
         let live = Live::new(&setup, state, 0, 1);
         Ok(Mola { setup, live })
     }
 
-    /// Finishes the setup for a run on this many worker threads. They share the
-    /// callbacks, and each has a state of its own, and a copy of each
-    /// [tap](crate::Tap)'s; [`Parallel::take`] gives those back.
-    ///
-    /// `keys` say which packets belong together, and so go to the same worker: the
-    /// first key that fits a packet counts. Packets that fit none go to any
-    /// worker. At least one key is needed; there is no default, as which layers a
-    /// capture has, and what should stay together, is the application's to say. See
-    /// [`DistributionKey`], and [stack keys](DistributionKey::stack) for the fastest.
-    ///
-    /// # Panics
-    ///
-    /// If a [stack key](crate::DistributionKey::stack) does not work with the registered
-    /// protocols; the message says why.
-    pub fn parallel(
-        self,
-        workers: usize,
-        keys: impl IntoIterator<Item = DistributionKey>,
-    ) -> Result<Parallel<S>, BuildError> {
-        Parallel::new(self.setup()?, workers, keys.into_iter().collect())
-    }
-
-    fn setup(mut self) -> Result<Setup<S>, BuildError> {
-        if self.taps.len() >= crate::MAX_TAPS {
+    fn setup(mut self) -> Result<Setup<()>, BuildError> {
+        if self.taps.len() > crate::MAX_TAPS {
             return Err(BuildError::TooManyTaps);
         }
         let mut callbacks = self.callbacks;
@@ -443,7 +436,7 @@ impl<S> Builder<S> {
         }
         let (streams, inner) = streams_of(&self.registry, &callbacks)?;
         let unrecognized = !callbacks.stream_unrecognized.is_empty();
-        let owners = std::iter::once((None, self.graph));
+        let owners = std::iter::once((None, None));
         let owners = owners.chain(
             self.tap_graphs
                 .into_iter()
@@ -487,7 +480,7 @@ impl<S> Builder<S> {
         // Taps without callbacks do not count, nor do their filters, which are
         // still checked.
         let present = callbacks.bits();
-        let filters = std::iter::once((None, self.filter));
+        let filters = std::iter::once((None, None));
         let filters = filters.chain(
             self.tap_filters
                 .into_iter()
@@ -646,7 +639,7 @@ fn streams_of<S>(
     Ok((streams, inner))
 }
 
-impl<S> Mola<S> {
+impl Mola {
     /// Analyzes one packet, and calls back on what happens.
     ///
     /// Copies no packet data, except fragments and early stream data, and
@@ -672,11 +665,10 @@ impl<S> Mola<S> {
     /// ```
     /// # use mola_core::*;
     /// # fn example(registry: Registry, packets: Vec<Packet<'_>>) -> Result<(), BuildError> {
-    /// let mut mola = Mola::new(registry)
-    ///     .on(PACKET, |count: &mut u64, _| *count += 1)
-    ///     .build(0)?;
+    /// let (builder, count) = Mola::new(registry).tap(Tap::new(0u64).on(PACKET, |count, _| *count += 1));
+    /// let mut mola = builder.build()?;
     /// let Ok(()) = mola.run(&mut MemoryCapture::new(packets));
-    /// println!("{} packets", mola.finish());
+    /// println!("{} packets", mola.finish().take(count));
     /// # Ok(())
     /// # }
     /// ```
@@ -700,19 +692,11 @@ impl<S> Mola<S> {
     }
 
     /// Ends the run. Connections still open end as
-    /// [`Unfinished`](crate::EndReason::Unfinished). Returns the state.
-    pub fn finish(self) -> S {
-        self.live.finish(&self.setup)
-    }
-
-    /// The application's state.
-    pub fn state(&self) -> &S {
-        &self.live.state.main
-    }
-
-    /// The application's state, for changing it between packets.
-    pub fn state_mut(&mut self) -> &mut S {
-        &mut self.live.state.main
+    /// [`Unfinished`](crate::EndReason::Unfinished). Gives back the states of the taps.
+    pub fn finish(mut self) -> Finished {
+        self.live.end(&self.setup);
+        let ((), taps) = self.live.into_states();
+        Finished { taps }
     }
 
     /// The state of a tap.
@@ -773,6 +757,30 @@ impl<S> Mola<S> {
     /// filter nor an event needs it.
     pub fn fragment_stats(&self) -> ReassemblyStats {
         self.live.reassembler.stats()
+    }
+}
+
+/// The states of the taps at the end of a run; see [`Mola::finish`].
+pub struct Finished {
+    taps: Vec<Slot>,
+}
+
+impl Finished {
+    /// Takes the state of a tap.
+    ///
+    /// # Panics
+    ///
+    /// If it was taken already, or the handle is of another engine.
+    pub fn take<C: 'static>(&mut self, tap: TapHandle<C>) -> C {
+        let slot = self.taps.get_mut(tap.index);
+        let state = slot.and_then(Option::take).expect(TAKEN);
+        *state.downcast().expect(OTHER)
+    }
+}
+
+impl fmt::Debug for Finished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Finished").finish_non_exhaustive()
     }
 }
 
@@ -1038,11 +1046,6 @@ impl<S> Live<S> {
         for (protocol, count) in streams.zip(self.tracker.stream_errors()) {
             stats.add_errors(protocol.protocol(), *count);
         }
-    }
-
-    pub fn finish(mut self, setup: &Setup<S>) -> S {
-        self.end(setup);
-        self.state.main
     }
 
     /// Ends what is still open.

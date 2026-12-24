@@ -1,14 +1,17 @@
 //! SSH: a recorded connection, and handmade ones.
 
 use mola_core::*;
+
+mod common;
+use common::{Pair, pair};
 use mola_protocols::{registry, ssh};
 
 /// Whether the server sent it, and what.
 type Part = (bool, Vec<u8>);
 type Log = Vec<String>;
 
-fn run(builder: Builder<Log>, port: u16, parts: &[Part], size: usize) -> (Log, Stats) {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn run(builder: Pair<Log>, port: u16, parts: &[Part], size: usize) -> (Log, Stats) {
+    let mut mola = builder.build().unwrap();
     let mut next = [1u32; 2];
     for (reply, data) in parts {
         for piece in data.chunks(size) {
@@ -41,8 +44,8 @@ fn run(builder: Builder<Log>, port: u16, parts: &[Part], size: usize) -> (Log, S
     (mola.finish(), stats)
 }
 
-fn events() -> Builder<Log> {
-    let mut builder = Mola::new(registry());
+fn events() -> Pair<Log> {
+    let mut builder = pair(registry(), Default::default());
     for event in [
         ssh::VERSION,
         ssh::ALGORITHMS,
@@ -225,9 +228,10 @@ fn damage_does_no_harm() {
 
 #[test]
 fn only_versions() {
-    let builder = Mola::new(registry()).on(ssh::VERSION, |log: &mut Log, version| {
-        log.push(version.value(ssh::SOFTWARE).unwrap().to_string());
-    });
+    let builder =
+        pair(registry(), Default::default()).on(ssh::VERSION, |log: &mut Log, version| {
+            log.push(version.value(ssh::SOFTWARE).unwrap().to_string());
+        });
     let (found, stats) = run(builder, 22, &recording(), 1400);
     assert_eq!(found.len(), 2);
     assert_eq!(stats.errors, []);

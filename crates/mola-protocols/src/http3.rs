@@ -7,7 +7,7 @@
 //! ```
 //! use std::sync::Arc;
 //!
-//! use mola_core::{Guess, Mola};
+//! use mola_core::{Guess, Tap};
 //! use mola_protocols::keys::KeyLog;
 //! use mola_protocols::{http3, quic, registry, tls};
 //!
@@ -15,7 +15,7 @@
 //! let mut registry = registry();
 //! registry.register_stream(tls::Tls::with_keys(Arc::clone(&keys)));
 //! registry.register_stream(quic::Quic::with_keys(keys));
-//! Mola::new(registry)
+//! Tap::new(Vec::new())
 //!     .on(quic::DECRYPTED, |_, inside| inside.read_as(Guess))
 //!     .on(http3::REQUEST, |paths: &mut Vec<String>, request| {
 //!         paths.extend(request.value(http3::TARGET).map(|path| path.to_string()));

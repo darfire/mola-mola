@@ -1,6 +1,7 @@
 //! The protocols that any event sits on.
 
 mod common;
+use common::{Pair, one, pair};
 
 use mola_core::*;
 use mola_protocols::{dns, http, ipv4, tcp, udp};
@@ -96,8 +97,8 @@ fn names(stack: Stack<'_>) -> String {
 }
 
 /// Every event that can have layers, with them.
-fn logging() -> Builder<Vec<String>> {
-    Mola::new(mola_protocols::registry())
+fn logging() -> Pair<Vec<String>> {
+    pair(mola_protocols::registry(), Default::default())
         .on(udp::LAYER, |log: &mut Vec<String>, e| {
             log.push(format!("udp layer: {}", names(e.stack())));
         })
@@ -124,7 +125,7 @@ fn logging() -> Builder<Vec<String>> {
 }
 
 fn run(datas: &[Vec<u8>]) -> Vec<String> {
-    let mut mola = logging().build(Vec::new()).unwrap();
+    let mut mola = logging().build().unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(datas)));
     mola.finish()
 }
@@ -171,33 +172,35 @@ fn a_stream_event_has_packet_layers_then_streams() {
 #[test]
 fn packet_layers_then_the_connection_then_streams() {
     let datas = http_request();
-    let mut mola = Mola::new(mola_protocols::registry())
-        .on(CONNECTION_START, |log: &mut Vec<String>, e| {
-            let stack = e.stack();
-            let tcp = stack.packet().last().unwrap();
-            let id = stack.connection().unwrap().id().0;
-            log.push(format!("start {id} {}", tcp.is_connection()));
-        })
-        .on(http::REQUEST, |log, e| {
-            let stack = e.stack();
-            for layer in stack.packet() {
-                let port = layer.value(tcp::DST_PORT).map(|v| v.to_string());
-                log.push(format!(
-                    "{} {port:?} {}",
-                    layer.protocol,
-                    layer.is_connection()
-                ));
-            }
-            let port = stack.connection().and_then(|c| c.responder().port());
-            log.push(format!("connection {port:?}"));
-            for layer in stack.streams() {
-                let key = layer.id().unwrap();
-                let layers: Vec<_> = key.layers.iter().map(|l| l.to_string()).collect();
-                log.push(format!("{layer} {} {layers:?}", key.connection.0));
-            }
-        })
-        .build(Vec::new())
-        .unwrap();
+    let mut mola = one(
+        Mola::new(mola_protocols::registry()),
+        Tap::new(Vec::new())
+            .on(CONNECTION_START, |log: &mut Vec<String>, e| {
+                let stack = e.stack();
+                let tcp = stack.packet().last().unwrap();
+                let id = stack.connection().unwrap().id().0;
+                log.push(format!("start {id} {}", tcp.is_connection()));
+            })
+            .on(http::REQUEST, |log, e| {
+                let stack = e.stack();
+                for layer in stack.packet() {
+                    let port = layer.value(tcp::DST_PORT).map(|v| v.to_string());
+                    log.push(format!(
+                        "{} {port:?} {}",
+                        layer.protocol,
+                        layer.is_connection()
+                    ));
+                }
+                let port = stack.connection().and_then(|c| c.responder().port());
+                log.push(format!("connection {port:?}"));
+                for layer in stack.streams() {
+                    let key = layer.id().unwrap();
+                    let layers: Vec<_> = key.layers.iter().map(|l| l.to_string()).collect();
+                    log.push(format!("{layer} {} {layers:?}", key.connection.0));
+                }
+            }),
+    )
+    .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
     assert_eq!(
         mola.finish(),
@@ -229,15 +232,16 @@ fn reassembled_layers_follow_the_completing_fragment() {
     let (first, second) = whole.split_at(16);
     let datas = [ipv4(17, 0x2000, first), ipv4(17, 2, second)];
     let packets = packets(&datas);
-    let mut mola = Mola::new(mola_protocols::registry())
-        .on(dns::QUERY, |log: &mut Vec<String>, e| {
+    let mut mola = one(
+        Mola::new(mola_protocols::registry()),
+        Tap::new(Vec::new()).on(dns::QUERY, |log: &mut Vec<String>, e| {
             for layer in e.stack().packet() {
                 let whole = matches!(layer.origin, Origin::Reassembled(_));
                 log.push(format!("{} {whole}", layer.protocol));
             }
-        })
-        .build(Vec::new())
-        .unwrap();
+        }),
+    )
+    .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets));
     assert_eq!(
         mola.finish(),
@@ -256,7 +260,7 @@ fn workers_see_the_same_layers() {
         let parallel = logging()
             .parallel(workers, common::distribution_keys())
             .unwrap();
-        let run = parallel.run(&mut MemoryCapture::new(packets(&datas)), |_| Vec::new());
+        let run = parallel.run(&mut MemoryCapture::new(packets(&datas)));
         let mut all = run.unwrap().states.concat();
         all.sort();
         assert_eq!(all, one, "{workers} workers");
@@ -266,14 +270,15 @@ fn workers_see_the_same_layers() {
 #[test]
 fn layers_say_what_they_carry() {
     let datas = http_request();
-    let mut mola = Mola::new(mola_protocols::registry())
-        .on(PACKET, |log: &mut Vec<String>, e| {
+    let mut mola = one(
+        Mola::new(mola_protocols::registry()),
+        Tap::new(Vec::new()).on(PACKET, |log: &mut Vec<String>, e| {
             for layer in e.packet_layers() {
                 log.push(format!("{} {:?}", layer.protocol, layer.payload));
             }
-        })
-        .build(Vec::new())
-        .unwrap();
+        }),
+    )
+    .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
     let request = datas[1].len();
     assert_eq!(
@@ -295,22 +300,24 @@ fn packet_layers_have_the_labels_of_the_filter() {
     let mut datas = http_request();
     let next = 2 + request.len() as u32;
     datas.push(ipv4(6, 0x4000, &tcp(next, ACK, request)));
-    let mut mola = Mola::new(mola_protocols::registry())
-        .filter([Graph::build(|g| {
-            g.start(ipv4::IPV4).label("ip").then(tcp::TCP).label("tcp");
-        })])
-        .on(http::REQUEST, |log: &mut Vec<String>, e| {
-            let stack = e.stack();
-            for layer in stack.packet() {
-                let key = layer.key();
-                log.push(format!("{} {:?} {key:?}", layer.protocol, layer.label()));
-            }
-            // Done with this flow up to TCP: no more of it, from the next packet on.
-            let tcp = stack.packet().find(|layer| layer.is_connection()).unwrap();
-            log.push(format!("dropped {}", tcp.drop()));
-        })
-        .build(Vec::new())
-        .unwrap();
+    let mut mola = one(
+        Mola::new(mola_protocols::registry()),
+        Tap::new(Vec::new())
+            .filter([Graph::build(|g| {
+                g.start(ipv4::IPV4).label("ip").then(tcp::TCP).label("tcp");
+            })])
+            .on(http::REQUEST, |log: &mut Vec<String>, e| {
+                let stack = e.stack();
+                for layer in stack.packet() {
+                    let key = layer.key();
+                    log.push(format!("{} {:?} {key:?}", layer.protocol, layer.label()));
+                }
+                // Done with this flow up to TCP: no more of it, from the next packet on.
+                let tcp = stack.packet().find(|layer| layer.is_connection()).unwrap();
+                log.push(format!("dropped {}", tcp.drop()));
+            }),
+    )
+    .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
     assert_eq!(
         mola.finish(),
@@ -351,15 +358,16 @@ fn seen_when(
     first: impl Fn(&mut Seen, &Notice<'_, ProtocolEvent<'_>>) + Send + Sync + 'static,
 ) -> Vec<String> {
     let datas = queries();
-    let mut mola = Mola::new(mola_protocols::registry())
-        .on(dns::QUERY, move |seen: &mut Seen, e| {
+    let mut mola = one(
+        Mola::new(mola_protocols::registry()),
+        Tap::new((Vec::new(), None)).on(dns::QUERY, move |seen: &mut Seen, e| {
             seen.0.push(e.packet.to_string());
             if e.packet == 1 {
                 first(seen, e);
             }
-        })
-        .build((Vec::new(), None))
-        .unwrap();
+        }),
+    )
+    .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
     mola.finish().0
 }
@@ -415,8 +423,9 @@ fn one_way_keys_drop_one_direction() {
 #[test]
 fn layers_of_keys_can_be_replaced() {
     let datas = queries();
-    let mut mola = Mola::new(mola_protocols::registry())
-        .on(dns::QUERY, |seen: &mut Seen, e| {
+    let mut mola = one(
+        Mola::new(mola_protocols::registry()),
+        Tap::new((Vec::new(), None)).on(dns::QUERY, |seen: &mut Seen, e| {
             let key = layer(e, udp::UDP).key();
             let Some(first) = &seen.1 else {
                 seen.1 = Some(key);
@@ -430,9 +439,9 @@ fn layers_of_keys_can_be_replaced() {
                 other == *first,
                 address == *first
             ));
-        })
-        .build((Vec::new(), None))
-        .unwrap();
+        }),
+    )
+    .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
     assert_eq!(
         mola.finish().0,
@@ -465,25 +474,27 @@ fn a_key_drops_only_at_its_own_layer() {
 #[test]
 fn layers_are_found_by_protocol_and_label() {
     let datas = http_request();
-    let mut mola = Mola::new(mola_protocols::registry())
-        .filter([Graph::build(|g| {
-            g.start(ipv4::IPV4).label("ip").then(tcp::TCP);
-        })])
-        .on(http::REQUEST, |log: &mut Vec<String>, e| {
-            let stack = e.stack();
-            let found = |layer: Option<StackLayer<'_>>| match layer {
-                Some(StackLayer::Packet(layer)) => format!("packet {}", layer.protocol),
-                Some(StackLayer::Stream(layer)) => format!("stream {layer}"),
-                None => "none".to_string(),
-            };
-            log.push(found(stack.find_protocol(tcp::TCP)));
-            log.push(found(stack.find_protocol(http::HTTP)));
-            log.push(found(stack.find_protocol(dns::DNS)));
-            log.push(found(stack.find_label("ip")));
-            log.push(found(stack.find_label("tcp")));
-        })
-        .build(Vec::new())
-        .unwrap();
+    let mut mola = one(
+        Mola::new(mola_protocols::registry()),
+        Tap::new(Vec::new())
+            .filter([Graph::build(|g| {
+                g.start(ipv4::IPV4).label("ip").then(tcp::TCP);
+            })])
+            .on(http::REQUEST, |log: &mut Vec<String>, e| {
+                let stack = e.stack();
+                let found = |layer: Option<StackLayer<'_>>| match layer {
+                    Some(StackLayer::Packet(layer)) => format!("packet {}", layer.protocol),
+                    Some(StackLayer::Stream(layer)) => format!("stream {layer}"),
+                    None => "none".to_string(),
+                };
+                log.push(found(stack.find_protocol(tcp::TCP)));
+                log.push(found(stack.find_protocol(http::HTTP)));
+                log.push(found(stack.find_protocol(dns::DNS)));
+                log.push(found(stack.find_label("ip")));
+                log.push(found(stack.find_label("tcp")));
+            }),
+    )
+    .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
     assert_eq!(
         mola.finish(),
@@ -505,8 +516,9 @@ fn layers_of_keys_are_named_by_the_stack() {
         tunneled_query(C, 5000),
         tunneled_query(A, 5001),
     ];
-    let mut mola = Mola::new(mola_protocols::registry())
-        .on(dns::QUERY, |seen: &mut Seen, e| {
+    let mut mola = one(
+        Mola::new(mola_protocols::registry()),
+        Tap::new((Vec::new(), None)).on(dns::QUERY, |seen: &mut Seen, e| {
             seen.0.push(e.packet.to_string());
             let stack = e.stack();
             let outer = stack.packet().next().unwrap();
@@ -531,9 +543,9 @@ fn layers_of_keys_are_named_by_the_stack() {
             // The first's outer addresses make this one the same.
             let same = udp.key().replace_layer(&outer, first) == *first;
             seen.0.push(format!("same {same}"));
-        })
-        .build((Vec::new(), None))
-        .unwrap();
+        }),
+    )
+    .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(&datas)));
     assert_eq!(mola.finish().0, ["1", "3", "same false"]);
 }

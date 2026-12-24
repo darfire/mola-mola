@@ -1,6 +1,7 @@
 //! What ICMP and ICMPv6 messages say, and their events.
 
 mod common;
+use common::one;
 
 use common::*;
 use mola_core::*;
@@ -32,7 +33,7 @@ fn shown(link_type: LinkType, packet: &[u8]) -> Vec<String> {
 
 fn events(link_type: LinkType, packet: &[u8]) -> Vec<String> {
     let registry = registry();
-    let mut builder = Mola::new(registry.clone());
+    let mut tap = Tap::new(Vec::new());
     for id in [
         icmp::ECHO_REQUEST,
         icmp::ECHO_REPLY,
@@ -55,11 +56,11 @@ fn events(link_type: LinkType, packet: &[u8]) -> Vec<String> {
         icmpv6::NEIGHBOR_ADVERTISEMENT,
         icmpv6::REDIRECT,
     ] {
-        builder = builder.on(id, |log: &mut Vec<String>, event| {
+        tap = tap.on(id, |log: &mut Vec<String>, event| {
             log.push(event.id.to_string());
         });
     }
-    let mut mola = builder.build(Vec::new()).unwrap();
+    let mut mola = one(Mola::new(registry.clone()), tap).unwrap();
     mola.process(&Packet {
         number: 0,
         timestamp: None,

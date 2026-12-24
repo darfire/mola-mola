@@ -40,8 +40,8 @@ fn keep<T>(events: &mut Vec<Event>, notice: &Notice<'_, T>, kind: EventKind) {
 }
 
 /// Keeps what is found in packets: layers, leftovers and discarded payloads.
-pub fn keep_layers(registry: Registry) -> Builder<Vec<Event>> {
-    let mut builder = Mola::new(registry.clone())
+pub fn keep_layers(registry: Registry) -> Pair<Vec<Event>> {
+    let mut tap = pair(registry.clone(), Vec::new())
         .on(UNDISSECTED, |events: &mut Vec<Event>, e| {
             let Undissected {
                 reason,
@@ -59,40 +59,38 @@ pub fn keep_layers(registry: Registry) -> Builder<Vec<Event>> {
             keep(events, e, EventKind::Discarded(e.what));
         });
     for protocol in registry.protocols() {
-        builder = builder.on(OnLayer::new(protocol), |events, e| {
+        tap = tap.on(OnLayer::new(protocol), |events, e| {
             keep(events, e, EventKind::Layer(e.what.clone().into_owned()));
         });
     }
-    builder
+    tap
 }
 
 /// Keeps what happens to connections.
-pub fn keep_connections(builder: Builder<Vec<Event>>) -> Builder<Vec<Event>> {
-    builder
-        .on(CONNECTION_PACKET, |events, e| {
-            keep(events, e, EventKind::Connection(e.what));
-        })
-        .on(CONNECTION_END, |events, e| {
-            keep(events, e, EventKind::ConnectionEnded(e.what));
-        })
+pub fn keep_connections(tap: Pair<Vec<Event>>) -> Pair<Vec<Event>> {
+    tap.on(CONNECTION_PACKET, |events, e| {
+        keep(events, e, EventKind::Connection(e.what));
+    })
+    .on(CONNECTION_END, |events, e| {
+        keep(events, e, EventKind::ConnectionEnded(e.what));
+    })
 }
 
 /// Keeps what streams carry.
-pub fn keep_streams(builder: Builder<Vec<Event>>) -> Builder<Vec<Event>> {
-    builder
-        .on(tcp::STREAM_DATA, |events, e| {
-            let data = StreamData {
-                bytes: e.bytes.to_vec().into(),
-                ..e.what
-            };
-            keep(events, e, EventKind::StreamData(data));
-        })
-        .on(tcp::STREAM_GAP, |events, e| {
-            keep(events, e, EventKind::StreamGap(e.what));
-        })
-        .on(tcp::STREAM_END, |events, e| {
-            keep(events, e, EventKind::StreamEnd(e.what));
-        })
+pub fn keep_streams(tap: Pair<Vec<Event>>) -> Pair<Vec<Event>> {
+    tap.on(tcp::STREAM_DATA, |events, e| {
+        let data = StreamData {
+            bytes: e.bytes.to_vec().into(),
+            ..e.what
+        };
+        keep(events, e, EventKind::StreamData(data));
+    })
+    .on(tcp::STREAM_GAP, |events, e| {
+        keep(events, e, EventKind::StreamGap(e.what));
+    })
+    .on(tcp::STREAM_END, |events, e| {
+        keep(events, e, EventKind::StreamEnd(e.what));
+    })
 }
 
 fn packet(link_type: LinkType, data: &[u8]) -> Packet<'_> {
@@ -109,8 +107,7 @@ fn packet(link_type: LinkType, data: &[u8]) -> Packet<'_> {
 
 /// Analyzes one packet with every built-in protocol.
 pub fn run_on(link_type: LinkType, data: &[u8]) -> Vec<EventKind> {
-    let builder = keep_layers(mola_protocols::registry());
-    let mut mola = builder.build(Vec::new()).unwrap();
+    let mut mola = keep_layers(mola_protocols::registry()).build().unwrap();
     mola.process(&packet(link_type, data));
     mola.finish().into_iter().map(|e| e.kind).collect()
 }
@@ -121,10 +118,10 @@ pub fn run(data: &[u8]) -> Vec<EventKind> {
 
 /// Whether a packet passes a filter of one graph.
 pub fn passes(graph: Graph, link_type: LinkType, data: &[u8]) -> bool {
-    let mut mola = Mola::new(mola_protocols::registry())
+    let mut mola = pair(mola_protocols::registry(), false)
         .filter([graph])
         .on(PACKET, |passed, _| *passed = true)
-        .build(false)
+        .build()
         .unwrap();
     mola.process(&packet(link_type, data));
     mola.finish()
@@ -212,4 +209,203 @@ pub fn distribution_keys() -> Vec<mola_core::DistributionKey> {
             .stop_after([tcp::TCP, udp::UDP, icmp::ICMP, icmpv6::ICMPV6]),
     );
     keys
+}
+
+/// An engine with one tap, as most tests need: [`finish`](Self::finish) gives the tap's
+/// state back, and the rest is the engine's.
+pub struct One<C> {
+    mola: Mola,
+    tap: TapHandle<C>,
+}
+
+/// Builds an engine with this one tap.
+pub fn one<C: Send + 'static, K: Threads, T>(
+    builder: Builder<T>,
+    tap: Tap<C, K>,
+) -> Result<One<C>, BuildError> {
+    let (builder, tap) = builder.tap(tap);
+    Ok(One {
+        mola: builder.build()?,
+        tap,
+    })
+}
+
+impl<C: 'static> One<C> {
+    pub fn finish(self) -> C {
+        self.mola.finish().take(self.tap)
+    }
+
+    pub fn state(&self) -> &C {
+        self.mola.state_of(self.tap)
+    }
+
+    pub fn state_mut(&mut self) -> &mut C {
+        self.mola.state_of_mut(self.tap)
+    }
+}
+
+impl<C> std::ops::Deref for One<C> {
+    type Target = Mola;
+
+    fn deref(&self) -> &Mola {
+        &self.mola
+    }
+}
+
+impl<C> std::ops::DerefMut for One<C> {
+    fn deref_mut(&mut self) -> &mut Mola {
+        &mut self.mola
+    }
+}
+
+/// An engine's setup and one tap's, for helpers that callers add to: callbacks go to the
+/// tap, settings to the engine.
+pub struct Pair<C, T = PerWorker> {
+    pub builder: Builder<T>,
+    pub tap: Tap<C, PerWorker>,
+}
+
+/// The setup of an engine with these protocols and a tap with this state, copied for
+/// each worker if there are several.
+pub fn pair<C: Clone + Send + Sync + 'static>(registry: Registry, state: C) -> Pair<C> {
+    Pair {
+        builder: Mola::new(registry),
+        tap: Tap::per_worker(move |_| state.clone()),
+    }
+}
+
+impl<C: Send + 'static, T> Pair<C, T> {
+    pub fn on<E: EventType>(
+        mut self,
+        event: E,
+        callback: impl for<'a, 'b> Fn(&'b mut C, &'b mut E::Data<'a>) + Send + Sync + 'static,
+    ) -> Self {
+        self.tap = self.tap.on(event, callback);
+        self
+    }
+
+    pub fn filter<G: Into<Graph>>(mut self, graphs: impl IntoIterator<Item = G>) -> Self {
+        self.tap = self.tap.filter(graphs);
+        self
+    }
+
+    pub fn graph(mut self, build: impl FnOnce(&GraphBuilder<C>)) -> Self {
+        self.tap = self.tap.graph(build);
+        self
+    }
+
+    /// Changes the engine's setup.
+    pub fn engine(mut self, change: impl FnOnce(Builder<T>) -> Builder<T>) -> Self {
+        self.builder = change(self.builder);
+        self
+    }
+
+    pub fn defragment(self) -> Self {
+        self.engine(Builder::defragment)
+    }
+
+    pub fn verify_checksums(self) -> Self {
+        self.engine(Builder::verify_checksums)
+    }
+
+    pub fn stop_after(self, protocols: impl IntoIterator<Item = ProtocolId>) -> Self {
+        self.engine(|builder| builder.stop_after(protocols))
+    }
+
+    pub fn connection_limits(self, limits: ConnectionLimits) -> Self {
+        self.engine(|builder| builder.connection_limits(limits))
+    }
+
+    pub fn fragment_limits(self, limits: ReassemblyLimits) -> Self {
+        self.engine(|builder| builder.fragment_limits(limits))
+    }
+
+    pub fn memory(self, bytes: usize) -> Self {
+        self.engine(|builder| builder.memory(bytes))
+    }
+
+    pub fn connection_zone(
+        self,
+        graph: &Graph,
+        labels: impl IntoIterator<Item = &'static str>,
+    ) -> Self {
+        self.engine(|builder| builder.connection_zone(graph, labels))
+    }
+
+    /// Adds another tap.
+    pub fn tap<D: Send + 'static, K: Threads>(
+        self,
+        tap: Tap<D, K>,
+    ) -> (Pair<C, K::With<T>>, TapHandle<D>) {
+        let (builder, handle) = self.builder.tap(tap);
+        let pair = Pair {
+            builder,
+            tap: self.tap,
+        };
+        (pair, handle)
+    }
+
+    pub fn build(self) -> Result<One<C>, BuildError> {
+        one(self.builder, self.tap)
+    }
+}
+
+impl<C: Send + 'static> Pair<C> {
+    /// For workers.
+    pub fn parallel(
+        self,
+        workers: usize,
+        keys: impl IntoIterator<Item = DistributionKey>,
+    ) -> Result<Workers<C>, BuildError> {
+        let (builder, tap) = self.builder.tap(self.tap);
+        let parallel = builder.parallel(workers, keys)?;
+        Ok(Workers { parallel, tap })
+    }
+}
+
+/// Workers with one tap, whose states each run gives back.
+pub struct Workers<C> {
+    parallel: Parallel,
+    tap: TapHandle<C>,
+}
+
+/// What came of a run of [`Workers`].
+pub struct Run<C, E> {
+    /// The tap's state in each worker.
+    pub states: Vec<C>,
+    pub error: Option<E>,
+}
+
+impl<C: 'static> Workers<C> {
+    pub fn run<K: Capture>(&self, capture: &mut K) -> Result<Run<C, K::Error>, WorkerPanicked> {
+        let error = self.parallel.run(capture)?.error;
+        let states = self.parallel.take(self.tap);
+        Ok(Run { states, error })
+    }
+
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.parallel = self.parallel.seed(seed);
+        self
+    }
+
+    pub fn fixed_offsets(mut self, on: bool) -> Self {
+        self.parallel = self.parallel.fixed_offsets(on);
+        self
+    }
+
+    pub fn distribute_only<G: Into<Graph>>(
+        mut self,
+        graphs: impl IntoIterator<Item = G>,
+    ) -> Result<Self, BuildError> {
+        self.parallel = self.parallel.distribute_only(graphs)?;
+        Ok(self)
+    }
+}
+
+impl<C> std::ops::Deref for Workers<C> {
+    type Target = Parallel;
+
+    fn deref(&self) -> &Parallel {
+        &self.parallel
+    }
 }

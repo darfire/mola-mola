@@ -56,11 +56,9 @@ pub struct CaptureStats {
 
 /// What came of [`Parallel::run`](crate::Parallel::run).
 #[derive(Debug)]
-pub struct CaptureRun<S, E> {
-    /// Each worker's state, in worker order.
-    pub states: Vec<S>,
-    /// Why the capture stopped, unless it came to its end. The states have
-    /// everything up to there.
+pub struct CaptureRun<E> {
+    /// Why the capture stopped, unless it came to its end. The states of the taps,
+    /// which [`Parallel::take`](crate::Parallel::take) gives, have everything up to there.
     pub error: Option<E>,
 }
 
@@ -71,8 +69,8 @@ pub struct CaptureRun<S, E> {
 ///
 /// ```
 /// # use mola_core::*;
-/// # fn example(parallel: Parallel<u64>, packets: Vec<Packet<'_>>) -> Result<(), WorkerPanicked> {
-/// let run = parallel.run(&mut MemoryCapture::new(packets), |_worker| 0)?;
+/// # fn example(parallel: Parallel, packets: Vec<Packet<'_>>) -> Result<(), WorkerPanicked> {
+/// let run = parallel.run(&mut MemoryCapture::new(packets))?;
 /// # Ok(())
 /// # }
 /// ```

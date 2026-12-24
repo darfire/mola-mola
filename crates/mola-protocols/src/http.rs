@@ -55,10 +55,10 @@ pub const UNCLEAR_LENGTH: EventId = EventId::new(HTTP, "unclear_length");
 /// such as for TLS, do not see anything of tunnels otherwise.
 ///
 /// ```
-/// use mola_core::{Guess, Mola};
-/// use mola_protocols::{http, registry, tls};
+/// use mola_core::{Guess, Tap};
+/// use mola_protocols::{http, tls};
 ///
-/// Mola::new(registry())
+/// Tap::new(Vec::new())
 ///     .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
 ///     .on(tls::CLIENT_HELLO, |names: &mut Vec<String>, hello| {
 ///         names.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
@@ -141,12 +141,12 @@ const VERSIONS: &[Version] = &[
 /// them; another event alone.
 ///
 /// ```
-/// use mola_core::Mola;
-/// use mola_protocols::{http, registry};
+/// use mola_core::Tap;
+/// use mola_protocols::http;
 ///
-/// let mut builder = Mola::new(registry());
+/// let mut methods = Tap::new(Vec::new());
 /// for request in http::every_version(http::REQUEST) {
-///     builder = builder.on(request, |methods: &mut Vec<String>, request| {
+///     methods = methods.on(request, |methods: &mut Vec<String>, request| {
 ///         methods.extend(http::value(request, http::METHOD).map(|m| m.to_string()));
 ///     });
 /// }
@@ -177,10 +177,10 @@ fn same_field(message: &Layer<'_>, field: FieldId) -> FieldId {
 /// version of HTTP. Upper and lower case mean the same.
 ///
 /// ```
-/// use mola_core::Mola;
-/// use mola_protocols::{http, registry};
+/// use mola_core::Tap;
+/// use mola_protocols::http;
 ///
-/// Mola::new(registry()).on(http::REQUEST, |hosts: &mut Vec<String>, request| {
+/// Tap::new(Vec::new()).on(http::REQUEST, |hosts: &mut Vec<String>, request| {
 ///     if let Some(host) = http::header(request, "host") {
 ///         hosts.push(host.to_string());
 ///     }

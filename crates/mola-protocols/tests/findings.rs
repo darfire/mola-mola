@@ -1,6 +1,6 @@
 //! Events about what is unusual in a TCP connection.
 
-use common::distribution_keys;
+use common::{Pair, distribution_keys, pair};
 use mola_core::*;
 use mola_protocols::{registry, tcp};
 
@@ -53,8 +53,8 @@ fn at<T>(notice: &Notice<'_, T>, direction: Direction) -> String {
     format!("{} {sender}", notice.packet)
 }
 
-fn everything() -> Builder<Log> {
-    Mola::new(registry())
+fn everything() -> Pair<Log> {
+    pair(registry(), Default::default())
         .on(tcp::STREAM_RETRANSMISSION, |log: &mut Log, e| {
             log.push(format!(
                 "{}: {} again at {}",
@@ -103,7 +103,7 @@ fn conversation() -> Vec<Vec<u8>> {
 
 #[test]
 fn each_finding_is_an_event() {
-    let mut mola = everything().build(Log::new()).unwrap();
+    let mut mola = everything().build().unwrap();
     let datas = conversation();
     packets(&datas).iter().for_each(|p| mola.process(p));
     let stats = mola.connection_stats();
@@ -124,12 +124,12 @@ fn each_finding_is_an_event() {
 #[test]
 fn one_finding_alone_is_enough_to_follow_streams() {
     let datas = conversation();
-    let count = |mola: Builder<usize>| {
-        let mut mola = mola.build(0).unwrap();
+    let count = |mola: Pair<usize>| {
+        let mut mola = mola.build().unwrap();
         packets(&datas).iter().for_each(|p| mola.process(p));
         (mola.connection_stats().started, mola.finish())
     };
-    let mola = || Mola::new(registry());
+    let mola = || pair(registry(), Default::default());
     assert_eq!(
         count(mola().on(tcp::STREAM_RETRANSMISSION, |n, _| *n += 1)),
         (1, 2)
@@ -155,14 +155,14 @@ fn findings_can_skip_the_connection_and_workers_agree() {
                 connection.skip();
             }
         })
-        .build(Log::new())
+        .build()
         .unwrap();
     packets(&datas).iter().for_each(|p| mola.process(p));
     assert_eq!(mola.finish(), ["4 10.0.0.1:40000: 5 again at 0"]);
 
     let workers = everything().parallel(3, distribution_keys()).unwrap();
     let logs = workers
-        .run(&mut MemoryCapture::new(packets(&datas)), |_| Log::new())
+        .run(&mut MemoryCapture::new(packets(&datas)))
         .unwrap()
         .states;
     assert_eq!(logs.concat().len(), 6);

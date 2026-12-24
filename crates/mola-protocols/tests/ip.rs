@@ -1,6 +1,7 @@
 //! IPv4, IPv6 and extension headers, through `Mola`.
 
 mod common;
+use common::one;
 
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -130,12 +131,13 @@ fn fragments_are_left_until_whole() {
 fn a_packet_alone_shows_what_its_first_fragment_starts_with() {
     let count = |fragment| {
         let data = v4(4, fragment, &[], &v4(UNUSED, 0, &[], b"part"));
-        let mut mola = Mola::new(mola_protocols::registry())
-            .on(PACKET, |count, packet| {
+        let mut mola = one(
+            Mola::new(mola_protocols::registry()),
+            Tap::new(0).on(PACKET, |count, packet| {
                 *count = packet.packet_layers().count()
-            })
-            .build(0)
-            .unwrap();
+            }),
+        )
+        .unwrap();
         mola.process(&Packet {
             number: 1,
             timestamp: None,

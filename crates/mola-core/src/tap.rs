@@ -11,58 +11,121 @@ use crate::{EventType, Graph};
 /// A tap's filter, and its graph.
 pub(crate) type Graphs = (Option<Vec<Graph>>, Option<Graph>);
 
-/// The most taps in one engine, the application's own state included.
-pub const MAX_TAPS: usize = 64;
+/// The most taps in one engine.
+pub const MAX_TAPS: usize = 63;
 
-/// One analysis among several that share an engine: its own state, and callbacks
-/// that work with it. Packets are analyzed once for all of them.
+/// One analysis of the packets: its own state, and callbacks that work with it. An
+/// engine runs any number of them, and analyzes packets once for all.
 ///
 /// ```
 /// # use mola_core::*;
 /// # fn example(registry: Registry, packets: &[Packet<'_>]) -> Result<(), BuildError> {
 /// let sizes = Tap::new(0usize).on(PACKET, |bytes, event| *bytes += event.packet.data.len());
-/// let (builder, bytes) = Mola::new(registry)
-///     .on(PACKET, |count: &mut u64, _| *count += 1)
-///     .tap(sizes);
-/// let mut mola = builder.build(0)?;
+/// let count = Tap::new(0u64).on(PACKET, |count, _| *count += 1);
+/// let (builder, bytes) = Mola::new(registry).tap(sizes);
+/// let (builder, packets_seen) = builder.tap(count);
+/// let mut mola = builder.build()?;
 /// for packet in packets {
 ///     mola.process(packet);
 /// }
-/// println!("{} bytes", mola.take(bytes));
-/// println!("{} packets", mola.finish());
+/// let mut finished = mola.finish();
+/// println!("{} bytes", finished.take(bytes));
+/// println!("{} packets", finished.take(packets_seen));
 /// # Ok(())
 /// # }
 /// ```
 ///
-/// Callbacks of all taps run in the order they were registered in, those of
-/// [`Builder::on`](crate::Builder::on) included. A callback that
+/// Callbacks of all taps run in the order they were registered in. A callback that
 /// [skips](crate::Connection::skip) a connection skips it for its own tap only.
-/// In a [parallel](crate::Parallel) run, each worker has its own copy of each tap's
-/// state, and [`Parallel::take`](crate::Parallel::take) gives them all back.
+/// In a [parallel](crate::Parallel) run, each worker makes its own state, so taps
+/// there are made with [`per_worker`](Self::per_worker), and
+/// [`Parallel::take`](crate::Parallel::take) gives the states back.
 ///
 /// The `taps` example of `mola-cli` runs two on one capture.
-pub struct Tap<C> {
-    state: C,
+pub struct Tap<C, K = OneThread> {
+    state: Start<C>,
+    kind: PhantomData<K>,
     filter: Option<Vec<Graph>>,
     graph: Option<Graph>,
     callbacks: Callbacks<()>,
 }
 
-impl<C: Clone + Send + 'static> Tap<C> {
-    /// A tap with this state. Each worker of a [parallel](crate::Parallel) run
-    /// gets a copy.
+/// What a tap starts with.
+enum Start<C> {
+    State(C),
+    PerWorker(Box<dyn Fn(usize) -> C + Send + Sync>),
+}
+
+/// A tap with a single state, which keeps its engine on [one thread](crate::Builder).
+#[derive(Debug)]
+pub struct OneThread;
+
+/// A tap that makes a state for each worker, which can be in a
+/// [parallel](crate::Builder::parallel) engine.
+#[derive(Debug)]
+pub struct PerWorker;
+
+/// What a kind of tap makes of the builder it is added to.
+pub trait Threads: sealed::Sealed {
+    /// The builder's kind after the tap, from its kind `T` before.
+    type With<T>;
+}
+
+impl Threads for OneThread {
+    type With<T> = OneThread;
+}
+
+impl Threads for PerWorker {
+    type With<T> = T;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::OneThread {}
+    impl Sealed for super::PerWorker {}
+}
+
+impl<C: Send + 'static> Tap<C> {
+    /// A tap with this state, for an engine on one thread. Workers need
+    /// [`per_worker`](Tap::per_worker).
     pub fn new(state: C) -> Self {
+        Self::starting(Start::State(state))
+    }
+}
+
+impl<C: Send + 'static> Tap<C, PerWorker> {
+    /// A tap whose state `make` makes, for each worker of a
+    /// [parallel](crate::Parallel) run, given its number, and for each run. An engine on
+    /// one thread makes it once, as worker 0.
+    ///
+    /// ```
+    /// # use mola_core::*;
+    /// let counts = Tap::per_worker(|_worker| 0u64).on(PACKET, |count, _| *count += 1);
+    /// ```
+    pub fn per_worker(make: impl Fn(usize) -> C + Send + Sync + 'static) -> Self {
+        Self::starting(Start::PerWorker(Box::new(make)))
+    }
+}
+
+impl<C: Send + 'static, K> Tap<C, K> {
+    fn starting(state: Start<C>) -> Self {
         Self {
             state,
+            kind: PhantomData,
             filter: None,
             graph: None,
             callbacks: Callbacks::default(),
         }
     }
 
-    /// Gives this tap only packets that match one of these graphs, as
-    /// [`Builder::filter`](crate::Builder::filter) does for the application's own
-    /// callbacks. Other taps are not affected. Replaces any earlier filter.
+    /// Gives this tap only packets that match one of these graphs. The others cause it
+    /// no events. Other taps are not affected. Replaces any earlier filter.
+    ///
+    /// A packet is out as soon as no graph can match its layers so far, and in as soon
+    /// as one has matched, unless it [ends](crate::NodeMut::end) there. Fragments that
+    /// cannot be judged alone are judged once their payload is whole, as part of the
+    /// packet that completed it. A packet that no tap wants never becomes part of a
+    /// connection or stream.
     pub fn filter<G: Into<Graph>>(mut self, graphs: impl IntoIterator<Item = G>) -> Self {
         self.filter = Some(graphs.into_iter().map(Into::into).collect());
         self.graph = None;
@@ -83,8 +146,8 @@ impl<C: Clone + Send + 'static> Tap<C> {
         self
     }
 
-    /// Calls `callback` on each `event`, with this tap's state. As
-    /// [`Builder::on`](crate::Builder::on) does otherwise.
+    /// Calls `callback` on each `event`, with this tap's state. Any number can be
+    /// registered, also for the same event, which then calls them in this order.
     pub fn on<E: EventType>(
         mut self,
         event: E,
@@ -96,15 +159,18 @@ impl<C: Clone + Send + 'static> Tap<C> {
 
     /// Its parts, as the builder keeps them.
     pub(crate) fn into_parts(self) -> (Source, Graphs, Callbacks<()>) {
-        let source = Source {
-            state: Mutex::new(Box::new(self.state)),
-            copy: copy::<C>,
+        let source = match self.state {
+            Start::State(state) => Source::State(Mutex::new(Some(Box::new(state)))),
+            Start::PerWorker(make) => Source::PerWorker(Box::new(move |worker| {
+                let state: Box<dyn Any + Send> = Box::new(make(worker));
+                state
+            })),
         };
         (source, (self.filter, self.graph), self.callbacks)
     }
 }
 
-impl<C> fmt::Debug for Tap<C> {
+impl<C, K> fmt::Debug for Tap<C, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tap").finish_non_exhaustive()
     }
@@ -140,28 +206,31 @@ impl<C> fmt::Debug for TapHandle<C> {
     }
 }
 
-/// The state that a tap starts with, in each worker.
-pub(crate) struct Source {
-    state: Mutex<Box<dyn Any + Send>>,
-    copy: fn(&(dyn Any + Send)) -> Box<dyn Any + Send>,
+/// What a tap starts with, as the engine keeps it.
+pub(crate) enum Source {
+    /// One state, for an engine on one thread.
+    State(Mutex<Option<Box<dyn Any + Send>>>),
+    /// A state for each worker.
+    PerWorker(Box<dyn Fn(usize) -> Box<dyn Any + Send> + Send + Sync>),
 }
 
 impl Source {
-    /// The state itself, for a single engine.
+    /// The state, for an engine on one thread.
     pub fn into_state(self) -> Box<dyn Any + Send> {
-        self.state
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner)
+        match self {
+            Self::State(state) => {
+                let state = state.into_inner().unwrap_or_else(PoisonError::into_inner);
+                state.expect("a state is taken once")
+            }
+            Self::PerWorker(make) => make(0),
+        }
     }
 
-    /// A copy, for a worker.
-    pub fn copy(&self) -> Box<dyn Any + Send> {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        (self.copy)(&**state)
+    /// A state for a worker. Only engines that can have workers ask.
+    pub fn for_worker(&self, worker: usize) -> Box<dyn Any + Send> {
+        match self {
+            Self::State(_) => unreachable!("a tap with one state keeps its engine on one thread"),
+            Self::PerWorker(make) => make(worker),
+        }
     }
-}
-
-fn copy<C: Clone + Send + 'static>(state: &(dyn Any + Send)) -> Box<dyn Any + Send> {
-    let state = state.downcast_ref::<C>().expect("a source keeps its type");
-    Box::new(state.clone())
 }

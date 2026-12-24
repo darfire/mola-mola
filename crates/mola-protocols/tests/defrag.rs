@@ -3,6 +3,7 @@
 #![allow(unsafe_code)] // Counting allocations takes a custom allocator.
 
 mod common;
+use common::{One, one};
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -90,13 +91,13 @@ fn pieces<'a>(
         .map(move |(start, end)| (start, end < payload.len(), &payload[start..end]))
 }
 
-fn engine() -> Mola<Vec<Event>> {
+fn engine() -> One<Vec<Event>> {
     let builder = keep_layers(mola_protocols::registry());
-    builder.build(Vec::new()).unwrap()
+    builder.build().unwrap()
 }
 
 /// Analyzes packets in turn, one second apart, and returns all events.
-fn run(engine: &mut Mola<Vec<Event>>, link_type: LinkType, packets: &[Vec<u8>]) -> Vec<Event> {
+fn run(engine: &mut One<Vec<Event>>, link_type: LinkType, packets: &[Vec<u8>]) -> Vec<Event> {
     for (i, data) in packets.iter().enumerate() {
         let packet = Packet {
             number: i as u64 + 1,
@@ -336,7 +337,7 @@ fn limits_are_settings() {
     let a = v4_fragments(7, &datagram(), &[16]);
     let b = v4_fragments(8, &datagram(), &[16]);
     let builder = keep_layers(mola_protocols::registry()).fragment_limits(limits);
-    let mut engine = builder.build(Vec::new()).unwrap();
+    let mut engine = builder.build().unwrap();
     let events = run(&mut engine, LinkType::IPV4, &[a[0].clone(), b[0].clone()]);
     assert_eq!(discards(&events), [DiscardReason::Evicted]);
     let stats = engine.fragment_stats();
@@ -347,7 +348,7 @@ fn limits_are_settings() {
 fn stopping_below_the_payload_skips_reassembly() {
     let fragments = v4_fragments(7, &datagram(), &[16]);
     let builder = keep_layers(mola_protocols::registry()).stop_after([ipv4::IPV4]);
-    let mut engine = builder.build(Vec::new()).unwrap();
+    let mut engine = builder.build().unwrap();
     let events = run(&mut engine, LinkType::IPV4, &fragments);
     assert_eq!(events.len(), 2, "a layer each, and nothing left over");
     assert_eq!(engine.fragment_stats(), ReassemblyStats::default());
@@ -370,16 +371,17 @@ fn fragments_cut_short_by_the_capture_are_left_apart() {
 
 #[test]
 fn reassembly_allocates_nothing_once_warmed_up() {
-    let mut mola = Mola::new(mola_protocols::registry())
-        .on(udp::LAYER, |count, _| *count += 1)
-        .build(0)
-        .unwrap();
+    let mut mola = one(
+        Mola::new(mola_protocols::registry()),
+        Tap::new(0).on(udp::LAYER, |count, _| *count += 1),
+    )
+    .unwrap();
     let mut sets = Vec::new();
     for id in 0..50u16 {
         sets.push(v4_fragments(id, &datagram(), &[16, 32]));
         sets.push(v6_fragments(u32::from(id), &datagram(), &[24]));
     }
-    let round = |mola: &mut Mola<i32>| {
+    let round = |mola: &mut One<i32>| {
         let before = ALLOCATIONS.get();
         for set in &sets {
             let link_type = if set[0][0] >> 4 == 4 {

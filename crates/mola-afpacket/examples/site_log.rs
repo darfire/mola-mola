@@ -42,7 +42,7 @@ mod linux {
     use mola_afpacket::{AfPacket, Settings};
     use mola_core::{
         BuildError, CONNECTION_END, Capture, CaptureStats, Captured, Connection, ConnectionId,
-        Direction, Mola, Notice, Origin, Parallel, ProtocolEvent, Timestamp, Value,
+        Direction, Mola, Notice, Origin, Parallel, ProtocolEvent, Tap, Timestamp, Value,
     };
     use mola_protocols::keys::KeyLog;
     use mola_protocols::x509::{Certificate, Name};
@@ -80,7 +80,7 @@ mod linux {
         let most = settings.memory / settings.block_size / 2;
         let mut capture = Delayed::new(capture, WAIT, most);
         eprintln!("watching; stop with Ctrl-C");
-        let run = logger(keys)?.run(&mut capture, |_| Log::default())?;
+        let run = logger(keys)?.run(&mut capture)?;
         run.error.map_or(Ok(()), |error| Err(error.into()))
     }
 
@@ -161,12 +161,12 @@ mod linux {
     /// Websites to remember the authority of.
     const MAX_SITES: usize = 100_000;
 
-    fn logger(keys: KeyLog) -> Result<Parallel<Log>, BuildError> {
+    fn logger(keys: KeyLog) -> Result<Parallel, BuildError> {
         let mut registry = registry();
         let keys = Arc::new(keys);
         registry.register_stream(tls::Tls::with_keys(Arc::clone(&keys)));
         registry.register_stream(quic::Quic::with_keys(keys));
-        Mola::new(registry)
+        let log = Tap::per_worker(|_| Log::default())
             .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
                 if let Some(id) = hello.connection_id() {
                     let name = hello.value(tls::SERVER_NAME);
@@ -203,9 +203,11 @@ mod linux {
                         connection.skip();
                     }
                 }
-            })
-            // With more workers, each would only know the authorities that it saw itself.
-            .parallel(1, distribution_keys())
+            });
+        // Each line is shown as it comes, so nothing is taken back at the end.
+        let (builder, _) = Mola::new(registry).tap(log);
+        // With more workers, each would only know the authorities that it saw itself.
+        builder.parallel(1, distribution_keys())
     }
 
     fn certificate(log: &mut Log, event: &mut Notice<'_, ProtocolEvent<'_>>) {

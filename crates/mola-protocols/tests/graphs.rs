@@ -2,6 +2,9 @@
 //! nodes took.
 
 use mola_core::*;
+
+mod common;
+use common::{Pair, one, pair};
 use mola_protocols::{dns, ethernet, http, http2, ipv4, registry, tcp, udp, vlan, vxlan};
 
 const A: [u8; 4] = [10, 0, 0, 1];
@@ -68,7 +71,7 @@ fn dns_query() -> Vec<u8> {
     ipv4(17, (A, B), &udp((5000, 53), &query()))
 }
 
-fn run<S>(builder: Builder<S>, state: S, datas: &[Vec<u8>]) -> S {
+fn run<S: Clone + Send + 'static>(builder: Pair<S>, datas: &[Vec<u8>]) -> S {
     let packets = datas.iter().enumerate().map(|(i, data)| Packet {
         number: i as u64 + 1,
         timestamp: Some(Timestamp::from_nanos(i as i64 * 1_000_000)),
@@ -78,7 +81,7 @@ fn run<S>(builder: Builder<S>, state: S, datas: &[Vec<u8>]) -> S {
         checksums: Checksums::Unknown,
         data,
     });
-    let mut mola = builder.build(state).unwrap();
+    let mut mola = builder.build().unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets));
     mola.finish()
 }
@@ -107,10 +110,9 @@ fn tunnel(g: &GraphBuilder<Log>, outer: &'static str, inner: &'static str) {
 
 #[test]
 fn a_node_gets_only_the_layers_it_took() {
-    let builder = Mola::new(registry()).graph(|g| tunnel(g, "outer", "inner"));
+    let builder = pair(registry(), Default::default()).graph(|g| tunnel(g, "outer", "inner"));
     let log = run(
         builder,
-        Log::new(),
         &[in_vxlan(&dns_query()), frame(None, &dns_query())],
     );
     assert_eq!(
@@ -122,10 +124,11 @@ fn a_node_gets_only_the_layers_it_took() {
 #[test]
 fn a_tap_has_a_graph_of_its_own() {
     let tap = Tap::new(Log::new()).graph(|g| tunnel(g, "outer", "inner"));
-    let builder = Mola::new(registry()).on(ipv4::LAYER, |count: &mut usize, _| *count += 1);
+    let builder =
+        pair(registry(), Default::default()).on(ipv4::LAYER, |count: &mut usize, _| *count += 1);
     let (builder, handle) = builder.tap(tap);
     let data = in_vxlan(&dns_query());
-    let mut mola = builder.build(0).unwrap();
+    let mut mola = builder.build().unwrap();
     mola.process(&Packet {
         number: 1,
         timestamp: Some(Timestamp::from_nanos(0)),
@@ -141,7 +144,7 @@ fn a_tap_has_a_graph_of_its_own() {
 
 #[test]
 fn a_node_tests_its_layer() {
-    let builder = Mola::new(registry()).graph(|g| {
+    let builder = pair(registry(), Default::default()).graph(|g| {
         g.start(ethernet::ETHERNET)
             .then(vlan::VLAN)
             .with(vlan::ID, 20u64)
@@ -154,13 +157,13 @@ fn a_node_tests_its_layer() {
         frame(Some(20), &dns_query()),
         frame(None, &dns_query()),
     ];
-    assert_eq!(run(builder, 0, &datas), 1);
+    assert_eq!(run(builder, &datas), 1);
 }
 
 #[test]
 fn events_of_the_engine_on_the_graph() {
     // UDP only outside tunnels: VXLAN ends the graph.
-    let builder = Mola::new(registry()).graph(|g| {
+    let builder = pair(registry(), Default::default()).graph(|g| {
         let udp = g.start(ethernet::ETHERNET).then(ipv4::IPV4).then(udp::UDP);
         udp.branch().then(vxlan::VXLAN);
         udp.branch().then(dns::DNS);
@@ -170,12 +173,12 @@ fn events_of_the_engine_on_the_graph() {
     });
     let datas = [in_vxlan(&dns_query()), frame(None, &dns_query())];
     // The outer UDP of the tunnel and the plain one; not the UDP inside the tunnel.
-    assert_eq!(run(builder, 0, &datas), 202);
+    assert_eq!(run(builder, &datas), 202);
 }
 
 #[test]
 fn connection_events_on_the_node_that_took_the_connection() {
-    let builder = Mola::new(registry()).graph(|g| {
+    let builder = pair(registry(), Default::default()).graph(|g| {
         let start = |what: &'static str| {
             move |log: &mut Log, start: &mut Notice<'_, ConnectionStart>| {
                 log.push(format!("{what} {}", start.stack().len()));
@@ -199,7 +202,7 @@ fn connection_events_on_the_node_that_took_the_connection() {
                     .on(CONNECTION_END, end("inner"))
             });
     });
-    let mut log = run(builder, Log::new(), &[in_vxlan(&dns_query())]);
+    let mut log = run(builder, &[in_vxlan(&dns_query())]);
     log[2..].sort();
     // Three layers outside, seven with those inside.
     assert_eq!(log, ["outer 3", "inner 7", "inner end", "outer end"]);
@@ -208,7 +211,7 @@ fn connection_events_on_the_node_that_took_the_connection() {
 #[test]
 fn stream_events_on_the_node_that_took_the_stream() {
     let segment = |seq, flags, data: &[u8]| ipv4(6, (A, B), &tcp((5000, 80), seq, flags, data));
-    let builder = Mola::new(registry()).graph(|g| {
+    let builder = pair(registry(), Default::default()).graph(|g| {
         let data = |what: &'static str| {
             move |log: &mut Log, data: &mut Notice<'_, StreamData<'_>>| {
                 log.push(format!("{what} {}", String::from_utf8_lossy(&data.bytes)));
@@ -230,14 +233,16 @@ fn stream_events_on_the_node_that_took_the_stream() {
         in_vxlan(&segment(1, 0x18, b"in")),
         frame(None, &segment(1, 0x18, b"out")),
     ];
-    let mut log = run(builder, Log::new(), &datas);
+    let mut log = run(builder, &datas);
     log.sort();
     assert_eq!(log, ["inner in", "outer out"]);
 }
 
 #[test]
 fn each_version_of_http_has_its_own_requests() {
-    let build = |graph: fn(&GraphBuilder<usize>)| Mola::new(registry()).graph(graph).build(0).err();
+    let build = |graph: fn(&GraphBuilder<usize>)| {
+        one(Mola::new(registry()), Tap::new(0).graph(graph)).err()
+    };
     let own = build(|g| {
         g.start(ethernet::ETHERNET)
             .then(ipv4::IPV4)
@@ -256,20 +261,22 @@ fn each_version_of_http_has_its_own_requests() {
 
 #[test]
 fn events_must_be_of_their_nodes() {
-    let built = Mola::new(registry())
-        .graph(|g| {
+    let built = one(
+        Mola::new(registry()),
+        Tap::new(0).graph(|g| {
             g.start(ethernet::ETHERNET)
                 .then_with(ipv4::IPV4, |n| n.on(udp::LAYER, |_: &mut usize, _| {}));
-        })
-        .build(0);
+        }),
+    );
     assert_eq!(built.err(), Some(BuildError::NotAtNode(ipv4::IPV4)));
-    let built = Mola::new(registry())
-        .graph(|g| {
+    let built = one(
+        Mola::new(registry()),
+        Tap::new(0).graph(|g| {
             g.start_with(ethernet::ETHERNET, |n| {
                 n.on(CONNECTION_START, |_: &mut usize, _| {})
             });
-        })
-        .build(0);
+        }),
+    );
     assert_eq!(built.err(), Some(BuildError::NotAtNode(ethernet::ETHERNET)));
 }
 
@@ -284,7 +291,7 @@ fn ip_udp<'g>(at: impl Into<Ends<'g, Log>>, label: &'static str) -> Node<'g, Log
 
 #[test]
 fn subgraphs_go_on_from_anywhere() {
-    let builder = Mola::new(registry()).graph(|g| {
+    let builder = pair(registry(), Default::default()).graph(|g| {
         let outer = g.start(ethernet::ETHERNET).sub(|n| ip_udp(n, "outer"));
         outer
             .branch()
@@ -295,23 +302,21 @@ fn subgraphs_go_on_from_anywhere() {
     });
     let log = run(
         builder,
-        Log::new(),
         &[in_vxlan(&dns_query()), frame(None, &dns_query())],
     );
     assert_eq!(log, ["outer", "inner", "outer"]);
     // From the start: IPv4 without Ethernet never comes on Ethernet links.
-    let builder = Mola::new(registry()).graph(|g| {
+    let builder = pair(registry(), Default::default()).graph(|g| {
         g.sub(|start| ip_udp(start, "bare"));
     });
-    assert_eq!(
-        run(builder, Log::new(), &[frame(None, &dns_query())]),
-        Log::new()
-    );
+    assert_eq!(run(builder, &[frame(None, &dns_query())]), Log::new());
 }
 
 #[test]
 fn alternatives_that_never_win_are_refused() {
-    let build = |graph: fn(&GraphBuilder<usize>)| Mola::new(registry()).graph(graph).build(0).err();
+    let build = |graph: fn(&GraphBuilder<usize>)| {
+        one(Mola::new(registry()), Tap::new(0).graph(graph)).err()
+    };
     // The optional VLAN takes every VLAN, so one alone never reaches IPv4.
     let hidden = build(|g| {
         g.start(ethernet::ETHERNET)
@@ -350,7 +355,7 @@ fn alternatives_that_never_win_are_refused() {
 #[test]
 #[should_panic(expected = "not both")]
 fn a_node_goes_on_one_way() {
-    let _ = Mola::<usize>::new(registry()).graph(|g| {
+    let _ = pair::<usize>(registry(), Default::default()).graph(|g| {
         let ip = g.start(ipv4::IPV4);
         ip.then(udp::UDP);
         ip.branch().then(tcp::TCP);

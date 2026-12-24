@@ -1,6 +1,9 @@
 //! TLS, in handmade connections.
 
 use mola_core::*;
+
+mod common;
+use common::{One, one, pair};
 use mola_protocols::{registry, tls};
 
 const SYN: u8 = 0x02;
@@ -143,14 +146,14 @@ const ALL: [EventId; 6] = [
 /// Everything but records.
 const MESSAGES: &[EventId] = ALL.split_at(1).1;
 
-fn wanting(events: &[EventId]) -> Mola<Log> {
-    let start = Mola::new(registry());
+fn wanting(events: &[EventId]) -> One<Log> {
+    let start = pair(registry(), Default::default());
     let with = events.iter().fold(start, |b, event| b.on(*event, log));
-    with.build(Log::new()).unwrap()
+    with.build().unwrap()
 }
 
 /// Feeds a conversation: who speaks, and what, in segments of at most `size`.
-fn talk(mola: &mut Mola<Log>, port: u16, talk: &[(bool, Vec<u8>)], size: usize) {
+fn talk(mola: &mut One<Log>, port: u16, talk: &[(bool, Vec<u8>)], size: usize) {
     let mut next = [1u32; 2];
     feed(mola, &segment(port, false, 0, SYN, b""));
     feed(mola, &segment(port, true, 0, SYN | ACK, b""));
@@ -163,7 +166,7 @@ fn talk(mola: &mut Mola<Log>, port: u16, talk: &[(bool, Vec<u8>)], size: usize) 
     }
 }
 
-fn feed(mola: &mut Mola<Log>, data: &[u8]) {
+fn feed(mola: &mut One<Log>, data: &[u8]) {
     mola.process(&Packet {
         number: 1,
         timestamp: None,
@@ -256,35 +259,37 @@ fn messages_spread_over_records() {
 
 #[test]
 fn fields_of_hellos() {
-    let mut mola = Mola::new(registry())
-        .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
-            assert_eq!(hello.bytes, client_hello());
-            assert_eq!(hello.value(tls::VERSION), Some(0x0303u16.into()));
-            assert_eq!(hello.value(tls::RANDOM), Some([7u8; 32][..].into()));
-            assert_eq!(hello.value(tls::SESSION_ID), Some([9u8; 32][..].into()));
-            assert_eq!(hello.value(tls::SERVER_NAME), Some("example.org".into()));
-            let all = |id| values(&hello.layer, id);
-            assert_eq!(all(tls::ALPN), ["h2".into(), "http/1.1".into()]);
-            let numbers = |id, expected: &[u16]| {
-                let expected: Vec<Value<'_>> = expected.iter().map(|n| (*n).into()).collect();
-                assert_eq!(all(id), expected, "{id}");
-            };
-            numbers(tls::CIPHER_SUITE, &[0x1301, 0xc02f]);
-            numbers(tls::EXTENSION, &[0x1a1a, 0, 10, 11, 13, 16, 43]);
-            numbers(tls::SUPPORTED_VERSION, &[0x0304, 0x0303]);
-            numbers(tls::SUPPORTED_GROUP, &[29, 23]);
-            numbers(tls::POINT_FORMAT, &[0]);
-            numbers(tls::SIGNATURE_ALGORITHM, &[0x0403, 0x0804]);
-            log.push("client".into());
-        })
-        .on(tls::SERVER_HELLO, |log, hello| {
-            assert_eq!(hello.value(tls::CIPHER_SUITE), Some(0xc02fu16.into()));
-            assert_eq!(hello.value(tls::SUPPORTED_VERSION), Some(0x0304u16.into()));
-            assert_eq!(values(&hello.layer, tls::EXTENSION), [43u16.into()]);
-            log.push("server".into());
-        })
-        .build(Log::new())
-        .unwrap();
+    let mut mola = one(
+        Mola::new(registry()),
+        Tap::new(Log::new())
+            .on(tls::CLIENT_HELLO, |log: &mut Log, hello| {
+                assert_eq!(hello.bytes, client_hello());
+                assert_eq!(hello.value(tls::VERSION), Some(0x0303u16.into()));
+                assert_eq!(hello.value(tls::RANDOM), Some([7u8; 32][..].into()));
+                assert_eq!(hello.value(tls::SESSION_ID), Some([9u8; 32][..].into()));
+                assert_eq!(hello.value(tls::SERVER_NAME), Some("example.org".into()));
+                let all = |id| values(&hello.layer, id);
+                assert_eq!(all(tls::ALPN), ["h2".into(), "http/1.1".into()]);
+                let numbers = |id, expected: &[u16]| {
+                    let expected: Vec<Value<'_>> = expected.iter().map(|n| (*n).into()).collect();
+                    assert_eq!(all(id), expected, "{id}");
+                };
+                numbers(tls::CIPHER_SUITE, &[0x1301, 0xc02f]);
+                numbers(tls::EXTENSION, &[0x1a1a, 0, 10, 11, 13, 16, 43]);
+                numbers(tls::SUPPORTED_VERSION, &[0x0304, 0x0303]);
+                numbers(tls::SUPPORTED_GROUP, &[29, 23]);
+                numbers(tls::POINT_FORMAT, &[0]);
+                numbers(tls::SIGNATURE_ALGORITHM, &[0x0403, 0x0804]);
+                log.push("client".into());
+            })
+            .on(tls::SERVER_HELLO, |log, hello| {
+                assert_eq!(hello.value(tls::CIPHER_SUITE), Some(0xc02fu16.into()));
+                assert_eq!(hello.value(tls::SUPPORTED_VERSION), Some(0x0304u16.into()));
+                assert_eq!(values(&hello.layer, tls::EXTENSION), [43u16.into()]);
+                log.push("server".into());
+            }),
+    )
+    .unwrap();
     let conversation = [
         (false, record(22, &client_hello())),
         (true, record(22, &server_hello([5; 32], true))),
@@ -434,12 +439,13 @@ fn long_messages_are_limited() {
             stream_buffer,
             ..ConnectionLimits::default()
         };
-        let mut mola = Mola::new(registry())
-            .on(tls::CERTIFICATE, log)
-            .on(tls::ALERT, log)
-            .connection_limits(limits)
-            .build(Log::new())
-            .unwrap();
+        let mut mola = one(
+            Mola::new(registry()).connection_limits(limits),
+            Tap::new(Log::new())
+                .on(tls::CERTIFICATE, log)
+                .on(tls::ALERT, log),
+        )
+        .unwrap();
         talk(&mut mola, PORT, &conversation, 1460);
         assert_eq!(mola.connection_stats().buffered_bytes, 0);
         mola.finish()
@@ -471,16 +477,16 @@ fn damaged_data_does_no_harm() {
                 }
             }
         }
-        let mut mola = Mola::new(registry());
+        let mut tap = Tap::new(Log::new());
         for event in ALL {
-            mola = mola.on(event, |log: &mut Log, event| {
+            tap = tap.on(event, |log: &mut Log, event| {
                 event.layer.visit_fields(|field| {
                     std::hint::black_box(field.value());
                 });
                 log.push(String::new());
             });
         }
-        let mut mola = mola.build(Log::new()).unwrap();
+        let mut mola = one(Mola::new(registry()), tap).unwrap();
         talk(&mut mola, PORT, &broken, 1 + next(1460));
         mola.tick(Timestamp::from_nanos(0));
         mola.finish();
@@ -489,16 +495,17 @@ fn damaged_data_does_no_harm() {
 
 #[test]
 fn a_certificate_knows_whose_it_is() {
-    let mut mola = Mola::new(registry())
-        .on(tls::CERTIFICATE, |log: &mut Log, event| {
+    let mut mola = one(
+        Mola::new(registry()),
+        Tap::new(Log::new()).on(tls::CERTIFICATE, |log: &mut Log, event| {
             let Origin::Stream { direction, .. } = event.origin else {
                 panic!("not from a stream");
             };
             let connection = event.connection().unwrap();
             log.push(connection.side(direction).to_string());
-        })
-        .build(Log::new())
-        .unwrap();
+        }),
+    )
+    .unwrap();
     talk(&mut mola, PORT, &full(), 1460);
     assert_eq!(mola.finish(), ["10.0.0.2:443", "10.0.0.1:40000"]);
 }
@@ -522,10 +529,10 @@ fn going(stream: Option<ProtocolId>) -> Tap<Log> {
 #[test]
 fn filters_go_on_into_streams() {
     use mola_protocols::http::HTTP;
-    let (builder, tls_only) = Mola::new(registry()).tap(going(Some(tls::TLS)));
+    let (builder, tls_only) = pair(registry(), Default::default()).tap(going(Some(tls::TLS)));
     let (builder, http_only) = builder.tap(going(Some(HTTP)));
     let (builder, both) = builder.tap(going(None));
-    let mut mola = builder.build(Log::new()).unwrap();
+    let mut mola = builder.build().unwrap();
     talk(
         &mut mola,
         PORT,
@@ -545,7 +552,7 @@ fn stream_nodes_go_by_protocol_alone() {
         let tcp = mola_protocols::over_ip(g, mola_protocols::tcp::TCP);
         tcp.then(tls::TLS).with(tls::VERSION, 0x0303u16);
     });
-    let built = Mola::new(registry()).filter([graph]).build(Log::new());
+    let built = one(Mola::new(registry()), Tap::new(Log::new()).filter([graph]));
     assert_eq!(built.err(), Some(BuildError::StreamField(tls::VERSION)));
 }
 
@@ -580,9 +587,10 @@ fn records_until(label: Option<&'static str>) -> Tap<Log> {
 fn stream_events_drop_at_labels() {
     // A packet layer makes a rule; TLS, which has no keys, a stream skip.
     for label in ["ip", "tcp", "tls"] {
-        let (builder, dropping) = Mola::new(registry()).tap(records_until(Some(label)));
+        let (builder, dropping) =
+            pair(registry(), Default::default()).tap(records_until(Some(label)));
         let (builder, all) = builder.tap(records_until(None));
-        let mut mola = builder.build(Log::new()).unwrap();
+        let mut mola = builder.build().unwrap();
         talk(&mut mola, PORT, &full(), 1000);
         let stats = mola.connection_stats();
         // The labels of packet layers, and their values, from the packet that carried
@@ -598,8 +606,8 @@ fn stream_events_drop_at_labels() {
 
 #[test]
 fn dropping_alone_stops_following() {
-    let (builder, dropping) = Mola::new(registry()).tap(records_until(Some("tcp")));
-    let mut mola = builder.build(Log::new()).unwrap();
+    let (builder, dropping) = pair(registry(), Default::default()).tap(records_until(Some("tcp")));
+    let mut mola = builder.build().unwrap();
     talk(&mut mola, PORT, &full(), 1000);
     assert_eq!(mola.state_of(dropping).len(), 1);
     let stats = mola.connection_stats();
@@ -617,25 +625,29 @@ fn labels_of_stream_nodes_are_found() {
             .then(tls::TLS)
             .label("tls");
     });
-    let mut mola = Mola::new(registry())
-        .filter([graph])
-        .on(tls::RECORD, |log: &mut Log, record| {
-            let stack = record.stack();
-            let found = |label| match stack.find_label(label) {
-                Some(StackLayer::Packet(layer)) => format!("packet {}", layer.protocol),
-                Some(StackLayer::Stream(layer)) => format!("stream {layer} {:?}", layer.label()),
-                None => "none".to_string(),
-            };
-            log.push(format!(
-                "{} / {} / {} / {}",
-                found("ip"),
-                found("tcp"),
-                found("tls"),
-                found("nowhere")
-            ));
-        })
-        .build(Log::new())
-        .unwrap();
+    let mut mola = one(
+        Mola::new(registry()),
+        Tap::new(Log::new())
+            .filter([graph])
+            .on(tls::RECORD, |log: &mut Log, record| {
+                let stack = record.stack();
+                let found = |label| match stack.find_label(label) {
+                    Some(StackLayer::Packet(layer)) => format!("packet {}", layer.protocol),
+                    Some(StackLayer::Stream(layer)) => {
+                        format!("stream {layer} {:?}", layer.label())
+                    }
+                    None => "none".to_string(),
+                };
+                log.push(format!(
+                    "{} / {} / {} / {}",
+                    found("ip"),
+                    found("tcp"),
+                    found("tls"),
+                    found("nowhere")
+                ));
+            }),
+    )
+    .unwrap();
     talk(&mut mola, PORT, &full(), 1000);
     let log = mola.finish();
     assert_eq!(log.len(), 10);

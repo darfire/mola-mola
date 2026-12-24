@@ -1,6 +1,9 @@
 //! WebSocket and gRPC, which have messages inside HTTP.
 
 use mola_core::*;
+
+mod common;
+use common::{Pair, pair};
 use mola_protocols::{grpc, http, http2, registry, websocket};
 
 /// Whether the server sent it, and what.
@@ -11,8 +14,8 @@ const SWITCH: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r
 
 type Log = Vec<String>;
 
-fn run(builder: Builder<Log>, parts: &[Part], size: usize) -> (Log, Stats) {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn run(builder: Pair<Log>, parts: &[Part], size: usize) -> (Log, Stats) {
+    let mut mola = builder.build().unwrap();
     let mut next = [1u32; 2];
     for (reply, data) in parts {
         for piece in data.chunks(size) {
@@ -46,7 +49,7 @@ fn run(builder: Builder<Log>, parts: &[Part], size: usize) -> (Log, Stats) {
 }
 
 /// In segments of several sizes, which must not matter.
-fn run_all(builder: fn() -> Builder<Log>, parts: &[Part]) -> Log {
+fn run_all(builder: fn() -> Pair<Log>, parts: &[Part]) -> Log {
     let (found, stats) = run(builder(), parts, 1400);
     assert_eq!(stats.errors, []);
     for size in [1, 2, 7, 100, 30_000] {
@@ -110,8 +113,8 @@ fn opened(frames: &[Part]) -> Vec<Part> {
     parts
 }
 
-fn messages() -> Builder<Log> {
-    Mola::new(registry())
+fn messages() -> Pair<Log> {
+    pair(registry(), Default::default())
         .on(http::UPGRADE, |_, upgrade| {
             assert_eq!(upgrade.bytes, UPGRADE);
             assert_eq!(upgrade.value(http::TARGET), Some("/chat".into()));
@@ -126,8 +129,8 @@ fn messages() -> Builder<Log> {
         .on(websocket::CLOSE, log)
 }
 
-fn frames() -> Builder<Log> {
-    Mola::new(registry())
+fn frames() -> Pair<Log> {
+    pair(registry(), Default::default())
         .on(http::UPGRADE, |_, upgrade| {
             upgrade.read_as(websocket::WEBSOCKET)
         })
@@ -200,7 +203,7 @@ fn long_websocket_messages() {
 }
 
 /// How much of a long message is kept depends on the segments.
-fn run_all_long(builder: fn() -> Builder<Log>, parts: &[Part]) -> Log {
+fn run_all_long(builder: fn() -> Pair<Log>, parts: &[Part]) -> Log {
     let mut all = [1400, 1000, 30_000].map(|size| {
         let (mut found, stats) = run(builder(), parts, size);
         assert_eq!(
@@ -243,7 +246,7 @@ fn what_is_not_a_websocket() {
 fn upgrades_are_for_the_application() {
     let parts = opened(&[frame(false, 0x81, b"hello")]);
     // Nobody says how to read it.
-    let builder = Mola::new(registry()).on(websocket::TEXT, log);
+    let builder = pair(registry(), Default::default()).on(websocket::TEXT, log);
     assert!(run(builder, &parts, 1400).0.is_empty());
     // The server does not agree, and later it does.
     let no = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec();
@@ -298,7 +301,7 @@ fn websocket_in_http2() {
         (true, h2(0, 0, 1, &frame(true, 0x81, b"hi").1)),
     ]);
     let builder = || {
-        Mola::new(registry())
+        pair(registry(), Default::default())
             .on(http2::STREAM_START, |_, stream| {
                 if http::header(stream, ":protocol") == Some("websocket".into()) {
                     stream.read_as(websocket::WEBSOCKET);
@@ -314,8 +317,8 @@ fn websocket_in_http2() {
     assert_eq!(run_all(builder, &parts), expected);
 }
 
-fn calls() -> Builder<Log> {
-    Mola::new(registry())
+fn calls() -> Pair<Log> {
+    pair(registry(), Default::default())
         .on(http2::STREAM_START, |_, stream| stream.read_as(grpc::GRPC))
         .on(grpc::MESSAGE, |_, message| {
             assert_eq!(message.value(grpc::METHOD), Some("/a.B/C".into()));

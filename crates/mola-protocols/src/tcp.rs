@@ -21,10 +21,10 @@ pub const LAYER: OnLayer = OnLayer::new(TCP);
 /// The next bytes that one side sent, in order.
 ///
 /// ```
-/// use mola_core::Mola;
-/// use mola_protocols::{registry, tcp};
+/// use mola_core::Tap;
+/// use mola_protocols::tcp;
 ///
-/// Mola::new(registry()).on(tcp::STREAM_DATA, |total: &mut usize, data| {
+/// Tap::new(0).on(tcp::STREAM_DATA, |total: &mut usize, data| {
 ///     *total += data.bytes.len();
 /// });
 /// ```

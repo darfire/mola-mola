@@ -1,6 +1,9 @@
 //! The application decides how to read streams, and what is in tunnels.
 
 use mola_core::*;
+
+mod common;
+use common::{Pair, pair};
 use mola_protocols::{http, registry, tls};
 
 const ACK: u8 = 0x10;
@@ -57,8 +60,8 @@ fn unrecognized(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     log.push(format!("{} unrecognized {text}", data.offset));
 }
 
-fn run(builder: Builder<Log>, port: u16, parts: &[Part<'_>], size: usize) -> (Log, Stats) {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn run(builder: Pair<Log>, port: u16, parts: &[Part<'_>], size: usize) -> (Log, Stats) {
+    let mut mola = builder.build().unwrap();
     for (number, data) in (1..).zip(&packets(port, parts, size)) {
         mola.process(&Packet {
             number,
@@ -74,8 +77,8 @@ fn run(builder: Builder<Log>, port: u16, parts: &[Part<'_>], size: usize) -> (Lo
     (mola.finish(), stats)
 }
 
-fn everything() -> Builder<Log> {
-    Mola::new(registry())
+fn everything() -> Pair<Log> {
+    pair(registry(), Default::default())
         .on(http::REQUEST, log)
         .on(http::RESPONSE, log)
         .on(http::TUNNEL, log)
@@ -83,7 +86,7 @@ fn everything() -> Builder<Log> {
         .on(STREAM_UNRECOGNIZED, unrecognized)
 }
 
-fn guessing() -> Builder<Log> {
+fn guessing() -> Pair<Log> {
     everything().on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
 }
 
@@ -117,7 +120,7 @@ fn a_guess_finds_what_is_inside() {
 fn nothing_is_read_unless_asked() {
     let parts = [Client(CONNECT), Server(YES), Client(HELLO), Server(ANSWER)];
     assert_eq!(run(everything(), 80, &parts, 1400).0, OPENED);
-    let builder = Mola::new(registry()).on(tls::RECORD, log);
+    let builder = pair(registry(), Default::default()).on(tls::RECORD, log);
     assert!(run(builder, 80, &parts, 1400).0.is_empty());
 }
 
@@ -157,7 +160,7 @@ fn a_guess_can_find_nothing() {
     let found = run(guessing(), 80, &parts, 1400).0;
     assert_eq!(found[3..], ["19 unrecognized 220 ready\r\n"], "once");
     // Known, but nobody wants to see it.
-    let builder = Mola::new(registry())
+    let builder = pair(registry(), Default::default())
         .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
         .on(STREAM_UNRECOGNIZED, unrecognized);
     let parts = [Client(CONNECT), Server(YES), Client(HELLO)];
@@ -226,7 +229,7 @@ fn connections_can_be_read_as_something_else() {
         assert_eq!(run(builder, 80, &parts, 1400).0, records);
     }
     // Without any event of a protocol.
-    let builder = Mola::new(registry())
+    let builder = pair(registry(), Default::default())
         .on(CONNECTION_START, |_, start| start.read_as(Guess))
         .on(STREAM_UNRECOGNIZED, unrecognized);
     let found = run(builder, 80, &[Client(b"what"), Server(b"ever")], 1400).0;

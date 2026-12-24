@@ -44,8 +44,8 @@ pub(crate) fn message(panic: &(dyn Any + Send)) -> String {
 
 /// Runs outside code. Notes a panic, and returns `None` then.
 ///
-/// What the code was changing may be left half done. The application's state is its
-/// own business, and whatever else is passed in must not be used again.
+/// What the code was changing may be left half done. The state of a tap is its own
+/// business, and whatever else is passed in must not be used again.
 #[inline]
 pub(crate) fn guard<T>(protocol: Option<ProtocolId>, run: impl FnOnce() -> T) -> Option<T> {
     match catch_unwind(AssertUnwindSafe(run)) {

@@ -15,7 +15,7 @@ use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 
-use mola_core::{Graph, Mola, Tap};
+use mola_core::{Graph, Mola, PerWorker, Tap};
 use mola_io::ChunkReader;
 use mola_protocols::{dns, over_ip, registry, tcp, tls, udp};
 
@@ -40,8 +40,8 @@ fn main() -> ExitCode {
 }
 
 /// Counts the names that DNS queries ask for.
-fn dns_names() -> Tap<Names> {
-    Tap::new(Names::new())
+fn dns_names() -> Tap<Names, PerWorker> {
+    Tap::per_worker(|_| Names::new())
         .filter([Graph::build(|graph| {
             over_ip(graph, udp::UDP).test(udp::port(53));
         })])
@@ -53,15 +53,15 @@ fn dns_names() -> Tap<Names> {
 }
 
 /// Counts the server names that TLS clients ask for, on any TCP port.
-fn tls_names() -> Tap<Names> {
+fn tls_names() -> Tap<Names, PerWorker> {
     // TLS is in the stream of a connection: the events of other protocols in TCP
     // connections are not for this tap.
     let tls = Graph::build(|graph| {
         over_ip(graph, tcp::TCP).then(tls::TLS);
     });
-    Tap::new(Names::new())
-        .filter([tls])
-        .on(tls::CLIENT_HELLO, |names: &mut Names, hello| {
+    Tap::per_worker(|_| Names::new()).filter([tls]).on(
+        tls::CLIENT_HELLO,
+        |names: &mut Names, hello| {
             let name = hello.value(tls::SERVER_NAME).map(|name| name.to_string());
             let name = name.map_or_else(|| "(no name)".to_owned(), |name| clean(&name));
             *names.entry(name).or_default() += 1;
@@ -69,19 +69,19 @@ fn tls_names() -> Tap<Names> {
             if let Some(connection) = hello.connection() {
                 connection.skip();
             }
-        })
+        },
+    )
 }
 
 fn list(file: &Path, workers: usize) -> Result<(), Box<dyn Error>> {
-    // The application's own callbacks would see every packet; it has none.
     let (builder, dns) = Mola::new(registry()).tap(dns_names());
     let (builder, tls) = builder.tap(tls_names());
     // Both sides of a connection go to the same worker.
     let parallel = builder.parallel(workers, distribution_keys())?;
     let mut capture = ChunkReader::open(file)?;
-    let run = parallel.run(&mut capture, |_| ())?;
+    let run = parallel.run(&mut capture)?;
 
-    // Each worker has its own copy of each tap's state.
+    // Each worker made its own state for each tap.
     show("DNS queries", parallel.take(dns));
     show("TLS client hellos", parallel.take(tls));
     match run.error {

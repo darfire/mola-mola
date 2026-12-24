@@ -1,6 +1,7 @@
 //! DHCP for IPv4 and IPv6, in handmade messages.
 
 mod common;
+use common::one;
 
 use common::*;
 use mola_core::*;
@@ -57,20 +58,20 @@ fn shown(packet: &[u8], from: &str) -> Vec<String> {
 }
 
 fn kinds(data: &[u8]) -> Vec<&'static str> {
-    let mut builder = Mola::new(registry());
+    let mut tap = Tap::new(Vec::new());
     for id in [dhcp::DISCOVER, dhcp::ACK, dhcp::INFORM] {
-        builder = builder.on(id, move |seen: &mut Vec<_>, e| {
+        tap = tap.on(id, move |seen: &mut Vec<_>, e| {
             assert_eq!(e.value(dhcp::ID), Some(0x1234u32.into()));
             seen.push(id.name());
         });
     }
     for id in [dhcpv6::SOLICIT, dhcpv6::REPLY, dhcpv6::INFORMATION_REQUEST] {
-        builder = builder.on(id, move |seen: &mut Vec<_>, e| {
+        tap = tap.on(id, move |seen: &mut Vec<_>, e| {
             assert_eq!(e.value(dhcpv6::ID), Some(0x1234u32.into()));
             seen.push(id.name());
         });
     }
-    let mut mola = builder.build(Vec::new()).unwrap();
+    let mut mola = one(Mola::new(registry()), tap).unwrap();
     mola.process(&Packet {
         number: 0,
         timestamp: None,

@@ -26,7 +26,7 @@ mod linux {
     use std::time::Duration;
 
     use mola_afpacket::AfPacket;
-    use mola_core::{FieldId, Metrics, Mola, Notice, ProtocolEvent, Until};
+    use mola_core::{FieldId, Metrics, Mola, Notice, ProtocolEvent, Tap, Until};
     use mola_protocols::{dns, registry, tls};
 
     const WORKERS: usize = 2;
@@ -64,7 +64,8 @@ mod linux {
             });
         }
         let mut capture = Until::new(capture, stop);
-        let parallel = Mola::new(registry())
+        // Nothing to keep: each name is shown as it comes.
+        let names = Tap::per_worker(|_| ())
             .on(dns::QUERY, |(), query| {
                 show(query, "dns", dns::QUESTION_NAME);
             })
@@ -74,8 +75,9 @@ mod linux {
                 if let Some(connection) = hello.connection() {
                     connection.skip();
                 }
-            })
-            .parallel(WORKERS, distribution_keys())?;
+            });
+        let (builder, _) = Mola::new(registry()).tap(names);
+        let parallel = builder.parallel(WORKERS, distribution_keys())?;
         let metrics = parallel.metrics();
         let current = metrics.clone();
         std::thread::spawn(move || {
@@ -84,7 +86,7 @@ mod linux {
                 report(&current);
             }
         });
-        let run = parallel.run(&mut capture, |_| ())?;
+        let run = parallel.run(&mut capture)?;
         report(&metrics);
         run.error.map_or(Ok(()), |error| Err(error.into()))
     }

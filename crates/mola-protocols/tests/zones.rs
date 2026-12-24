@@ -2,6 +2,9 @@
 //! layers that a graph's labels name.
 
 use mola_core::*;
+
+mod common;
+use common::{Pair, pair};
 use mola_protocols::{ethernet, ipv4, registry, udp, vlan, vxlan};
 
 const A: [u8; 4] = [10, 0, 0, 1];
@@ -79,13 +82,13 @@ fn packets(link_type: LinkType, datas: &[Vec<u8>]) -> Vec<Packet<'_>> {
 }
 
 /// How many connections these packets make.
-fn connections(builder: Builder<usize>, link_type: LinkType, datas: &[Vec<u8>]) -> usize {
+fn connections(builder: Pair<usize>, link_type: LinkType, datas: &[Vec<u8>]) -> usize {
     counted(builder, link_type, datas, |_| true)
 }
 
 /// How many connections these packets make whose stack `counts`.
 fn counted(
-    builder: Builder<usize>,
+    builder: Pair<usize>,
     link_type: LinkType,
     datas: &[Vec<u8>],
     counts: fn(&Stack<'_>) -> bool,
@@ -96,14 +99,14 @@ fn counted(
                 *count += 1;
             }
         })
-        .build(0)
+        .build()
         .unwrap();
     let Ok(()) = mola.run(&mut MemoryCapture::new(packets(link_type, datas)));
     mola.finish()
 }
 
-fn engine() -> Builder<usize> {
-    Mola::new(registry())
+fn engine() -> Pair<usize> {
+    pair(registry(), Default::default())
 }
 
 #[test]
@@ -179,6 +182,6 @@ fn zones_name_labels_of_their_graph() {
     let graph = Graph::build(|g| {
         g.start(ipv4::IPV4).then(udp::UDP);
     });
-    let built = engine().connection_zone(&graph, ["outer"]).build(0);
+    let built = engine().connection_zone(&graph, ["outer"]).build();
     assert_eq!(built.err(), Some(BuildError::NoSuchLabel("outer")));
 }

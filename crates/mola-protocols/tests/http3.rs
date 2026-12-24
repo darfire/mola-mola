@@ -5,6 +5,9 @@
 use std::collections::BTreeMap;
 
 use mola_core::*;
+
+mod common;
+use common::{Pair, pair};
 use mola_protocols::keys::KeyLog;
 use mola_protocols::{grpc, http, http3, quic, registry};
 
@@ -14,8 +17,8 @@ type Log = Vec<String>;
 
 const PORT: u16 = 443;
 
-fn run<S>(builder: Builder<S>, state: S, port: u16, parts: &[Part]) -> (S, Stats) {
-    let mut mola = builder.build(state).unwrap();
+fn run<S: Clone + Send + 'static>(builder: Pair<S>, port: u16, parts: &[Part]) -> (S, Stats) {
+    let mut mola = builder.build().unwrap();
     for (reply, data) in parts {
         let mut packet = vec![0x45, 0];
         packet.extend((28 + data.len() as u16).to_be_bytes());
@@ -116,15 +119,16 @@ mod recorded {
         keys.add(include_str!("data/http3_keys.txt"));
         let mut registry = registry();
         registry.register_stream(quic::Quic::with_keys(keys));
-        let mut builder = Mola::new(registry).on(quic::DECRYPTED, move |_: &mut All, inside| {
-            assert_eq!(inside.stack().from_connection().to_string(), "udp > quic");
-            // If the server's answer is missing, it could also be the other one.
-            let chosen = inside.value(quic::ALPN);
-            assert!(chosen == Some("h3".into()) || chosen.is_none() && how != Guess);
-            let name = inside.value(quic::SERVER_NAME).unwrap().to_string();
-            assert_eq!(name, "host13.example.org");
-            inside.read_as(how);
-        });
+        let mut builder =
+            pair(registry, Default::default()).on(quic::DECRYPTED, move |_: &mut All, inside| {
+                assert_eq!(inside.stack().from_connection().to_string(), "udp > quic");
+                // If the server's answer is missing, it could also be the other one.
+                let chosen = inside.value(quic::ALPN);
+                assert!(chosen == Some("h3".into()) || chosen.is_none() && how != Guess);
+                let name = inside.value(quic::SERVER_NAME).unwrap().to_string();
+                assert_eq!(name, "host13.example.org");
+                inside.read_as(how);
+            });
         for event in [http3::REQUEST, http3::RESPONSE, http3::END] {
             builder = builder.on(event, move |all, notice| {
                 let id = notice.stream_id().unwrap();
@@ -155,7 +159,7 @@ mod recorded {
             let key = (body.stream_id().unwrap(), from_server(body));
             all.get_mut(&key).unwrap().body += body.bytes.len();
         });
-        let (all, stats) = run(builder, All::new(), 443, parts);
+        let (all, stats) = run(builder, 443, parts);
         assert_eq!(stats.connections.buffered_bytes, 0);
         all
     }
@@ -183,7 +187,7 @@ mod recorded {
         let note = |seen: &mut Seen, id: u64, what: &str| {
             seen.entry(id).or_default().push(what.to_owned());
         };
-        let builder = Mola::new(registry)
+        let builder = pair(registry, Default::default())
             .on(quic::DECRYPTED, |_: &mut Seen, inside| {
                 inside.read_as(Guess)
             })
@@ -201,7 +205,7 @@ mod recorded {
             .on(http3::STREAM_DATA, move |seen, data| {
                 note(seen, data.stream_id().unwrap(), "data");
             });
-        let (seen, stats) = run(builder, Seen::new(), 443, &parts());
+        let (seen, stats) = run(builder, 443, &parts());
         assert_eq!(seen[&0], ["start"]);
         let answered = |lines: &Vec<String>| lines.iter().any(|line| line == "response");
         let others = said()
@@ -313,11 +317,11 @@ impl StreamDissector for Bundled {
     }
 }
 
-fn bundled() -> Builder<Log> {
+fn bundled() -> Pair<Log> {
     let mut registry = registry();
     registry.register_stream(Bundle);
     registry.bind(mola_protocols::udp::service(PORT), BUNDLE);
-    Mola::new(registry).on(OPENED, |_, opened| opened.read_as(http3::HTTP3))
+    pair(registry, Default::default()).on(OPENED, |_, opened| opened.read_as(http3::HTTP3))
 }
 
 fn name(event: EventId, notice: &Notice<'_, ProtocolEvent<'_>>) -> String {
@@ -327,7 +331,7 @@ fn name(event: EventId, notice: &Notice<'_, ProtocolEvent<'_>>) -> String {
 }
 
 /// The messages, and when streams start and end.
-fn messages() -> Builder<Log> {
+fn messages() -> Pair<Log> {
     let mut builder = bundled();
     for event in [
         http3::STREAM_START,
@@ -408,7 +412,7 @@ fn request_and_response() {
         server(0, OPEN, &frame(DATA, b" world")),
         server(0, END, &frame(HEADERS, b"\0\0\x21a\x011")),
     ];
-    let (log, stats) = run(messages(), Log::new(), PORT, &parts);
+    let (log, stats) = run(messages(), PORT, &parts);
     assert_eq!(
         log,
         [
@@ -450,7 +454,7 @@ fn headers_that_wait() {
         [&request, &table, &settings],
     ] {
         let parts = [order[0], order[1], order[2], &more].map(Clone::clone);
-        let (log, stats) = run(messages(), Log::new(), PORT, &parts);
+        let (log, stats) = run(messages(), PORT, &parts);
         assert_eq!(log, expected, "{order:?}");
         assert!(stats.errors.is_empty());
         assert_eq!(stats.connections.buffered_bytes, 0);
@@ -464,7 +468,7 @@ fn headers_that_wait() {
                     pieces.push(piece(*reply, part[0], rest, chunk));
                 }
             }
-            let (log, _) = run(messages(), Log::new(), PORT, &pieces);
+            let (log, _) = run(messages(), PORT, &pieces);
             let body = |line: &String| line.strip_prefix(">0 body ").map(str::to_owned);
             let bodies: Vec<_> = log.iter().filter_map(body).collect();
             assert_eq!(bodies.concat(), "body");
@@ -480,7 +484,7 @@ fn without_the_table() {
     let other = client(4, END, &frame(HEADERS, GET));
     let lost = client(2, LOST, b"");
     let parts = [settings(), client(2, OPEN, &[2]), waiting, lost, other];
-    let (log, stats) = run(messages(), Log::new(), PORT, &parts);
+    let (log, stats) = run(messages(), PORT, &parts);
     // What does not need it can still be read.
     let start = ">4 stream_start [:method: GET] [:path: /]";
     assert_eq!(log, [start, ">4 request GET /", ">4 end"]);
@@ -488,7 +492,7 @@ fn without_the_table() {
     // The same if it makes no sense.
     let bad = client(2, OPEN, &[2, 0]);
     let parts = [&parts[..1], &[bad], &parts[2..3], &parts[4..]].concat();
-    assert_eq!(run(messages(), Log::new(), PORT, &parts).0, log);
+    assert_eq!(run(messages(), PORT, &parts).0, log);
 }
 
 /// What was not seen to the end is not said to have ended.
@@ -510,14 +514,14 @@ fn cut_off() {
     ];
     for (last, errors) in cases {
         let parts = [&start[..], &[last, server(0, END, b"")]].concat();
-        let (log, stats) = run(messages(), Log::new(), PORT, &parts);
+        let (log, stats) = run(messages(), PORT, &parts);
         assert!(!log.iter().any(|line| line == ">0 end"), "{log:?}");
         assert!(!log.iter().any(|line| line.contains("stream_end")));
         assert_eq!(stats.errors.len(), errors, "{log:?}");
     }
     // A body needs headers.
     let parts = [client(0, END, &full)];
-    let (log, stats) = run(messages(), Log::new(), PORT, &parts);
+    let (log, stats) = run(messages(), PORT, &parts);
     assert!(log.is_empty() && stats.errors.len() == 1);
 }
 
@@ -557,7 +561,7 @@ fn frames() {
         server(7, OPEN, &frame(0x21, b"abc")),
         server(1, OPEN, &frame(DATA, b"abc")),
     ];
-    let (log, stats) = run(builder, Log::new(), PORT, &parts);
+    let (log, stats) = run(builder, PORT, &parts);
     assert_eq!(
         log,
         [
@@ -596,7 +600,7 @@ fn inside() {
                 message.stack().from_connection()
             ));
         });
-    let (log, _) = run(builder, Log::new(), PORT, &parts);
+    let (log, _) = run(builder, PORT, &parts);
     let message = "udp > bundle > http3 > http3[0] > grpc /a.B/C hello";
     assert_eq!(log, ["3 at 0", "7 at 3", message]);
 }
@@ -622,7 +626,7 @@ fn memory() {
     parts.push(table());
     for (memory, most) in [(16 << 20, 59), (64 << 10, 40)] {
         let builder = messages().connection_limits(limits(memory));
-        let (log, stats) = run(builder, Log::new(), PORT, &parts);
+        let (log, stats) = run(builder, PORT, &parts);
         let ended = log.iter().filter(|line| line.ends_with(" end")).count();
         let started = log.iter().filter(|line| line.contains(" request ")).count();
         assert_eq!(ended, started);
@@ -655,7 +659,7 @@ fn a_skipped_stream_goes_quiet() {
             let text = String::from_utf8_lossy(&data.bytes);
             log.push(format!("{} data {text}", data.stream_id().unwrap()));
         });
-    let (log, stats) = run(skipping, Log::new(), PORT, &parts);
+    let (log, stats) = run(skipping, PORT, &parts);
     assert_eq!(
         log,
         [

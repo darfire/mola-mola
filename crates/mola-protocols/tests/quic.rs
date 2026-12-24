@@ -2,6 +2,11 @@
 //! another hello, one with several streams, and handmade packets.
 
 use mola_core::*;
+
+mod common;
+#[cfg(feature = "decrypt")]
+use common::one;
+use common::{One, Pair, pair};
 use mola_protocols::{quic, registry};
 
 /// Whether the server sent it, and what.
@@ -42,7 +47,7 @@ fn packet((client, port): (u16, u16), reply: bool, data: &[u8]) -> Vec<u8> {
 }
 
 fn send<'a>(
-    mola: &mut Mola<Log>,
+    mola: &mut One<Log>,
     (client, port): (u16, u16),
     parts: impl IntoIterator<Item = &'a Part>,
 ) {
@@ -60,16 +65,16 @@ fn send<'a>(
     }
 }
 
-fn run<'a>(builder: Builder<Log>, port: u16, parts: impl IntoIterator<Item = &'a Part>) -> Log {
-    let mut mola = builder.build(Log::new()).unwrap();
+fn run<'a>(builder: Pair<Log>, port: u16, parts: impl IntoIterator<Item = &'a Part>) -> Log {
+    let mut mola = builder.build().unwrap();
     send(&mut mola, (40000, port), parts);
     assert!(mola.stats().errors.is_empty());
     mola.finish()
 }
 
 /// The type of each packet, and whose.
-fn packets() -> Builder<Log> {
-    Mola::new(registry()).on(quic::PACKET, |log: &mut Log, packet| {
+fn packets() -> Pair<Log> {
+    pair(registry(), Default::default()).on(quic::PACKET, |log: &mut Log, packet| {
         let Origin::Stream { direction, .. } = packet.origin else {
             panic!("not in a connection");
         };
@@ -98,7 +103,7 @@ fn every_packet() {
 
 #[test]
 fn identifiers() {
-    let builder = Mola::new(registry()).on(quic::PACKET, |log: &mut Log, packet| {
+    let builder = pair(registry(), Default::default()).on(quic::PACKET, |log: &mut Log, packet| {
         let mut line = String::new();
         for id in [quic::DESTINATION_ID, quic::SOURCE_ID, quic::TOKEN] {
             let value = packet.value(id).map(|value| value.to_string());
@@ -168,7 +173,7 @@ fn other_datagrams() {
     let guess = events().on(CONNECTION_START, |_, start| start.read_as(Guess));
     assert_eq!(run(guess, 5000, &parts[1..]), ["unrecognized"]);
     // Google's first versions are something else.
-    let mut mola = packets().build(Log::new()).unwrap();
+    let mut mola = packets().build().unwrap();
     let old = [&[0xc3, b'Q', b'0', b'4', b'6', 0x50][..], &[1; 60]].concat();
     send(&mut mola, (40000, 443), &[(false, old)]);
     assert_eq!(mola.stats().errors.len(), 1);
@@ -183,8 +188,8 @@ mod hellos {
 
     const NAME: &str = "host27.example.org";
 
-    fn hellos() -> Builder<Log> {
-        Mola::new(registry())
+    fn hellos() -> Pair<Log> {
+        pair(registry(), Default::default())
             .on(quic::CLIENT_HELLO, |log: &mut Log, hello| {
                 let path: Vec<_> = hello
                     .stack()
@@ -234,7 +239,7 @@ mod hellos {
     fn lost_and_damaged() {
         let parts = recorded();
         let check = |parts: &[Part]| {
-            let mut mola = hellos().build(Log::new()).unwrap();
+            let mut mola = hellos().build().unwrap();
             send(&mut mola, (40000, 443), parts);
             let log = mola.finish();
             assert!(log.len() <= 4);
@@ -268,10 +273,7 @@ mod hellos {
             stream_memory: 8 << 10,
             ..ConnectionLimits::default()
         };
-        let mut mola = hellos()
-            .connection_limits(limits)
-            .build(Log::new())
-            .unwrap();
+        let mut mola = hellos().connection_limits(limits).build().unwrap();
         for client in 0..500 {
             // Only the second half of the hello.
             send(&mut mola, (1000 + client, 443), &parts[1..2]);
@@ -303,13 +305,14 @@ mod streams {
         keys.add(include_str!("data/quic_keys.txt"));
         let mut registry = registry();
         registry.register_stream(quic::Quic::with_keys(keys));
-        let mut builder = Mola::new(registry).on(quic::STREAM_DATA, |found: &mut Found, data| {
-            let from_server = data.direction == Direction::FromResponder;
-            let key = (data.stream_id().unwrap(), from_server);
-            let all = found.0.entry(key).or_default();
-            assert_eq!(all.len() as u64, data.offset);
-            all.extend(&data.bytes[..]);
-        });
+        let mut builder =
+            pair(registry, Default::default()).on(quic::STREAM_DATA, |found: &mut Found, data| {
+                let from_server = data.direction == Direction::FromResponder;
+                let key = (data.stream_id().unwrap(), from_server);
+                let all = found.0.entry(key).or_default();
+                assert_eq!(all.len() as u64, data.offset);
+                all.extend(&data.bytes[..]);
+            });
         for event in [
             quic::STREAM_START,
             quic::STREAM_END,
@@ -328,7 +331,7 @@ mod streams {
                 found.1.push(format!("{}{parts}", event.name()));
             });
         }
-        let mut mola = builder.build(Found::default()).unwrap();
+        let mut mola = builder.build().unwrap();
         for (reply, data) in parts {
             mola.process(&Packet {
                 number: 0,
@@ -356,22 +359,24 @@ mod streams {
         let mut registry = registry();
         registry.register_stream(quic::Quic::with_keys(keys));
         type Seen = (BTreeMap<u64, usize>, Log);
-        let mut mola = Mola::new(registry)
-            .on(quic::STREAM_START, |seen: &mut Seen, start| {
-                let id = start.stream_id().unwrap();
-                seen.1.push(format!("start {id}"));
-                if id == 0 {
-                    start.stream().unwrap().skip();
-                }
-            })
-            .on(quic::STREAM_END, |seen, end| {
-                seen.1.push(format!("end {}", end.stream_id().unwrap()));
-            })
-            .on(quic::STREAM_DATA, |seen, data| {
-                *seen.0.entry(data.stream_id().unwrap()).or_default() += data.bytes.len();
-            })
-            .build(Seen::default())
-            .unwrap();
+        let mut mola = one(
+            Mola::new(registry),
+            Tap::new(Seen::default())
+                .on(quic::STREAM_START, |seen: &mut Seen, start| {
+                    let id = start.stream_id().unwrap();
+                    seen.1.push(format!("start {id}"));
+                    if id == 0 {
+                        start.stream().unwrap().skip();
+                    }
+                })
+                .on(quic::STREAM_END, |seen, end| {
+                    seen.1.push(format!("end {}", end.stream_id().unwrap()));
+                })
+                .on(quic::STREAM_DATA, |seen, data| {
+                    *seen.0.entry(data.stream_id().unwrap()).or_default() += data.bytes.len();
+                }),
+        )
+        .unwrap();
         for (reply, data) in parts() {
             mola.process(&Packet {
                 number: 0,

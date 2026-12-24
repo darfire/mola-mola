@@ -344,18 +344,19 @@ impl<'a> Record<'a> {
 /// ```
 /// # use std::collections::HashMap;
 /// # use std::net::IpAddr;
-/// # use mola_core::{Mola, Registry};
+/// # use mola_core::Tap;
 /// # use mola_protocols::dns;
 /// // The names that addresses were given for.
-/// let mola = Mola::new(mola_protocols::registry())
-///     .on(dns::RESPONSE, |names: &mut HashMap<IpAddr, String>, response| {
+/// let names = Tap::new(HashMap::new()).on(
+///     dns::RESPONSE,
+///     |names: &mut HashMap<IpAddr, String>, response| {
 ///         for record in dns::records(response.bytes) {
 ///             if let (Some(address), Some(name)) = (record.address(), record.name()) {
 ///                 names.insert(address, name);
 ///             }
 ///         }
-///     })
-///     .build(HashMap::new());
+///     },
+/// );
 /// ```
 pub fn records(message: &[u8]) -> Records<'_> {
     let mut at = Some(HEADER);

@@ -2,7 +2,7 @@
 //!
 //! ```
 //! use mola_core::bench::Benchmark;
-//! use mola_core::{Checksums, LinkType, Mola, PACKET, Packet, Registry};
+//! use mola_core::{Checksums, LinkType, Mola, PACKET, Packet, Registry, Tap};
 //!
 //! let packets = [Packet {
 //!     number: 1,
@@ -13,9 +13,9 @@
 //!     checksums: Checksums::Unknown,
 //!     data: b"abc",
 //! }];
-//! let mut mola = Mola::new(Registry::new())
-//!     .on(PACKET, |layers: &mut usize, packet| *layers += packet.packet_layers().count())
-//!     .build(0)?;
+//! let layers = Tap::new(0usize).on(PACKET, |layers, packet| *layers += packet.packet_layers().count());
+//! let (builder, _) = Mola::new(Registry::new()).tap(layers);
+//! let mut mola = builder.build()?;
 //! # let quick = std::time::Duration::from_millis(1);
 //! let report = Benchmark::new()
 //! #   .time(quick)
