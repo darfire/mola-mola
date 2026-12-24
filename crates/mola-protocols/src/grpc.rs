@@ -33,6 +33,7 @@ use mola_core::{
     Direction, DissectError, EventId, FieldId, Layer, ProtocolId, StreamContext, StreamDissector,
     StreamProtocol, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::http;
 use crate::messages::Message;
@@ -64,6 +65,19 @@ const MAX_METHOD: usize = 400;
 /// Dissects gRPC.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Grpc;
+
+impl Grpc {
+    /// A node of a graph for it.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Protocol for Grpc {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
+}
 
 impl StreamProtocol for Grpc {
     fn protocol(&self) -> ProtocolId {

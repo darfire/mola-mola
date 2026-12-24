@@ -4,6 +4,7 @@ use mola_core::{
     Carries, DissectError, FieldId, FieldList, LayerContext, Layout, Next, NextProtocol, OnLayer,
     PacketDissector, ProtocolId, Selector, Test, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::{be16, names};
 
@@ -49,6 +50,12 @@ impl Ethernet {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Ethernet {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 

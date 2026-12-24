@@ -386,6 +386,12 @@ fn a_node_goes_on_one_way() {
 #[derive(Clone)]
 struct CountingIpv4(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
+impl Protocol for CountingIpv4 {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
+    }
+}
+
 impl PacketDissector for CountingIpv4 {
     fn protocol(&self) -> ProtocolId {
         ipv4::IPV4
@@ -458,9 +464,79 @@ fn nodes_bring_their_own_dissectors() {
     assert_eq!(parsed.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
+/// DNS over a stream, that counts the streams it reads.
+struct CountingDns(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Protocol for CountingDns {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
+}
+
+impl StreamProtocol for CountingDns {
+    fn protocol(&self) -> ProtocolId {
+        dns::DNS
+    }
+    fn fields(&self) -> &'static [FieldId] {
+        StreamProtocol::fields(&dns::Dns)
+    }
+    fn events(&self) -> &'static [EventId] {
+        StreamProtocol::events(&dns::Dns)
+    }
+    fn probe(&self, data: &[u8]) -> Probe {
+        StreamProtocol::probe(&dns::Dns, data)
+    }
+    fn open(&self) -> Box<dyn StreamDissector> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        dns::Dns.open()
+    }
+    fn parse_fields(&self, event: EventId, data: &[u8], list: &mut FieldList<'_>) {
+        StreamProtocol::parse_fields(&dns::Dns, event, data, list);
+    }
+}
+
+#[test]
+fn stream_nodes_bring_their_own_protocols() {
+    use mola_protocols::{ethernet::Ethernet, ipv4::Ipv4, tcp::Tcp};
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = CountingDns(std::sync::Arc::clone(&opened));
+    let builder = pair(registry(), Default::default()).graph(move |g| {
+        g.start(Ethernet::new())
+            .then(Ipv4::new())
+            .then(Tcp::new())
+            .then_with(counting, |n| {
+                n.on(dns::QUERY, |count: &mut usize, _| *count += 1)
+            });
+    });
+    let mut message = (query().len() as u16).to_be_bytes().to_vec();
+    message.extend(query());
+    let segment =
+        |seq, flags, data: &[u8]| frame(None, &ipv4(6, (A, B), &tcp((5000, 53), seq, flags, data)));
+    let datas = [segment(0, 0x02, &[]), segment(1, 0x18, &message)];
+    assert_eq!(run(builder, &datas), 1);
+    // The node's protocol read the stream, not the registered one.
+    assert_eq!(opened.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // The same by the protocols' own types.
+    let builder = pair(registry(), Default::default()).graph(|g| {
+        g.start(Ethernet::new())
+            .then(Ipv4::new())
+            .then(Tcp::new())
+            .then_with(dns::Dns::over_stream(), |n| {
+                n.on(dns::QUERY, |count: &mut usize, _| *count += 1)
+            });
+    });
+    assert_eq!(run(builder, &datas), 1);
+}
+
 /// IPv4 that declares no fields.
 #[derive(Clone, Copy)]
 struct Bare;
+
+impl Protocol for Bare {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
+    }
+}
 
 impl PacketDissector for Bare {
     fn protocol(&self) -> ProtocolId {

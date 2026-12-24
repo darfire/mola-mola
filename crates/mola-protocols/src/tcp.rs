@@ -9,6 +9,7 @@ use mola_core::{
     OnStreamOutOfOrder, OnStreamRetransmission, PacketDissector, ProtocolId, Require, Segment,
     Selector, Signal, Test, Value, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::{be16, checksum};
 
@@ -143,6 +144,12 @@ impl Tcp {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Tcp {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 

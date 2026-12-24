@@ -36,6 +36,7 @@ use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Form, Probe, ProtocolId, StreamContext,
     StreamDissector, StreamProtocol, Value, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 #[cfg(feature = "decrypt")]
 use crate::keys::KeySource;
@@ -458,6 +459,12 @@ impl Quic {
 impl std::fmt::Debug for Quic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Quic").finish_non_exhaustive()
+    }
+}
+
+impl Protocol for Quic {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
     }
 }
 

@@ -48,6 +48,7 @@ use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Form, Layer, OnStreamData, ProtocolId,
     Rest, StreamContext, StreamDissector, StreamProtocol, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::headers::{Headers, MAX_HEADERS, header_fields, message_fields};
 use crate::qpack::{Read, Table};
@@ -140,6 +141,19 @@ fields! {
 /// Dissects HTTP/3. See the [module](self) for how to ask for it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Http3;
+
+impl Http3 {
+    /// A node of a graph for it.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Protocol for Http3 {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
+}
 
 impl StreamProtocol for Http3 {
     fn protocol(&self) -> ProtocolId {

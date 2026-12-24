@@ -29,6 +29,7 @@ use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, OnStreamData, Probe, ProtocolId, Resync,
     StreamContext, StreamDissector, StreamProtocol, Value, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::headers::{Headers, MAX_HEADERS, header_fields, message_fields};
 use crate::hpack::Decoder;
@@ -173,6 +174,19 @@ fn number(bytes: &[u8]) -> u32 {
 /// Dissects HTTP/2.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Http2;
+
+impl Http2 {
+    /// A node of a graph for it.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Protocol for Http2 {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
+}
 
 impl StreamProtocol for Http2 {
     fn protocol(&self) -> ProtocolId {

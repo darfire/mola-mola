@@ -6,6 +6,7 @@ use mola_core::{
     Carries, DissectError, FieldId, FieldList, LayerContext, Next, OnLayer, PacketDissector,
     ProtocolId, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 /// ARP.
 pub const ARP: ProtocolId = ProtocolId::new("arp");
@@ -60,6 +61,12 @@ impl Arp {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Arp {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 

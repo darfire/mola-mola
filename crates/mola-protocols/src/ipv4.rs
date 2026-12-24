@@ -5,6 +5,7 @@ use mola_core::{
     LinkType, Next, NextProtocol, OnLayer, PacketDissector, Probe, ProbeContext, Probes,
     ProtocolId, Require, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::{be16, checksum, ip, names};
 
@@ -69,6 +70,12 @@ impl Ipv4 {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Ipv4 {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 

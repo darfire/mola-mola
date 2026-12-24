@@ -17,6 +17,7 @@ use mola_core::{
     PacketDissector, ProtocolId, Resync, StreamContext, StreamDissector, StreamProtocol, Value,
     decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::{be16, names};
 
@@ -484,9 +485,30 @@ fn event_of(message: &[u8]) -> EventId {
 pub struct Dns;
 
 impl Dns {
-    /// The dissector, for a node of a graph.
+    /// The dissector, for a node of a graph: DNS in datagrams, such as UDP's.
     pub const fn new() -> Self {
         Self
+    }
+
+    /// The same for DNS in a stream, such as TCP's.
+    pub const fn over_stream() -> DnsStream {
+        DnsStream
+    }
+}
+
+impl Protocol for Dns {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
+    }
+}
+
+/// DNS in a stream, such as TCP's, for a node of a graph: see [`Dns::over_stream`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DnsStream;
+
+impl Protocol for DnsStream {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(Dns)
     }
 }
 

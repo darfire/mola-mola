@@ -8,6 +8,7 @@ use mola_core::{
     Carries, DissectError, FieldId, FieldList, FragmentKey, Keys, LayerContext, Next, OnLayer,
     PacketDissector, ProtocolId, Value, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::{be16, ip, ipv6, names};
 
@@ -130,6 +131,12 @@ fn is_away_from_home(mut options: &[u8]) -> bool {
     false
 }
 
+impl Protocol for Ipv6Options {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
+    }
+}
+
 impl PacketDissector for Ipv6Options {
     fn protocol(&self) -> ProtocolId {
         IPV6_OPTIONS
@@ -173,6 +180,12 @@ impl Ipv6Routing {
     }
 }
 
+impl Protocol for Ipv6Routing {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
+    }
+}
+
 impl PacketDissector for Ipv6Routing {
     fn protocol(&self) -> ProtocolId {
         IPV6_ROUTING
@@ -213,6 +226,12 @@ impl Ipv6Fragment {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Ipv6Fragment {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 

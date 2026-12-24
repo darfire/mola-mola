@@ -22,6 +22,7 @@ use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Probe, ProtocolId, Resync, StreamContext,
     StreamDissector, StreamProtocol, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use decrypt::Decryption;
 
@@ -219,6 +220,12 @@ impl Tls {
 impl std::fmt::Debug for Tls {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Tls").finish_non_exhaustive()
+    }
+}
+
+impl Protocol for Tls {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
     }
 }
 

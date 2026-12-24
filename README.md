@@ -118,8 +118,8 @@ the hellos need, and parses nothing else.
 ### Graphs, labels and flows
 
 A tap's graph names the layers it wants; packets that leave it cause that tap nothing.
-Each node is a dissector, such as `Tcp::new()`, or a protocol by its id, parsed by the
-registered dissector. A label names a node, so that callbacks can ask for
+Each node is a protocol, such as `Tcp::new()` for packets or `Http2::new()` for what
+streams carry, or a protocol by its id, parsed by the registered dissector. A label names a node, so that callbacks can ask for
 its layer, its values, or the key of the flow up to there:
 
 ```rust

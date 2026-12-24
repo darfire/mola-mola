@@ -6,6 +6,7 @@ use mola_core::{
     Carries, Connections, DissectError, EventId, FieldId, LayerContext, Layout, Next, NextProtocol,
     OnLayer, PacketDissector, ProtocolId, Selector, Test, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::{be16, checksum};
 
@@ -61,6 +62,12 @@ impl Udp {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Udp {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 

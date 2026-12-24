@@ -23,6 +23,7 @@ use mola_core::{
     Carries, DissectError, EventId, FieldId, FieldList, LayerContext, Next, OnLayer,
     PacketDissector, ProtocolId, Value, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::{checksum, names};
 
@@ -172,6 +173,12 @@ impl Icmp {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Icmp {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 

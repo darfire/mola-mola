@@ -347,11 +347,16 @@ impl Registry {
         })
     }
 
-    /// Parses a registered protocol with this dissector instead.
+    /// Dissects a registered protocol with this dissector instead: of packets, or of
+    /// what streams carry.
     pub(crate) fn use_dissector(
         &mut self,
-        dissector: &Arc<dyn PacketDissector>,
+        dissector: &crate::Dissector,
     ) -> Result<(), crate::BuildError> {
+        let dissector = match dissector {
+            crate::Dissector::Packet(dissector) => dissector,
+            crate::Dissector::Stream(stream) => return self.use_stream(stream),
+        };
         let protocol = dissector.protocol();
         let entry = self.packet.iter_mut().find(|e| e.protocol == protocol);
         let entry = entry.ok_or(crate::BuildError::UnknownProtocol(protocol))?;
@@ -367,6 +372,23 @@ impl Registry {
             return Err(crate::BuildError::UnlikeDissector(protocol));
         }
         entry.dissector = Arc::clone(dissector);
+        Ok(())
+    }
+
+    /// Reads what streams carry of a registered protocol with this one instead.
+    fn use_stream(&mut self, stream: &Arc<dyn StreamProtocol>) -> Result<(), crate::BuildError> {
+        let protocol = stream.protocol();
+        let registered = self.streams.iter_mut().find(|s| s.protocol() == protocol);
+        let registered = registered.ok_or(crate::BuildError::UnknownProtocol(protocol))?;
+        let alike = stream.fields() == registered.fields()
+            && stream.events() == registered.events()
+            && stream.form() == registered.form()
+            && stream.has_inner() == registered.has_inner()
+            && stream.opening_events() == registered.opening_events();
+        if !alike {
+            return Err(crate::BuildError::UnlikeDissector(protocol));
+        }
+        *registered = Arc::clone(stream);
         Ok(())
     }
 

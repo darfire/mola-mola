@@ -25,6 +25,7 @@ use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Probe, ProtocolId, StreamContext,
     StreamDissector, StreamProtocol, Value, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::names;
 use crate::sha256::sha256;
@@ -156,6 +157,13 @@ const MAX_PACKET: usize = 35_000;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Ssh;
 
+impl Ssh {
+    /// A node of a graph for it.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
 /// Where the bytes are that follow their length.
 fn string(data: &[u8], at: usize) -> Option<Range<usize>> {
     let len = data.get(at..)?.first_chunk()?;
@@ -169,6 +177,12 @@ fn key_type(key: &[u8]) -> Option<Range<usize>> {
     let range = string(key, 0)?;
     let name = &key[range.clone()];
     (name.len() >= 4 && name.iter().all(u8::is_ascii_graphic)).then_some(range)
+}
+
+impl Protocol for Ssh {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
 }
 
 impl StreamProtocol for Ssh {

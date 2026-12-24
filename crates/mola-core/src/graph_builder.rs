@@ -7,7 +7,8 @@ use std::sync::Arc;
 use crate::events::{At, Callback, Callbacks, UNPLACED};
 use crate::graph::Count;
 use crate::{
-    EngineEvent, EventType, FieldId, Graph, NodeId, PacketDissector, ProtocolId, Test, Value,
+    EngineEvent, EventType, FieldId, Graph, NodeId, PacketDissector, ProtocolId, StreamProtocol,
+    Test, Value,
 };
 
 /// What a node of a [`GraphBuilder`] is of: a protocol by its id, parsed by the
@@ -20,12 +21,72 @@ pub trait IntoNode {
     fn into_node(self) -> (ProtocolId, Option<NodeDissector>);
 }
 
+/// A protocol that can be a node of a [graph](crate::Tap::graph), configured as the node
+/// wants it, such as `Tcp::new()` or `Http2::new()`: a dissector of a packet's layers,
+/// or of what streams carry.
+///
+/// ```
+/// use mola_core::{Dissector, Protocol};
+/// # use mola_core::*;
+/// # #[derive(Default)]
+/// # struct Mine;
+/// # impl PacketDissector for Mine {
+/// #     fn protocol(&self) -> ProtocolId { ProtocolId::new("mine") }
+/// #     fn fields(&self) -> &'static [FieldId] { &[] }
+/// #     fn parse_frame(&self, _: &[u8], _: &mut LayerContext<'_, '_>) -> Result<Next, DissectError> {
+/// #         Ok(Next::Done)
+/// #     }
+/// # }
+/// impl Protocol for Mine {
+///     fn dissector(self) -> Dissector {
+///         Dissector::packet(self)
+///     }
+/// }
+/// ```
+pub trait Protocol: Sized + 'static {
+    /// What dissects it.
+    fn dissector(self) -> Dissector;
+}
+
+/// What dissects a [protocol](Protocol): a packet dissector, or a stream protocol.
+#[derive(Clone)]
+pub enum Dissector {
+    /// Of a layer of packets, such as TCP.
+    Packet(Arc<dyn PacketDissector>),
+    /// Of what streams carry, such as TLS.
+    Stream(Arc<dyn StreamProtocol>),
+}
+
+impl Dissector {
+    /// A packet dissector.
+    pub fn packet(dissector: impl PacketDissector + 'static) -> Self {
+        Self::Packet(Arc::new(dissector))
+    }
+
+    /// A stream protocol.
+    pub fn stream(protocol: impl StreamProtocol + 'static) -> Self {
+        Self::Stream(Arc::new(protocol))
+    }
+
+    /// The protocol it dissects.
+    pub fn protocol(&self) -> ProtocolId {
+        match self {
+            Self::Packet(dissector) => dissector.protocol(),
+            Self::Stream(protocol) => protocol.protocol(),
+        }
+    }
+
+    pub(crate) fn is_stream(&self) -> bool {
+        matches!(self, Self::Stream(_))
+    }
+}
+
 /// A dissector that a node brought, and its type.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct NodeDissector {
     pub(crate) kind: TypeId,
-    pub(crate) dissector: Arc<dyn PacketDissector>,
+    pub(crate) dissector: Dissector,
 }
 
 impl IntoNode for ProtocolId {
@@ -34,11 +95,11 @@ impl IntoNode for ProtocolId {
     }
 }
 
-impl<D: PacketDissector + 'static> IntoNode for D {
+impl<P: Protocol> IntoNode for P {
     fn into_node(self) -> (ProtocolId, Option<NodeDissector>) {
         let dissector = NodeDissector {
-            kind: TypeId::of::<D>(),
-            dissector: Arc::new(self),
+            kind: TypeId::of::<P>(),
+            dissector: self.dissector(),
         };
         (dissector.dissector.protocol(), Some(dissector))
     }

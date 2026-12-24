@@ -389,17 +389,21 @@ impl<T> Builder<T> {
         if self.taps.len() > crate::MAX_TAPS {
             return Err(BuildError::TooManyTaps);
         }
-        // Nodes parse with their own dissectors: one kind for each protocol, for now.
-        let mut kinds: Vec<(ProtocolId, std::any::TypeId)> = Vec::new();
+        // Nodes parse with their own dissectors: one kind for each protocol, of packets
+        // and of streams, for now.
+        let mut kinds: Vec<(ProtocolId, bool, std::any::TypeId)> = Vec::new();
         for node in &self.dissectors {
-            let protocol = node.dissector.protocol();
-            match kinds.iter().find(|(p, _)| *p == protocol) {
-                Some((_, kind)) if *kind != node.kind => {
+            let (protocol, stream) = (node.dissector.protocol(), node.dissector.is_stream());
+            match kinds
+                .iter()
+                .find(|(p, s, _)| (*p, *s) == (protocol, stream))
+            {
+                Some((.., kind)) if *kind != node.kind => {
                     return Err(BuildError::TwoDissectors(protocol));
                 }
                 Some(_) => {}
                 None => {
-                    kinds.push((protocol, node.kind));
+                    kinds.push((protocol, stream, node.kind));
                     self.registry.use_dissector(&node.dissector)?;
                 }
             }

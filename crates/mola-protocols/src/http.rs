@@ -23,6 +23,7 @@ use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, Layer, Probe, ProtocolId, Resync,
     StreamContext, StreamDissector, StreamProtocol, Value, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 /// HTTP/1.0 and HTTP/1.1.
 pub const HTTP: ProtocolId = ProtocolId::new("http");
@@ -238,6 +239,19 @@ fn number(digits: &[u8]) -> Option<u64> {
 /// Dissects HTTP/1.0 and HTTP/1.1.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Http;
+
+impl Http {
+    /// A node of a graph for it.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Protocol for Http {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
+}
 
 impl StreamProtocol for Http {
     fn protocol(&self) -> ProtocolId {

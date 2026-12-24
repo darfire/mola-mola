@@ -4,6 +4,7 @@ use mola_core::{
     Carries, DissectError, FieldId, LayerContext, Layout, LinkType, Next, NextProtocol, OnLayer,
     PacketDissector, ProtocolId, Require, Selector, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::{ethernet, udp};
 
@@ -36,6 +37,12 @@ impl Vxlan {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Vxlan {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 

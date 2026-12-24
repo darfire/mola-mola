@@ -30,6 +30,7 @@ use mola_core::{
     Direction, DissectError, EventId, FieldId, FieldList, ProtocolId, StreamContext,
     StreamDissector, StreamProtocol, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::messages::Message;
 use crate::{be16, names};
@@ -93,6 +94,19 @@ fn length(data: &[u8], range: std::ops::Range<usize>) -> mola_core::Value<'_> {
 /// Dissects WebSocket.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WebSocket;
+
+impl WebSocket {
+    /// A node of a graph for it.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl Protocol for WebSocket {
+    fn dissector(self) -> Dissector {
+        Dissector::stream(self)
+    }
+}
 
 impl StreamProtocol for WebSocket {
     fn protocol(&self) -> ProtocolId {

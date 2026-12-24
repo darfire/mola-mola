@@ -7,6 +7,7 @@ use mola_core::{
     Carries, DissectError, FieldId, LayerContext, Next, OnLayer, PacketDissector, ProtocolId,
     Selector, Value, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::names;
 
@@ -53,6 +54,12 @@ impl Loopback {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Loopback {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 

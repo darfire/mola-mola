@@ -26,6 +26,7 @@ use mola_core::{
     Carries, DissectError, EventId, FieldId, FieldList, LayerContext, Next, OnLayer,
     PacketDissector, ProtocolId, Selector, Value, decode, fields,
 };
+use mola_core::{Dissector, Protocol};
 
 use crate::{be16, dns, names};
 
@@ -372,6 +373,12 @@ impl Dhcpv6 {
     /// The dissector, for a node of a graph.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl Protocol for Dhcpv6 {
+    fn dissector(self) -> Dissector {
+        Dissector::packet(self)
     }
 }
 
