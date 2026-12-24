@@ -168,6 +168,9 @@ struct Table {
     /// The node graph whose nodes say otherwise than their protocols whether layers add
     /// to connections; none for what the protocols say.
     graph: Option<usize>,
+    /// The node of that graph whose flows these are, such as a TCP node: it holds those
+    /// of the layers it took. None for a table of all.
+    node: Option<u8>,
 }
 
 /// What changes with each packet. Each worker has its own.
@@ -499,31 +502,37 @@ impl<T> Builder<T> {
         let filter = (filtered != 0).then_some(&graphs[..]);
         let plan = Plan::new(&self.registry, filter, &needs)?;
         place_callbacks(&mut callbacks, (&nodes, &index_of), &self.registry)?;
-        // The flows of connections belong to the nodes that carry them, such as TCP's:
-        // a graph with such a node has a table of its own, as does one whose nodes say
-        // otherwise than their protocols whether layers add to connections. Taps without
-        // either share one.
+        // The flows of connections belong to the nodes that carry them: each node of a
+        // stateful protocol, such as TCP, has a table of its own, which holds the flows of
+        // the layers it takes. A graph without such nodes whose nodes say otherwise than
+        // their protocols whether layers add to connections has one. Taps without either
+        // share one.
         let registry = &self.registry;
         let entry = |protocol| registry.index(protocol).map(|i| &registry.entries()[i]);
-        let own: Vec<Table> = index_of
-            .iter()
-            .filter(|(_, graph)| {
-                let graph = &nodes[*graph];
-                let stateful = |protocol| entry(protocol).is_some_and(|e| e.connection.is_some());
-                let differs = |(protocol, adds)| entry(protocol).is_none_or(|e| e.adds != adds);
-                graph.protocols().any(stateful) || graph.overrides().any(differs)
-            })
-            .map(|(owner, graph)| Table {
+        let stateful = |protocol| entry(protocol).is_some_and(|e| e.connection.is_some());
+        let mut own: Vec<Table> = Vec::new();
+        for (owner, at) in &index_of {
+            let graph = &nodes[*at];
+            let table = |node| Table {
                 taps: crate::events::bit(*owner),
-                graph: Some(*graph),
-            })
-            .collect();
+                graph: Some(*at),
+                node,
+            };
+            let before = own.len();
+            let holders = graph.nodes().filter(|(_, protocol)| stateful(*protocol));
+            own.extend(holders.map(|(node, _)| table(Some(node))));
+            let differs = |(protocol, adds)| entry(protocol).is_none_or(|e| e.adds != adds);
+            if own.len() == before && graph.overrides().any(differs) {
+                own.push(table(None));
+            }
+        }
         let claimed = own.iter().fold(0, |bits, table| bits | table.taps);
         let everyone =
             (0..self.taps.len()).fold(1, |bits, tap| bits | crate::events::bit(Some(tap)));
         let rest = Table {
             taps: !claimed,
             graph: None,
+            node: None,
         };
         // The protocols' own way, if any tap goes by it.
         let tables: Vec<Table> = (everyone & !claimed != 0)
@@ -531,6 +540,9 @@ impl<T> Builder<T> {
             .into_iter()
             .chain(own)
             .collect();
+        if tables.len() > 64 {
+            return Err(BuildError::TooManyTables);
+        }
         let filters = Filters {
             open,
             filtered,
@@ -845,12 +857,8 @@ impl<S> Live<S> {
             connections: most.unwrap_or(share(connections.connections)),
             ..connections
         };
-        // Each table gets its share of the connections; they share the memory.
-        let count = setup.tables.len().max(1);
-        let limits = ConnectionLimits {
-            connections: (limits.connections / count).max(limits.connections.min(1)),
-            ..limits
-        };
+        // Each table, of a node, has as many connections as the limit says; they share
+        // the memory.
         let tables = (0..setup.tables.len()).map(|_| {
             let protocols = setup.stream_protocols.clone();
             let mut table = FlowTable::new(limits, streams.clone(), protocols);
@@ -1657,6 +1665,17 @@ impl<S> Walk<'_, S> {
             for table in 0..flows.tables.len() {
                 if state.active & flows.taps(table) == 0 {
                     continue;
+                }
+                // A node's table holds only the flows of the layers that node took.
+                if let Table {
+                    graph: Some(graph),
+                    node: Some(node),
+                    ..
+                } = setup.tables[table]
+                {
+                    if live.nodes.taken(graph, index) != Some(node) {
+                        continue;
+                    }
                 }
                 let identity = identity_of(setup, &live.steps, &keys.0, (index, table));
                 let within = follow(

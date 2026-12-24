@@ -55,6 +55,9 @@ pub enum BuildError {
     /// Nodes brought dissectors of different kinds for this protocol. An engine parses
     /// each protocol with one kind, for now.
     TwoDissectors(ProtocolId),
+    /// More than 64 flow tables: one for each node of a stateful protocol, such as TCP,
+    /// in the graphs of all taps, and one for the taps without such nodes.
+    TooManyTables,
 }
 
 impl fmt::Display for BuildError {
@@ -81,6 +84,7 @@ impl fmt::Display for BuildError {
             Self::NoStreams(id) => write!(f, "protocol `{id}` has no such stream events"),
             Self::NoDistributionKey => f.write_str("workers need a distribution key"),
             Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
+            Self::TooManyTables => write!(f, "more than 64 nodes of stateful protocols"),
             Self::Hidden(id) => write!(f, "an earlier `{id}` node always comes first"),
             Self::UnlikeDissector(id) => write!(
                 f,

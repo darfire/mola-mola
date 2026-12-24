@@ -196,13 +196,19 @@ impl<'a> Link<'a> {
         }
     }
 
-    /// The table of the calling tap, and its connection there.
+    /// The table of the calling tap that has a connection for the packet, and that
+    /// connection: of the innermost layer, if its nodes took several.
     fn ours(
         flows: &'a Flows,
         within: &'a [Option<(Id, ConnectionId)>],
     ) -> Option<(usize, &'a (Id, ConnectionId))> {
-        let table = flows.table_of(flows.asks.current.get());
-        Some((table, within.get(table)?.as_ref()?))
+        let bit = flows.asks.current.get();
+        let tables = (0..within.len())
+            .rev()
+            .filter(|table| flows.taps(*table) & bit != 0);
+        tables
+            .into_iter()
+            .find_map(|table| Some((table, within[table].as_ref()?)))
     }
 
     pub fn id(&self) -> Option<ConnectionId> {

@@ -375,6 +375,11 @@ impl Graph {
         raw.flat_map(|at| self.protocols_after(at as u8)).collect()
     }
 
+    /// Each node, and its protocol.
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = (u8, ProtocolId)> + '_ {
+        (0u8..).zip(self.nodes.iter().map(|node| node.protocol))
+    }
+
     /// The opening events whose openings a node follows.
     pub(crate) fn follows_of(&self, node: u8) -> &'static [EventId] {
         let node = self.nodes.get(usize::from(node));

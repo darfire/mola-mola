@@ -229,6 +229,32 @@ fn connection_events_on_the_node_that_took_the_connection() {
 }
 
 #[test]
+fn each_stateful_node_has_its_own_connections() {
+    // Room for one connection: each UDP node has room for its own.
+    let limits = ConnectionLimits {
+        connections: 1,
+        ..ConnectionLimits::default()
+    };
+    let builder = pair(registry(), Default::default())
+        .connection_limits(limits)
+        .graph(|g| {
+            let started = |what: &'static str| {
+                move |log: &mut Log, _: &mut Notice<'_, ConnectionStart>| log.push(what.into())
+            };
+            g.start(ethernet::ETHERNET)
+                .then(ipv4::IPV4)
+                .then_with(udp::UDP, |n| n.on(CONNECTION_START, started("outer")))
+                .then(vxlan::VXLAN)
+                .then(ethernet::ETHERNET)
+                .then(ipv4::IPV4)
+                .then_with(udp::UDP, |n| n.on(CONNECTION_START, started("inner")));
+        });
+    // Neither pushes out the other.
+    let log = run(builder, &[in_vxlan(&dns_query()), in_vxlan(&dns_query())]);
+    assert_eq!(log, ["outer", "inner"]);
+}
+
+#[test]
 fn stream_events_on_the_node_that_took_the_stream() {
     let segment = |seq, flags, data: &[u8]| ipv4(6, (A, B), &tcp((5000, 80), seq, flags, data));
     let builder = pair(registry(), Default::default()).graph(|g| {

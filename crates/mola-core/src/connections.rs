@@ -746,14 +746,6 @@ impl Flows {
         }
     }
 
-    /// The table of the tap with this bit.
-    pub fn table_of(&self, bit: u64) -> usize {
-        self.taps
-            .iter()
-            .position(|taps| taps & bit != 0)
-            .unwrap_or(0)
-    }
-
     /// The taps of a table.
     pub fn taps(&self, table: usize) -> u64 {
         self.taps[table]
