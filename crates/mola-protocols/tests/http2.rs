@@ -211,7 +211,11 @@ fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
 }
 
 fn streams() -> Pair<Log> {
-    pair(registry(), Default::default())
+    streams_in(registry())
+}
+
+fn streams_in(registry: Registry) -> Pair<Log> {
+    pair(registry, Default::default())
         .on(http2::STREAM_START, log)
         .on(http2::STREAM_END, log)
         .on(http2::STREAM_DATA, log_data)
@@ -228,7 +232,11 @@ fn messages() -> Pair<Log> {
 }
 
 fn everything() -> Pair<Log> {
-    streams()
+    everything_in(registry())
+}
+
+fn everything_in(registry: Registry) -> Pair<Log> {
+    streams_in(registry)
         .on(http2::FRAME, log)
         .on(http2::SETTINGS, log)
         .on(http2::REQUEST, log)
@@ -571,7 +579,7 @@ fn the_end_of_a_connection() {
 }
 
 #[test]
-fn streams_are_read_as_asked() {
+fn tunnels_are_read_as_the_graph_says() {
     let connect = fields(&[(":method", "CONNECT"), (":authority", "b.example:80")]);
     let mut parts = opening().to_vec();
     let inside = b"GET /inside HTTP/1.1\r\n\r\n";
@@ -628,11 +636,14 @@ fn requests<S: Clone + Send + 'static>(
         .on(http::REQUEST, callback)
 }
 
+/// Reads HTTP/1.1 in what HTTP/2 tunnels carry.
 fn tunnels() -> Pair<Log> {
-    pair(registry(), Default::default()).on(http2::STREAM_START, |_, stream| {
-        if http::header(stream, ":method") == Some("CONNECT".into()) {
-            stream.read_as(Guess);
-        }
+    pair(registry(), Default::default()).graph(|g| {
+        g.start(ipv4::IPV4)
+            .then(tcp::TCP)
+            .then(http2::Http2::new().follow_connect())
+            .then(Raw::new())
+            .then(http::HTTP);
     })
 }
 
@@ -731,8 +742,10 @@ fn a_connection_that_was_joined_late() {
     let parts = &exchange()[2..];
     let (found, stats) = run_in(everything(), parts, 1400);
     assert_eq!((found.len(), stats.errors), (0, vec![]));
-    let builder = everything().on(CONNECTION_START, |_, start| start.read_as(http2::HTTP2));
-    let (found, stats) = run_in(builder, parts, 1400);
+    // Unless its port says so.
+    let mut bound = registry();
+    bound.bind(tcp::service(9000), http2::HTTP2);
+    let (found, stats) = run_in(everything_in(bound), parts, 1400);
     assert_eq!(found, ["<1 frame 1", ">1 frame 1", ">1 frame 0"]);
     assert_eq!(stats.errors, []);
 }
@@ -930,7 +943,8 @@ fn tunnel_answered(status: &str) -> Vec<Part> {
     parts
 }
 
-/// Logs requests of HTTP/2 and, if `inner`, of HTTP/1.1 after it, in its tunnels.
+/// Logs requests of HTTP/2 and, if `inner`, of HTTP/1.1 after it, in the raw streams of its
+/// tunnels.
 fn tunnel_graph(g: &GraphBuilder<Log>, inner: bool) {
     let h2 = g.start(ipv4::IPV4).then(tcp::TCP).then(http2::HTTP2).on(
         http2::REQUEST,
@@ -939,7 +953,8 @@ fn tunnel_graph(g: &GraphBuilder<Log>, inner: bool) {
         },
     );
     if inner {
-        h2.then(http::HTTP)
+        h2.then(Raw::new())
+            .then(http::HTTP)
             .on(http::REQUEST, |log: &mut Log, request| {
                 log.push(format!("inner {}", request.value(http::TARGET).unwrap()));
             });
@@ -981,19 +996,4 @@ fn a_tunnel_that_one_tap_reads_others_see() {
         found,
         ["h2 b.example:80", "h2 /not-a-tunnel", "any /inside"]
     );
-}
-
-#[test]
-fn callbacks_choose_before_the_graph() {
-    // A callback that leaves the tunnel alone wins over the graph.
-    let builder = || {
-        pair(registry(), Default::default())
-            .graph(|g| tunnel_graph(g, true))
-            .on(http2::TUNNEL, |_, tunnel| {
-                assert_eq!(tunnel.value(http2::TARGET), Some("b.example:80".into()));
-                tunnel.read_as(tcp::TCP);
-            })
-    };
-    let found = run(builder, &tunnel_answered("200"));
-    assert_eq!(found, ["h2 b.example:80", "h2 /not-a-tunnel"]);
 }

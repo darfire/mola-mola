@@ -1,18 +1,20 @@
 //! gRPC: the messages of remote calls, each call in a stream of [HTTP/2](crate::http2).
 //!
-//! The application decides to read them, by the stream's headers. What comes after the
-//! last message says in `grpc-status` how the call went.
+//! A tap's graph reads them in the [raw](mola_core::Raw) streams of HTTP/2. What comes
+//! after the last message says in `grpc-status` how the call went.
 //!
 //! ```
-//! use mola_core::Tap;
-//! use mola_protocols::{grpc, http, http2};
+//! use mola_core::{Raw, Tap};
+//! use mola_protocols::{ethernet, grpc, http, http2, ipv4, tcp};
 //!
 //! Tap::new(Vec::new())
-//!     .on(http2::STREAM_START, |_, stream| {
-//!         let kind = http::header(stream, "content-type").map(|kind| kind.to_string());
-//!         if kind.is_some_and(|kind| kind.starts_with("application/grpc")) {
-//!             stream.read_as(grpc::GRPC);
-//!         }
+//!     .graph(|g| {
+//!         g.start(ethernet::ETHERNET)
+//!             .then(ipv4::IPV4)
+//!             .then(tcp::TCP)
+//!             .then(http2::Http2::new().open_streams())
+//!             .then(Raw::new())
+//!             .then(grpc::Grpc::new());
 //!     })
 //!     .on(grpc::MESSAGE, |calls: &mut Vec<String>, message| {
 //!         if let Some(method) = message.value(grpc::METHOD) {

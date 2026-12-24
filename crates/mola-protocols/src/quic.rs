@@ -8,9 +8,9 @@
 //! [`value`](crate::tls::value) of TLS work with both. With the connection's secrets,
 //! everything else can be read too: see `Quic::with_keys`.
 //!
-//! What the streams carry is up to the application, as for TLS: callbacks for
-//! `DECRYPTED` can ask for a protocol that reads all of them, such as HTTP/3, and those for
-//! `STREAM_START` for one that reads a single one.
+//! What the streams carry is up to the graph, as for TLS: what `DECRYPTED` opens is read
+//! as the node after QUIC's, all streams together, such as HTTP/3; with
+//! `Quic::open_streams`, each stream by itself after a [raw](mola_core::Raw) node.
 //!
 //! Packets with short headers do not say whose they are. They count to the connection
 //! between the same addresses and ports, so one that moves to others is not followed.
@@ -61,7 +61,8 @@ pub const RETRY: EventId = EventId::new(QUIC, "retry");
 /// [`Notice::stream_id`](mola_core::Notice::stream_id) says which one this and the other
 /// events are about.
 ///
-/// A callback can say how to [read](mola_core::Notice::read_as) what the stream carries.
+/// What it carries by itself is a [raw](mola_core::Raw) stream, which a graph reads after
+/// [`Quic::open_streams`].
 /// For this and all that follows, the connection's
 /// secrets must be known: see [`Quic::with_keys`].
 #[cfg(feature = "decrypt")]
@@ -140,8 +141,8 @@ pub const CERTIFICATE: EventId = EventId::new(QUIC, "certificate");
 #[cfg(feature = "decrypt")]
 pub const KEYS_MISSING: EventId = EventId::new(QUIC, "keys_missing");
 /// What the connection carries can be read from now on, as with
-/// [`tls::DECRYPTED`], whose fields it has. Its callbacks say how to read the streams,
-/// all of them together, such as HTTP/3; see [`Notice::read_as`](mola_core::Notice::read_as).
+/// [`tls::DECRYPTED`], whose fields it has. A graph reads the streams, all of them
+/// together, as the node after QUIC's, such as HTTP/3.
 #[cfg(feature = "decrypt")]
 pub const DECRYPTED: EventId = EventId::new(QUIC, "decrypted");
 
@@ -425,6 +426,8 @@ impl Header {
 pub struct Quic {
     #[cfg(feature = "decrypt")]
     keys: Option<Arc<dyn KeySource>>,
+    #[cfg(feature = "decrypt")]
+    streams: bool,
 }
 
 impl Quic {
@@ -452,6 +455,18 @@ impl Quic {
     pub fn with_keys(keys: impl KeySource + 'static) -> Self {
         Self {
             keys: Some(Arc::new(keys)),
+            streams: false,
+        }
+    }
+
+    /// Reads what each [stream](STREAM_START) carries by itself, as the nodes after a
+    /// [`Raw`](mola_core::Raw) node after this one. What
+    /// [all of them together](DECRYPTED) carry is read as the nodes right after it in any case.
+    #[cfg(feature = "decrypt")]
+    pub fn open_streams(self) -> Self {
+        Self {
+            streams: true,
+            ..self
         }
     }
 }
@@ -488,7 +503,20 @@ impl StreamProtocol for Quic {
 
     #[cfg(feature = "decrypt")]
     fn opening_events(&self) -> &'static [EventId] {
-        &[DECRYPTED]
+        &[DECRYPTED, STREAM_START]
+    }
+
+    #[cfg(feature = "decrypt")]
+    fn raw_openings(&self) -> &'static [EventId] {
+        &[STREAM_START]
+    }
+
+    #[cfg(feature = "decrypt")]
+    fn follows(&self) -> &'static [EventId] {
+        match self.streams {
+            true => &[DECRYPTED, STREAM_START],
+            false => &[DECRYPTED],
+        }
     }
 
     fn form(&self) -> Form {

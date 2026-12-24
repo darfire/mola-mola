@@ -1,7 +1,6 @@
 //! Tells which connection each packet belongs to, within fixed limits: tables of flows,
 //! one for each way of telling connections apart that taps' graphs ask for.
 
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::Duration;
@@ -14,8 +13,8 @@ use crate::messages::{FOLLOWING, Follower, Message, Protocols, Room};
 use crate::stream_stack::StreamStack;
 use crate::streams::{Buffers, Segment, Stream, StreamOut};
 use crate::{
-    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Form, ProtocolId, ReadAs,
-    Signal, Timestamp,
+    ConnectionEnd, ConnectionId, ConnectionInfo, Direction, EndReason, Form, ProtocolId, Signal,
+    Timestamp,
 };
 
 /// How many connections to keep track of. Workers share out the number of
@@ -115,7 +114,7 @@ impl ConnectionStats {
 pub(crate) enum Out<'a> {
     /// Which connection the packet belongs to. When it starts, callbacks can leave
     /// how to read it.
-    Connection(Connection<'a>, ConnectionInfo, &'a Cell<Option<ReadAs>>),
+    Connection(Connection<'a>, ConnectionInfo),
     /// What its stream's reassembly found.
     Stream(Connection<'a>, StreamOut<'a>),
     /// What a protocol in its streams reports.
@@ -439,11 +438,7 @@ impl FlowTable {
             facts: &flow.facts,
             asks,
         };
-        let choice = Cell::new(None);
-        out(Out::Connection(connection, info, &choice));
-        if let Some(choice) = choice.get() {
-            flow.follower = Follower::asked(&self.protocols, choice, seen.form);
-        }
+        out(Out::Connection(connection, info));
         let raw = self.protocols.raw(id.0);
         let wanted = |f: &Follower| raw || f.wants(&self.protocols, info.direction);
         let unwanted = flow.ended || !wanted(&flow.follower);

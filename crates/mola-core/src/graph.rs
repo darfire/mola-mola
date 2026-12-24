@@ -2,7 +2,7 @@
 
 use std::ops::{Range, RangeInclusive};
 
-use crate::{FieldId, ProtocolId, Value};
+use crate::{EventId, FieldId, ProtocolId, Value};
 
 /// The layers that a packet must have, from the first one on, as a graph: each node is
 /// one protocol, and leads to the nodes that may come after it.
@@ -71,6 +71,8 @@ pub(crate) struct Node {
     end: bool,
     /// Whether its layer adds to the connections and flows above it, if it says.
     adds: Option<bool>,
+    /// For a stream protocol, the opening events whose openings it follows.
+    follows: Option<&'static [EventId]>,
 }
 
 /// What a field of a layer must hold. A layer without the field fails every test,
@@ -209,6 +211,7 @@ impl Graph {
             label: None,
             end: false,
             adds: None,
+            follows: None,
         });
         self.children.push(0);
         match parent {
@@ -359,14 +362,47 @@ impl Graph {
     /// The protocols of the nodes that can come right after this one.
     pub(crate) fn protocols_after(&self, node: u8) -> impl Iterator<Item = ProtocolId> + '_ {
         let after = self.after.get(usize::from(node)).copied().unwrap_or(0);
-        bits(after & !(DONE | DONE_ENDED)).map(|at| self.nodes[at].protocol)
+        let protocols = bits(after & !(DONE | DONE_ENDED)).map(|at| self.nodes[at].protocol);
+        protocols.filter(|protocol| *protocol != crate::RAW)
     }
 
-    /// The protocols of nodes that others come after.
-    pub(crate) fn going_on(&self) -> impl Iterator<Item = ProtocolId> + '_ {
+    /// The protocols of the nodes that can come after a [`Raw`](crate::Raw) node after this
+    /// one.
+    pub(crate) fn protocols_after_raw(&self, node: u8) -> Vec<ProtocolId> {
+        let after = self.after.get(usize::from(node)).copied().unwrap_or(0);
+        let raw =
+            bits(after & !(DONE | DONE_ENDED)).filter(|at| self.nodes[*at].protocol == crate::RAW);
+        raw.flat_map(|at| self.protocols_after(at as u8)).collect()
+    }
+
+    /// The opening events whose openings a node follows.
+    pub(crate) fn follows_of(&self, node: u8) -> &'static [EventId] {
+        let node = self.nodes.get(usize::from(node));
+        node.and_then(|node| node.follows).unwrap_or(&[])
+    }
+
+    /// Has a node follow the openings of these events.
+    pub(crate) fn set_follows(&mut self, node: NodeId, follows: &'static [EventId]) {
+        self.nodes[usize::from(node.0)].follows = Some(follows);
+    }
+
+    /// Has the nodes that did not say follow what `default` says for their protocol.
+    pub(crate) fn follow_by_default(
+        &mut self,
+        default: impl Fn(ProtocolId) -> Option<&'static [EventId]>,
+    ) {
+        for node in &mut self.nodes {
+            if node.follows.is_none() {
+                node.follows = default(node.protocol);
+            }
+        }
+    }
+
+    /// The opening events whose openings nodes that others come after follow.
+    pub(crate) fn openers(&self) -> impl Iterator<Item = EventId> + '_ {
         let nodes = self.after.iter().zip(&self.nodes);
         let going_on = nodes.filter(|(after, _)| **after & !(DONE | DONE_ENDED) != 0);
-        going_on.map(|(_, node)| node.protocol)
+        going_on.flat_map(|(_, node)| node.follows.unwrap_or(&[]).iter().copied())
     }
 
     /// The protocol of a node.
@@ -430,6 +466,7 @@ impl Graph {
     ) -> (u64, u64) {
         // Only fields of the layer's own protocol are there.
         let own = |id: FieldId| id.is_of(protocol).then(|| read(id)).flatten();
+        let positions = self.through_raw(positions);
         // Done, and more layers may follow: it stays done.
         let done = positions & DONE;
         let taker = bits(positions & !(DONE | DONE_ENDED)).find(|at| {
@@ -509,8 +546,20 @@ impl Graph {
         positions != 0
     }
 
+    /// The same positions, and those after any [`Raw`](crate::Raw) node among them: a raw
+    /// stream takes no layer, what comes after it takes the stream's.
+    fn through_raw(&self, mut positions: u64) -> u64 {
+        for at in bits(positions & !(DONE | DONE_ENDED)) {
+            if self.nodes[at].protocol == crate::RAW {
+                positions |= self.after[at];
+            }
+        }
+        positions
+    }
+
     /// Whether a layer of this protocol can come next.
     fn takes(&self, positions: u64, protocol: ProtocolId) -> bool {
+        let positions = self.through_raw(positions);
         positions & DONE != 0
             || bits(positions & !(DONE | DONE_ENDED)).any(|at| self.nodes[at].protocol == protocol)
     }

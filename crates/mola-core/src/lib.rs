@@ -50,7 +50,6 @@ pub use connections::{ConnectionLimits, ConnectionStats};
 pub use dissect::{
     Carries, Connections, Direction, DissectError, FieldList, Form, Fragment, FragmentKey,
     LayerContext, Layout, Next, NextProtocol, PacketDissector, Probe, ProbeContext, Probes,
-    ReadAs::{self, Guess},
     Require, Rest, Resync, Selector, Signal, StreamContext, StreamDissector, StreamProtocol,
 };
 pub use event::{
@@ -66,7 +65,7 @@ pub use events::{
 };
 pub use graph::{Graph, NodeId, NodeMut, Test};
 pub use graph_builder::{
-    Branch, Dissector, Ends, GraphBuilder, IntoNode, Node, NodeDissector, Protocol,
+    Branch, Dissector, Ends, GraphBuilder, IntoNode, Node, NodeDissector, Protocol, RAW, Raw,
 };
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
 pub use keys::{FlowKey, KeyLayerOf, KeyPlace, Keys};

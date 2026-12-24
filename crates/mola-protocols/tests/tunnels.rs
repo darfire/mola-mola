@@ -4,7 +4,7 @@ use mola_core::*;
 
 mod common;
 use common::{Pair, pair};
-use mola_protocols::{http, registry, tls};
+use mola_protocols::{http, ipv4, registry, tcp, tls};
 
 const ACK: u8 = 0x10;
 
@@ -86,8 +86,22 @@ fn everything() -> Pair<Log> {
         .on(STREAM_UNRECOGNIZED, unrecognized)
 }
 
+/// Reads what tunnels carry as TLS, or HTTP with tunnels of TLS, whichever it looks like.
+fn guess(g: &GraphBuilder<Log>) {
+    let proxy = g
+        .start(ipv4::IPV4)
+        .then(tcp::TCP)
+        .then(http::Http::new().follow_connect());
+    let raw = proxy.then(Raw::new());
+    raw.branch().then(tls::Tls::new());
+    raw.branch()
+        .then(http::Http::new().follow_connect())
+        .then(Raw::new())
+        .then(tls::Tls::new());
+}
+
 fn guessing() -> Pair<Log> {
-    everything().on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
+    everything().graph(guess)
 }
 
 const CONNECT: &[u8] = b"CONNECT a:443 HTTP/1.1\r\n\r\n";
@@ -125,13 +139,14 @@ fn nothing_is_read_unless_asked() {
 }
 
 #[test]
-fn the_application_can_choose() {
+fn one_node_after_the_raw_stream_reads_it() {
     let choosing = || {
-        everything().on(http::TUNNEL, |_, tunnel| {
-            match tunnel.value(http::TARGET) == Some("a:443".into()) {
-                true => tunnel.read_as(tls::TLS),
-                false => tunnel.read_as(ProtocolId::new("unheard_of")),
-            }
+        everything().graph(|g| {
+            g.start(ipv4::IPV4)
+                .then(tcp::TCP)
+                .then(http::Http::new().follow_connect())
+                .then(Raw::new())
+                .then(tls::Tls::new());
         })
     };
     // Other bytes than a guess would take for TLS.
@@ -143,10 +158,28 @@ fn the_application_can_choose() {
         9,
     );
     assert_eq!(found.0[3..], ["<26 tls.record"]);
-    let other = b"CONNECT b:1 HTTP/1.1\r\n\r\n";
-    let parts = [Client(other), Server(YES), Client(b"hi")];
-    let found = run(choosing(), 80, &parts, 1400).0;
-    assert_eq!(found[3..], ["24 unrecognized hi"]);
+}
+
+#[test]
+fn a_tunnel_carries_a_raw_stream() {
+    // Not TLS, though it looks like it: what is inside is not known to HTTP.
+    let builder = everything().graph(|g| {
+        g.start(ipv4::IPV4)
+            .then(tcp::TCP)
+            .then(http::Http::new().follow_connect())
+            .then(tls::Tls::new());
+    });
+    let parts = [Client(CONNECT), Server(YES), Client(HELLO), Server(ANSWER)];
+    assert_eq!(run(builder, 80, &parts, 1400).0, OPENED);
+    // Nor without following tunnels.
+    let builder = everything().graph(|g| {
+        g.start(ipv4::IPV4)
+            .then(tcp::TCP)
+            .then(http::Http::new())
+            .then(Raw::new())
+            .then(tls::Tls::new());
+    });
+    assert_eq!(run(builder, 80, &parts, 1400).0, OPENED);
 }
 
 #[test]
@@ -161,7 +194,7 @@ fn a_guess_can_find_nothing() {
     assert_eq!(found[3..], ["19 unrecognized 220 ready\r\n"], "once");
     // Known, but nobody wants to see it.
     let builder = pair(registry(), Default::default())
-        .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
+        .graph(guess)
         .on(STREAM_UNRECOGNIZED, unrecognized);
     let parts = [Client(CONNECT), Server(YES), Client(HELLO)];
     assert!(run(builder, 80, &parts, 1400).0.is_empty());
@@ -208,15 +241,10 @@ fn tunnels_in_tunnels() {
     let found = run(guessing(), 80, &parts, 1400).0;
     assert_eq!(found.len(), 7);
     assert_eq!(found[5..], ["<26 http.tunnel a:443", "<52 tls.record"]);
-    // Not without end.
-    let parts = [Client(CONNECT), Server(YES)].repeat(100);
-    let found = run(guessing(), 80, &parts, 1400).0;
-    let tunnels = found.iter().filter(|event| event.contains("tunnel"));
-    assert_eq!(tunnels.count(), MAX_LAYERS);
 }
 
 #[test]
-fn connections_can_be_read_as_something_else() {
+fn connections_that_clearly_are_something_else() {
     let parts = [Client(HELLO), Server(ANSWER)];
     let records = ["<0 tls.record", ">0 tls.record"];
     // The port says HTTP, but it clearly is something else.
@@ -224,16 +252,6 @@ fn connections_can_be_read_as_something_else() {
     // Not clear enough to doubt the port.
     let other = [Client(b"what"), Server(b"ever")];
     assert!(run(everything(), 80, &other, 1400).0.is_empty());
-    for choice in [Guess, tls::TLS.into()] {
-        let builder = everything().on(CONNECTION_START, move |_, start| start.read_as(choice));
-        assert_eq!(run(builder, 80, &parts, 1400).0, records);
-    }
-    // Without any event of a protocol.
-    let builder = pair(registry(), Default::default())
-        .on(CONNECTION_START, |_, start| start.read_as(Guess))
-        .on(STREAM_UNRECOGNIZED, unrecognized);
-    let found = run(builder, 80, &[Client(b"what"), Server(b"ever")], 1400).0;
-    assert_eq!(found, ["0 unrecognized what"]);
 }
 
 #[test]

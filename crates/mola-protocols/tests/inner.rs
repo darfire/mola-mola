@@ -4,7 +4,7 @@ use mola_core::*;
 
 mod common;
 use common::{Pair, pair};
-use mola_protocols::{http, registry, tcp, udp};
+use mola_protocols::{http, ipv4, registry, tcp, udp};
 
 #[path = "common/veil.rs"]
 mod veil;
@@ -108,8 +108,25 @@ fn everything() -> Pair<Log> {
         .on(http::END, log)
 }
 
+/// Reads what veils carry as HTTP or another veil of HTTP, whichever it looks like, and the
+/// same in the raw streams of HTTP tunnels, and in tunnels in those.
+fn deep(g: &GraphBuilder<Log>) {
+    fn veils<'g>(at: impl Into<Ends<'g, Log>>) {
+        let veil = at.into().then(VEIL);
+        veil.branch().then(http::HTTP);
+        veil.branch().then(VEIL).then(http::HTTP);
+    }
+    let tcp = g.start(ipv4::IPV4).then(tcp::TCP);
+    veils(tcp.branch());
+    let proxy = tcp.branch().then(http::Http::new().follow_connect());
+    let raw = proxy.then(Raw::new());
+    veils(raw.branch());
+    let inner = raw.branch().then(http::Http::new().follow_connect());
+    veils(inner.then(Raw::new()));
+}
+
 fn guessing() -> Pair<Log> {
-    everything().on(OPENED, |_, opened| opened.read_as(Guess))
+    everything().graph(deep)
 }
 
 fn run_on(port: u16, builder: Pair<Log>, parts: &[Part<'_>], size: usize) -> (Log, Stats) {
@@ -170,9 +187,11 @@ fn nothing_is_read_unless_asked() {
     assert_eq!(run(everything(), &parts), ["<0:2 opened"]);
     let what = || hide(b"what");
     let choosing = everything()
-        .on(OPENED, |_, opened| {
-            assert_eq!(opened.bytes, b"abc");
-            opened.read_as(http::HTTP);
+        .graph(|g| {
+            g.start(ipv4::IPV4)
+                .then(tcp::TCP)
+                .then(VEIL)
+                .then(http::HTTP);
         })
         .on(STREAM_UNRECOGNIZED, log_data);
     assert_eq!(run(choosing, &parts).len(), 5);
@@ -260,9 +279,6 @@ fn streams_in_streams() {
     let found = run(guessing(), &[Client(&nested(2))]);
     let expected = ["<0:2 opened", "<1:2 opened", "<2:0 request", "<2:18 end"];
     assert_eq!(found, expected);
-    // Not without end.
-    let found = run(guessing(), &[Client(&nested(40))]);
-    assert_eq!(found.len(), MAX_LAYERS);
 }
 
 #[test]
@@ -274,8 +290,7 @@ fn in_a_tunnel() {
         Client(OPEN),
         Client(&get),
     ];
-    let builder = guessing().on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess));
-    let found = run_on(80, builder, &parts, 1400).0;
+    let found = run_on(80, guessing(), &parts, 1400).0;
     assert_eq!(found[4..], ["<0:26 opened", "<1:0 request", "<1:18 end"]);
 }
 
@@ -329,7 +344,7 @@ fn many_at_once() {
         "Some(7) >1:0 response",
         "Some(7) >1:38 end",
     ];
-    let reading = || numbered().on(OPENED, |_, opened| opened.read_as(Guess));
+    let reading = || numbered().graph(deep);
     for size in [1400, 1] {
         assert_eq!(run_on(PORT, reading(), &parts, size).0, expected);
     }
@@ -350,21 +365,6 @@ fn many_at_once() {
 }
 
 #[test]
-fn each_is_read_as_asked() {
-    let client: Vec<u8> = (0..4)
-        .flat_map(|n| [about(b'O', n, b""), about(b'D', n, GET)].concat())
-        .collect();
-    let builder = numbered().on(OPENED, |_, opened| {
-        if opened.stream_id() == Some(2) {
-            opened.read_as(http::HTTP);
-        }
-    });
-    let found = run(builder, &[Client(&client)]);
-    let read: Vec<_> = found.iter().filter(|l| !l.ends_with("opened")).collect();
-    assert_eq!(read, ["Some(2) <1:0 request", "Some(2) <1:18 end"]);
-}
-
-#[test]
 fn each_ends_on_its_own() {
     // Without a length, a body goes on until the end.
     let answer = b"HTTP/1.1 200 OK\r\n\r\nbody";
@@ -380,7 +380,7 @@ fn each_ends_on_its_own() {
         about(b'D', 2, b"more"),
     ]
     .concat();
-    let reading = || numbered().on(OPENED, |_, opened| opened.read_as(Guess));
+    let reading = || numbered().graph(deep);
     let ends = |parts: &[Part<'_>]| {
         let (found, stats) = run_on(PORT, reading(), parts, 1400);
         assert_eq!(stats.errors, []);
@@ -409,11 +409,13 @@ fn what_a_reset_comes_with_is_passed_on() {
 fn the_innermost_number_counts() {
     let inside = [about(b'O', 5, b""), about(b'D', 5, GET)].concat();
     let plain = [OPEN, &hide(GET)].concat();
-    let reading = || {
-        numbered().on(OPENED, |_, opened| match opened.bytes {
-            b"http" => opened.read_as(http::HTTP),
-            _ => opened.read_as(VEIL),
-        })
+    let reading = || numbered().graph(deep);
+    // What opened, leaving out what is read inside.
+    let run = |builder, parts: &[Part<'_>]| {
+        let found = run(builder, parts).into_iter();
+        found
+            .filter(|line| line.ends_with("opened"))
+            .collect::<Vec<_>>()
     };
     let around = |data: &[u8]| [about(b'O', 9, b""), about(b'D', 9, data)].concat();
     let found = run(reading(), &[Client(&around(&inside))]);
@@ -517,8 +519,7 @@ fn paths_have_every_protocol() {
     }
     let watch = |builder: Pair<Log>| {
         builder
-            .on(OPENED, |_, opened| opened.read_as(Guess))
-            .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
+            .graph(deep)
             .on(http::REQUEST, |log, e| {
                 note(log, e.stack().from_connection())
             })
@@ -560,7 +561,7 @@ fn paths_have_every_protocol() {
     // Nothing fits what comes in the tunnel.
     let parts = [Client(connect), Server(agreed), Client(b"\0\0\0\0")];
     let builder = new()
-        .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
+        .graph(deep)
         .on(STREAM_UNRECOGNIZED, |log: &mut Log, data| {
             let path = data.stack().from_connection();
             assert!(path.contains(http::HTTP) && !path.contains(VEIL));
@@ -594,10 +595,8 @@ fn earlier_protocols_do_not_use_up_memory() {
             stream_memory: 16 << 10,
             ..ConnectionLimits::default()
         })
-        .on(http::TUNNEL, |log: &mut Log, tunnel| {
-            log.push("tunnel".into());
-            tunnel.read_as(Guess);
-        })
+        .graph(deep)
+        .on(http::TUNNEL, |log: &mut Log, _| log.push("tunnel".into()))
         .on(OPENED, |log, _| log.push("opened".into()))
         .build()
         .unwrap();

@@ -40,6 +40,10 @@ impl StreamProtocol for Veil {
         true
     }
 
+    fn opening_events(&self) -> &'static [EventId] {
+        &[OPENED]
+    }
+
     fn probe(&self, data: &[u8]) -> Probe {
         match data {
             [_, b'o' | b'O', ..] => Probe::Likely,

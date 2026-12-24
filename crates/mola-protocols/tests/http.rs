@@ -487,8 +487,8 @@ fn anything_goes_in() {
 }
 
 /// Logs requests on the outer HTTP node and, if `inner`, on one after it, which reads what
-/// goes through tunnels.
-fn tunnel_graph(inner: bool) -> Pair<Log> {
+/// goes through tunnels: after a raw stream, or if not `raw`, right after it.
+fn tunnel_graph(inner: bool, raw: bool) -> Pair<Log> {
     let note = |what: &'static str| {
         move |log: &mut Log, request: &mut Notice<'_, ProtocolEvent<'_>>| {
             let target = request.value(http::TARGET).unwrap();
@@ -501,8 +501,15 @@ fn tunnel_graph(inner: bool) -> Pair<Log> {
             .then(mola_protocols::tcp::TCP)
             .then(http::HTTP)
             .on(http::REQUEST, note("outer"));
-        if inner {
-            outer.then(http::HTTP).on(http::REQUEST, note("inner"));
+        match (inner, raw) {
+            (true, true) => {
+                let raw = outer.then(Raw::new());
+                raw.then(http::HTTP).on(http::REQUEST, note("inner"));
+            }
+            (true, false) => {
+                outer.then(http::HTTP).on(http::REQUEST, note("inner"));
+            }
+            _ => {}
         }
     })
 }
@@ -514,12 +521,17 @@ fn tunnels_are_read_as_the_graph_goes_on() {
     let accepted = [connect, Server(b"HTTP/1.1 200 OK\r\n\r\n"), inside];
     let found = |graph, parts: &[Part<'_>]| run_with(graph, &conversation(80, parts, 1400)).0;
     assert_eq!(
-        found(tunnel_graph(true), &accepted),
+        found(tunnel_graph(true, true), &accepted),
         ["outer example.org:443", "inner /inside"]
+    );
+    // A tunnel carries a raw stream, not HTTP.
+    assert_eq!(
+        found(tunnel_graph(true, false), &accepted),
+        ["outer example.org:443"]
     );
     // Nothing after HTTP: the tunnel is not read.
     assert_eq!(
-        found(tunnel_graph(false), &accepted),
+        found(tunnel_graph(false, true), &accepted),
         ["outer example.org:443"]
     );
     // Nor is there one if the proxy refuses.
@@ -529,7 +541,7 @@ fn tunnels_are_read_as_the_graph_goes_on() {
         inside,
     ];
     assert_eq!(
-        found(tunnel_graph(true), &refused),
+        found(tunnel_graph(true, true), &refused),
         ["outer example.org:443", "outer /inside"]
     );
 }

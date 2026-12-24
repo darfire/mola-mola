@@ -167,9 +167,6 @@ fn other_datagrams() {
     };
     assert!(run(events(), 53, &parts).is_empty());
     assert!(run(events(), 5000, &parts[1..]).is_empty());
-    // Unless it was asked to be QUIC, or anything.
-    let guess = events().on(CONNECTION_START, |_, start| start.read_as(Guess));
-    assert_eq!(run(guess, 5000, &parts[1..]), ["unrecognized"]);
     // Google's first versions are something else.
     let mut mola = packets().build().unwrap();
     let old = [&[0xc3, b'Q', b'0', b'4', b'6', 0x50][..], &[1; 60]].concat();

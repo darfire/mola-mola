@@ -148,15 +148,15 @@ pub fn registry() -> Registry {
         .bind(tcp::service(443), tls::TLS)
         .register_stream(quic::Quic::new())
         .bind(udp::service(443), quic::QUIC)
-        .register_stream(http::Http)
+        .register_stream(http::Http::new().follow_connect().follow_upgrade())
         .bind(tcp::service(80), http::HTTP)
         .register_stream(ssh::Ssh)
         .bind(tcp::service(22), ssh::SSH)
-        .register_stream(http2::Http2)
+        .register_stream(http2::Http2::new().follow_connect())
         .register_stream(websocket::WebSocket)
         .register_stream(grpc::Grpc);
     #[cfg(feature = "decrypt")]
-    registry.register_stream(http3::Http3);
+    registry.register_stream(http3::Http3::new());
     registry
 }
 

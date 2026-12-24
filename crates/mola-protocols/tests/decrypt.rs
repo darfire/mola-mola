@@ -11,7 +11,7 @@ mod common;
 use common::{One, Pair, pair};
 use mola_protocols::keys::KeyLog;
 use mola_protocols::tls::{self, Tls};
-use mola_protocols::{http, http2, registry};
+use mola_protocols::{http, http2, ipv4, registry, tcp};
 
 /// The secrets, then what each side sent.
 struct Recording {
@@ -156,10 +156,17 @@ fn log_data(log: &mut Log, data: &mut Notice<'_, StreamData<'_>>) {
     }
 }
 
+/// Reads what TLS decrypted as HTTP/1.1 or HTTP/2, whichever it looks like.
+fn inside(g: &GraphBuilder<Log>) {
+    let tls = g.start(ipv4::IPV4).then(tcp::TCP).then(tls::TLS);
+    tls.branch().then(http::HTTP);
+    tls.branch().then(http2::HTTP2);
+}
+
 fn reading(builder: Pair<Log>) -> Pair<Log> {
     builder
+        .graph(inside)
         .on(tls::DECRYPTED, log)
-        .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
         .on(tls::KEYS_MISSING, log)
         .on(http::REQUEST, log)
         .on(http::RESPONSE, log)
@@ -408,12 +415,13 @@ fn only_as_much_as_is_wanted() {
 #[test]
 fn http2_inside() {
     let recording = recording(include_str!("data/http2_tls.txt"));
-    let builder = knowing(&recording.keys)
-        .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
-        .on(http2::REQUEST, |log: &mut Log, request| {
-            let target = http::value(request, http::TARGET).unwrap();
-            log.push(format!("{} {target}", request.stack().from_connection()));
-        });
+    let builder =
+        knowing(&recording.keys)
+            .graph(inside)
+            .on(http2::REQUEST, |log: &mut Log, request| {
+                let target = http::value(request, http::TARGET).unwrap();
+                log.push(format!("{} {target}", request.stack().from_connection()));
+            });
     let (found, stats) = run(builder, &recording, 1400);
     assert_eq!(stats.errors, []);
     let paths = [

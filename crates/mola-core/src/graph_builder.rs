@@ -89,6 +89,35 @@ pub struct NodeDissector {
     pub(crate) dissector: Dissector,
 }
 
+/// A stream of bytes that a protocol opened without knowing what it carries, such as
+/// what an HTTP `CONNECT` tunnel carries, or an HTTP/2 stream: a [node](GraphBuilder) of
+/// it says that what comes after is read so. It takes no layer of its own: the node after
+/// it reads the stream, or of several, the one whose protocol its first bytes look like.
+///
+/// ```text
+/// Http2::new().follow_connect() -> Raw -> Tls::new()
+/// ```
+///
+/// Which openings are such streams, each protocol [says](StreamProtocol::raw_openings).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Raw;
+
+impl Raw {
+    /// The node.
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+/// What a [`Raw`] node is of.
+pub const RAW: ProtocolId = ProtocolId::new("raw");
+
+impl IntoNode for Raw {
+    fn into_node(self) -> (ProtocolId, Option<NodeDissector>) {
+        (RAW, None)
+    }
+}
+
 impl IntoNode for ProtocolId {
     fn into_node(self) -> (ProtocolId, Option<NodeDissector>) {
         (self, None)
@@ -367,10 +396,20 @@ impl<C> GraphBuilder<C> {
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {
         let (protocol, dissector) = protocol.into_node();
+        let follows = match &dissector {
+            Some(NodeDissector {
+                dissector: Dissector::Stream(stream),
+                ..
+            }) => Some(stream.follows()),
+            _ => None,
+        };
         self.dissectors.borrow_mut().extend(dissector);
         let id = {
             let mut graph = self.graph.borrow_mut();
             let id = graph.add(parents.first().copied(), protocol, count);
+            if let Some(follows) = follows {
+                graph.set_follows(id, follows);
+            }
             for parent in parents.iter().skip(1) {
                 graph.link_to(*parent, id);
             }

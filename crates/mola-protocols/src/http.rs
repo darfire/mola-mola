@@ -52,22 +52,29 @@ pub const UNCLEAR_LENGTH: EventId = EventId::new(HTTP, "unclear_length");
 /// the request, whose [`TARGET`] says where the tunnel leads. They are empty if there
 /// was no room to keep them.
 ///
-/// What is in the tunnel is left alone unless a callback asks for it. Other callbacks,
-/// such as for TLS, do not see anything of tunnels otherwise.
+/// What is in the tunnel is left alone unless a tap's graph follows it, with
+/// [`Http::follow_connect`]. Nothing says what a tunnel carries, and its port is only a
+/// hint: it is a [raw](mola_core::Raw) stream, read as the node after the raw one, or of
+/// several, as the one it looks like.
 ///
 /// ```
-/// use mola_core::{Guess, Tap};
-/// use mola_protocols::{http, tls};
+/// use mola_core::{Raw, Tap};
+/// use mola_protocols::http::Http;
+/// use mola_protocols::{ethernet, ipv4, tcp, tls};
 ///
 /// Tap::new(Vec::new())
-///     .on(http::TUNNEL, |_, tunnel| tunnel.read_as(Guess))
+///     .graph(|g| {
+///         g.start(ethernet::ETHERNET)
+///             .then(ipv4::IPV4)
+///             .then(tcp::TCP)
+///             .then(Http::new().follow_connect())
+///             .then(Raw::new())
+///             .then(tls::Tls::new());
+///     })
 ///     .on(tls::CLIENT_HELLO, |names: &mut Vec<String>, hello| {
 ///         names.extend(hello.value(tls::SERVER_NAME).map(|name| name.to_string()));
 ///     });
 /// ```
-///
-/// Nothing says what a tunnel carries, and its port is only a hint. See
-/// [`Notice::read_as`](mola_core::Notice::read_as).
 pub const TUNNEL: EventId = EventId::new(HTTP, "tunnel");
 /// A server agreed to go on with another protocol in this connection, which the client
 /// asked for with an `Upgrade` header. The event's bytes and fields are those of the
@@ -238,12 +245,35 @@ fn number(digits: &[u8]) -> Option<u64> {
 
 /// Dissects HTTP/1.0 and HTTP/1.1.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Http;
+pub struct Http {
+    connect: bool,
+    upgrade: bool,
+}
 
 impl Http {
-    /// A node of a graph for it.
+    /// A node of a graph for it, that follows nothing that HTTP makes way for.
     pub const fn new() -> Self {
-        Self
+        Self {
+            connect: false,
+            upgrade: false,
+        }
+    }
+
+    /// Reads what a `CONNECT` [tunnel](TUNNEL) carries, as the nodes after a
+    /// [`Raw`](mola_core::Raw) node after this one.
+    pub const fn follow_connect(self) -> Self {
+        Self {
+            connect: true,
+            ..self
+        }
+    }
+
+    /// Reads what comes after an [upgrade](UPGRADE), as the nodes after this one.
+    pub const fn follow_upgrade(self) -> Self {
+        Self {
+            upgrade: true,
+            ..self
+        }
     }
 }
 
@@ -268,6 +298,19 @@ impl StreamProtocol for Http {
 
     fn opening_events(&self) -> &'static [EventId] {
         &[TUNNEL, UPGRADE]
+    }
+
+    fn follows(&self) -> &'static [EventId] {
+        match (self.connect, self.upgrade) {
+            (true, true) => &[TUNNEL, UPGRADE],
+            (true, false) => &[TUNNEL],
+            (false, true) => &[UPGRADE],
+            (false, false) => &[],
+        }
+    }
+
+    fn raw_openings(&self) -> &'static [EventId] {
+        &[TUNNEL]
     }
 
     fn probe(&self, data: &[u8]) -> Probe {

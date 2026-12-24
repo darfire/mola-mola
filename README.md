@@ -152,6 +152,16 @@ let mut mola = builder.build()?;
 Both directions of a flow have the same key. A key can leave out labelled layers, as in
 `key.without_label("outer")` for an inner flow whatever the tunnel, or be made `one_way()`.
 
+What a protocol opens is read only where the graph follows it. A protocol says what it
+hands over: TLS what it decrypted, read as the node after it; an HTTP `CONNECT` tunnel or
+an HTTP/2 stream a raw stream of no known protocol, read as the node after a `Raw` one:
+
+```text
+Tcp::new() -> Tls::new() -> Http2::new().follow_connect() -> Raw::new() -> Tls::new()
+```
+
+One node after forces its protocol; several are a guess by the first bytes.
+
 ### Several threads
 
 `Parallel` takes the keys that decide which packets go together. Each worker makes its

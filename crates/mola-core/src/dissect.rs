@@ -578,23 +578,14 @@ pub enum Direction {
     FromResponder,
 }
 
-/// How to read a stream; see [`Notice::read_as`](crate::Notice::read_as).
+/// How to read what an event opens, as the nodes after the one that took its layer say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReadAs {
-    /// As the protocol that its first bytes look like, whatever its port.
-    Guess,
+pub(crate) enum ReadAs {
     /// As this protocol.
     Protocol(ProtocolId),
     /// As the one that its first bytes look like, of these of the registry's stream
-    /// protocols, a bit each by their place: what a graph has after the layer.
-    #[doc(hidden)]
+    /// protocols, a bit each by their place.
     Among(u64),
-}
-
-impl From<ProtocolId> for ReadAs {
-    fn from(protocol: ProtocolId) -> Self {
-        Self::Protocol(protocol)
-    }
 }
 
 impl Connections {
@@ -651,7 +642,8 @@ pub enum Resync {
 /// Connections get one by their port, if it is [bound](crate::Registry::bind) to
 /// one, or else by [probing](Self::probe). If the first bytes are clearly another
 /// protocol than the port's, that one gets it. This happens only if the application
-/// registered one of its events. The application can also [choose](crate::Notice::read_as).
+/// registered one of its events. What another protocol opens, such as a tunnel, is read
+/// as a [graph](crate::GraphBuilder) says: see [`follows`](Self::follows).
 pub trait StreamProtocol: Send + Sync {
     /// The protocol this dissects.
     fn protocol(&self) -> ProtocolId;
@@ -682,11 +674,26 @@ pub trait StreamProtocol: Send + Sync {
         false
     }
 
-    /// The events whose callbacks say how to read what follows: a proxy's tunnel, an
-    /// upgrade, or what was decrypted. Where a [graph](crate::GraphBuilder) has nodes
-    /// after one of this protocol, the engine wants these, and if no callback chose,
-    /// reads what follows as those nodes.
+    /// The events that open something to read: a proxy's tunnel, an upgrade, what was
+    /// decrypted, or a stream inside. See [`follows`](Self::follows).
     fn opening_events(&self) -> &'static [EventId] {
+        &[]
+    }
+
+    /// Of its [opening events](Self::opening_events), those whose openings it follows, as
+    /// its options say, such as `Http::new().follow_connect()`. Where a
+    /// [graph](crate::GraphBuilder) has nodes after one of this protocol, what such an
+    /// event opens is read as the node whose protocol its first bytes look like.
+    /// All of them, by default.
+    fn follows(&self) -> &'static [EventId] {
+        self.opening_events()
+    }
+
+    /// Of its [opening events](Self::opening_events), those that open a stream of bytes
+    /// that it does not know the protocol of, such as a tunnel's. A
+    /// [graph](crate::GraphBuilder) then reads it as the nodes after a [`Raw`](crate::Raw)
+    /// node after this protocol's, and the others as the nodes right after it.
+    fn raw_openings(&self) -> &'static [EventId] {
         &[]
     }
 
@@ -695,10 +702,10 @@ pub trait StreamProtocol: Send + Sync {
 
     /// The same for a stream that another protocol opened inside its own, such as one of
     /// HTTP/2, if this one wants to know about it. `opening` is the event that
-    /// the application chose this protocol in. `None`, as by default, uses [`open`](Self::open).
+    /// this protocol was chosen in. `None`, as by default, uses [`open`](Self::open).
     ///
     /// For one that reads [several streams together](Form::MultiStream), `None` also means that this
-    /// does not look like it, if the application wants a [guess](ReadAs::Guess).
+    /// does not look like it, where several nodes could read it.
     ///
     /// A stream can stay open for long, so keep no more than needed.
     fn open_inside(&self, _opening: &Layer<'_>) -> Option<Box<dyn StreamDissector>> {
@@ -1001,8 +1008,8 @@ impl<'a> StreamContext<'a> {
     }
 
     /// Says that from here on, both sides speak another protocol. Reports `event`,
-    /// about everything that was [remembered](Self::remember), whose callbacks can
-    /// then say [how to read it](crate::Notice::read_as). If none does, this is the same as [`stop`](Self::stop).
+    /// about everything that was [remembered](Self::remember); the
+    /// [graph](crate::GraphBuilder) says [how to read it](crate::StreamProtocol::follows). If it does not, this is the same as [`stop`](Self::stop).
     ///
     /// The other protocol starts after the length that
     /// [`data`](StreamDissector::data) then returns, and on the other side with
@@ -1041,8 +1048,8 @@ impl<'a> StreamContext<'a> {
 
     /// Opens a stream inside this one, for what this protocol carries in a form of its
     /// own, such as encrypted. Both sides get one, which starts empty. Reports `event`,
-    /// about everything that was [remembered](Self::remember), whose callbacks can
-    /// then say [how to read it](crate::Notice::read_as).
+    /// about everything that was [remembered](Self::remember); the
+    /// [graph](crate::GraphBuilder) says [how to read it](crate::StreamProtocol::follows).
     ///
     /// Does nothing if the stream is already open. One whose sides both ended is not.
     /// After bytes went missing from a side, its inner streams end without notice, as
@@ -1069,8 +1076,8 @@ impl<'a> StreamContext<'a> {
 
     /// Has another protocol read all the streams of this one [together](Form::MultiStream),
     /// besides whoever reads a single one. Reports `event`, about everything that was
-    /// [remembered](Self::remember), whose callbacks can say [which
-    /// one](crate::Notice::read_as). From then on, whatever is added to a
+    /// [remembered](Self::remember); the [graph](crate::GraphBuilder) says [which
+    /// one](crate::StreamProtocol::follows). From then on, whatever is added to a
     /// [selected](Self::select) stream goes there too, open or not.
     ///
     /// The protocol has to [declare](StreamProtocol::has_inner) that it has streams.

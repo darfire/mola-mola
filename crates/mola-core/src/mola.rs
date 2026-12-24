@@ -11,6 +11,7 @@ use crate::StackEntry;
 use crate::capture::{Pulled, pull};
 use crate::connection::{Connection, Link};
 use crate::connections::{FlowTable, Flows, Id, Ids, Out, Seen, connection_key};
+use crate::dissect::ReadAs;
 use crate::event::FieldSource;
 use crate::events::{
     Asking, Asks, At as WaitsAt, Callbacks, ConnectionStart, Kind, ProtocolEvent, Slot, States,
@@ -34,9 +35,9 @@ use crate::{
     BuildError, Capture, ConnectionId, ConnectionLimits, ConnectionStats, Connections, Direction,
     Discard, DissectError, DistributionKey, EventId, FieldId, Fragment, Graph, Keys, Layer,
     LayerContext, Next, Notice, Origin, Packet, PacketBlock, Parallel, Piece, ProbeContext,
-    ProtocolId, ReadAs, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal,
-    Stats, StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder,
-    StreamRetransmission, Tap, TapHandle, Timestamp, Undissected, UndissectedReason, Value,
+    ProtocolId, ReassemblyLimits, ReassemblyStats, Registry, Segment, Selector, Signal, Stats,
+    StreamConflict, StreamData, StreamEnd, StreamGap, StreamOutOfOrder, StreamRetransmission, Tap,
+    TapHandle, Timestamp, Undissected, UndissectedReason, Value,
 };
 
 /// What the state accessors say when a tap's state is gone.
@@ -100,6 +101,8 @@ pub(crate) struct Setup<S> {
     nodes: Vec<Graph>,
     /// The events that open what follows a layer that nodes follow.
     openers: Vec<EventId>,
+    /// Those of them that open raw streams.
+    raw: Vec<EventId>,
     /// The stream protocols of the registry, in its order.
     stream_ids: Vec<ProtocolId>,
 }
@@ -389,6 +392,9 @@ impl<T> Builder<T> {
         if self.taps.len() > crate::MAX_TAPS {
             return Err(BuildError::TooManyTaps);
         }
+        // What nodes of protocols by their ids follow: what the registered ones do.
+        let streams = self.registry.streams().iter();
+        let defaults: Vec<_> = streams.map(|s| (s.protocol(), s.follows())).collect();
         // Nodes parse with their own dissectors: one kind for each protocol, of packets
         // and of streams, for now.
         let mut kinds: Vec<(ProtocolId, bool, std::any::TypeId)> = Vec::new();
@@ -426,20 +432,26 @@ impl<T> Builder<T> {
         let mut nodes = Vec::new();
         let mut index_of = Vec::new();
         for (owner, graph) in owners {
-            if let Some(graph) = graph {
+            if let Some(mut graph) = graph {
+                graph.follow_by_default(|protocol| {
+                    let default = defaults.iter().find(|(p, _)| *p == protocol);
+                    default.map(|(_, follows)| *follows)
+                });
                 crate::plan::check(&graph, &self.registry)?;
                 index_of.push((owner, nodes.len()));
                 nodes.push(graph);
             }
         }
         // Where nodes follow one, what opens what follows is wanted.
+        let raw: Vec<EventId> = (self.registry.streams().iter())
+            .flat_map(|stream| stream.raw_openings().iter().copied())
+            .collect();
         let mut openers: Vec<EventId> = Vec::new();
-        for protocol in nodes.iter().flat_map(Graph::going_on) {
-            let streams = self.registry.streams().iter();
-            let streams = streams.filter(|stream| stream.protocol() == protocol);
-            openers.extend(streams.flat_map(|stream| stream.opening_events()));
+        for event in nodes.iter().flat_map(Graph::openers) {
+            if !openers.contains(&event) {
+                openers.push(event);
+            }
         }
-        openers.dedup();
         let events = callbacks.protocol.iter().map(|(id, _)| *id);
         let events: Vec<_> = events.chain(openers.iter().copied()).collect();
         let needs = Needs {
@@ -584,6 +596,7 @@ impl<T> Builder<T> {
             tables,
             nodes,
             openers,
+            raw,
             stream_ids,
             initial: self.taps,
             filters,
@@ -901,7 +914,6 @@ impl<S> Live<S> {
                     what: what.clone(),
                     connection: Link::None,
                     path: StreamStack::NOWHERE,
-                    choice: None,
                     marks: Marks::NONE,
                     steps: Steps::NONE,
                     nodes: Nodes::NONE,
@@ -1582,7 +1594,6 @@ impl<S> Walk<'_, S> {
                 what: *what,
                 connection: Link::within(&live.flows, &live.within),
                 path: StreamStack::NOWHERE,
-                choice: None,
                 marks: Marks(marks.as_ref()),
                 steps: Steps(Some(&steps)),
                 nodes: Nodes::NONE,
@@ -1693,7 +1704,6 @@ impl<S> Walk<'_, S> {
                 },
                 connection: Link::within(&live.flows, &live.within),
                 path: StreamStack::NOWHERE,
-                choice: None,
                 marks: Marks(marks.as_ref()),
                 steps: Steps(Some(&steps)),
                 nodes: Nodes::of(setup, Some((&live.nodes, index))),
@@ -1852,7 +1862,6 @@ fn layer<'a>(
         },
         connection: Link::None,
         path: StreamStack::NOWHERE,
-        choice: None,
         marks: Marks::NONE,
         steps: Steps::NONE,
         nodes: Nodes::NONE,
@@ -2329,7 +2338,7 @@ fn follow<S>(
     } = flows;
     let flow_table = &mut tables[table];
     flow_table.track((asks, ids), seen, segment, &mut |out| {
-        if let Out::Connection(_, info, _) = &out {
+        if let Out::Connection(_, info) = &out {
             within = Some((id, info.id));
             started = info.started;
         }
@@ -2391,6 +2400,8 @@ impl std::fmt::Debug for Nodes<'_> {
 struct NodesOf<'a> {
     graphs: &'a [Graph],
     openers: &'a [EventId],
+    /// The opening events that open raw streams.
+    raw: &'a [EventId],
     stream_ids: &'a [ProtocolId],
     /// How far they went in the packet at hand, if a packet of the event's own caused it,
     /// and the tag of the event's own layer, or of its connection's.
@@ -2405,6 +2416,7 @@ impl<'a> Nodes<'a> {
         Self((!graphs.is_empty()).then_some(NodesOf {
             graphs,
             openers: &setup.openers,
+            raw: &setup.raw,
             stream_ids: &setup.stream_ids,
             matching,
         }))
@@ -2436,7 +2448,14 @@ impl<'a> Nodes<'a> {
             let Some(node) = self.taken(graph, path, remembered) else {
                 continue;
             };
-            for protocol in nodes.protocols_after(node) {
+            if !nodes.follows_of(node).contains(&event) {
+                continue;
+            }
+            let after = match of.raw.contains(&event) {
+                true => nodes.protocols_after_raw(node),
+                false => nodes.protocols_after(node).collect(),
+            };
+            for protocol in after {
                 let streams = of.stream_ids.iter().enumerate().take(64);
                 for (at, _) in streams.filter(|(_, id)| **id == protocol) {
                     among |= 1 << at;
@@ -2581,7 +2600,6 @@ impl<'a> Source<'a> {
             what,
             connection: Link::Known(connection),
             path: StreamStack::connection(connection.protocol()),
-            choice: None,
             marks: self.marks,
             steps: self.steps,
             nodes: self.nodes,
@@ -2652,7 +2670,7 @@ fn connection<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_
 
 fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>, out: Out<'_>) {
     match out {
-        Out::Connection(of, info, choice) => {
+        Out::Connection(of, info) => {
             if info.started {
                 for callback in &callbacks.connection_start {
                     let what = ConnectionStart {
@@ -2660,7 +2678,6 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                         keys: at.keys,
                     };
                     let mut notice = at.notice(of, what);
-                    notice.choice = Some(choice);
                     callback.call(state, &mut notice);
                 }
             }
@@ -2850,7 +2867,6 @@ fn dispatch<S>(callbacks: &Callbacks<S>, state: &mut States<S>, at: &Source<'_>,
                         what,
                         connection: Link::Known(of),
                         path,
-                        choice: Some(choice),
                         marks: at.marks,
                         steps: at.steps,
                         nodes: at.nodes,
@@ -2893,7 +2909,6 @@ fn discarded<S>(
             what,
             connection: Link::None,
             path: StreamStack::NOWHERE,
-            choice: None,
             marks: Marks::NONE,
             steps: Steps::NONE,
             nodes: Nodes::NONE,

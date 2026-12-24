@@ -309,7 +309,7 @@ pub(crate) fn check(graph: &Graph, registry: &Registry) -> Result<(), BuildError
     }
     let is_stream = |protocol| registry.streams().iter().any(|s| s.protocol() == protocol);
     for protocol in graph.protocols() {
-        if registry.index(protocol).is_none() && !is_stream(protocol) {
+        if registry.index(protocol).is_none() && !is_stream(protocol) && protocol != crate::RAW {
             return Err(BuildError::UnknownProtocol(protocol));
         }
     }

@@ -24,8 +24,9 @@
 //! At the end, the streams of each HTTP/2 connection that carried requests, by the key of
 //! its HTTP/2 layer: a key as an id of a flow for the program's own state.
 //!
-//! CONNECT streams of HTTP/2 are read as whatever they carry, so HTTP/2 inside one is
-//! dissected too. Requests inside TLS are only seen when it is decrypted, which this
+//! Its tap's graph follows HTTP/2 over TCP, on Ethernet with or without a VLAN tag, and
+//! in VXLAN tunnels; CONNECT streams of HTTP/2 carry [raw](mola_core::Raw) streams, read
+//! as HTTP/2 again, so HTTP/2 inside one is dissected too. Requests inside TLS are only seen when it is decrypted, which this
 //! example does not set up: its test has HTTP/2 straight on TCP.
 
 use std::collections::{BTreeSet, HashMap};
@@ -33,9 +34,10 @@ use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 
-use mola_core::{FlowKey, Guess, Mola, Stack, StackLayer, Tap};
+use mola_core::{Ends, FlowKey, GraphBuilder, Mola, Raw, Stack, StackLayer, Tap};
 use mola_io::ChunkReader;
-use mola_protocols::{http, http2, ipv6, registry};
+use mola_protocols::http2::Http2;
+use mola_protocols::{ethernet, http, http2, ipv4, ipv6, registry, tcp, udp, vlan, vxlan};
 
 #[derive(Default)]
 struct Seen {
@@ -92,73 +94,90 @@ fn is(named: &str, name: &str) -> bool {
     named == name || name.strip_suffix(":1") == Some(named)
 }
 
+/// Ethernet, maybe tagged, then IP, then HTTP/2 over TCP, or the same in VXLAN.
+fn graph(g: &GraphBuilder<Seen>) {
+    let outer = g.start(ethernet::ETHERNET).maybe(vlan::VLAN);
+    for ip in [ipv4::IPV4, ipv6::IPV6] {
+        let ip = outer.branch().then(ip);
+        http2_over(ip.branch());
+        let inner = ip.branch().then(udp::UDP).then(vxlan::VXLAN);
+        let inner = inner.then(ethernet::ETHERNET).maybe(vlan::VLAN);
+        for ip in [ipv4::IPV4, ipv6::IPV6] {
+            http2_over(inner.branch().then(ip));
+        }
+    }
+}
+
+/// HTTP/2 over TCP, and in what its CONNECT streams carry.
+fn http2_over<'g>(ip: impl Into<Ends<'g, Seen>>) {
+    let outer = ip.into().then(tcp::TCP).then(Http2::new().follow_connect());
+    outer.then(Raw::new()).then(Http2::new());
+}
+
 fn walk(file: &Path) -> Result<(), Box<dyn Error>> {
-    let tap = Tap::new(Seen::default())
-        .on(http2::STREAM_START, |_: &mut Seen, stream| {
-            if http::header(stream, ":method").is_some_and(|method| method == "CONNECT".into()) {
-                stream.read_as(Guess);
-            }
-        })
-        .on(http2::REQUEST, |seen: &mut Seen, request| {
-            let stack = request.stack();
-            let layers = layers(&stack);
-            let target = http::value(request, http::TARGET).map(|v| v.to_string());
-            seen.lines
-                .push(format!("{stack}  {}", target.unwrap_or_default()));
-            if !seen.listed {
-                seen.listed = true;
-                let mut before = Vec::new();
-                for (name, layer) in &layers {
-                    let key = layer
-                        .key()
-                        .map(|key| format!("{key:?}"))
-                        .unwrap_or_default();
-                    let entries: Vec<String> = key
-                        .strip_prefix('[')
-                        .and_then(|key| key.strip_suffix(']'))
-                        .unwrap_or_default()
-                        .split(", ")
-                        .map(str::to_owned)
-                        .collect();
-                    // What the layer adds to the key before it. A stream takes the place
-                    // of its protocol: the key of http2[1] ends in it, not in http2 too.
-                    let same = before
-                        .iter()
-                        .zip(&entries)
-                        .take_while(|(a, b)| a == b)
-                        .count();
-                    let added = entries[same..].join(", ");
-                    let shown = match (before.is_empty(), before.get(same)) {
-                        (true, _) => key.clone(),
-                        (false, None) => format!("+ {added}"),
-                        (false, Some(instead)) => format!("+ {added} (instead of {instead})"),
+    let tap =
+        Tap::new(Seen::default())
+            .graph(graph)
+            .on(http2::REQUEST, |seen: &mut Seen, request| {
+                let stack = request.stack();
+                let layers = layers(&stack);
+                let target = http::value(request, http::TARGET).map(|v| v.to_string());
+                seen.lines
+                    .push(format!("{stack}  {}", target.unwrap_or_default()));
+                if !seen.listed {
+                    seen.listed = true;
+                    let mut before = Vec::new();
+                    for (name, layer) in &layers {
+                        let key = layer
+                            .key()
+                            .map(|key| format!("{key:?}"))
+                            .unwrap_or_default();
+                        let entries: Vec<String> = key
+                            .strip_prefix('[')
+                            .and_then(|key| key.strip_suffix(']'))
+                            .unwrap_or_default()
+                            .split(", ")
+                            .map(str::to_owned)
+                            .collect();
+                        // What the layer adds to the key before it. A stream takes the place
+                        // of its protocol: the key of http2[1] ends in it, not in http2 too.
+                        let same = before
+                            .iter()
+                            .zip(&entries)
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        let added = entries[same..].join(", ");
+                        let shown = match (before.is_empty(), before.get(same)) {
+                            (true, _) => key.clone(),
+                            (false, None) => format!("+ {added}"),
+                            (false, Some(instead)) => format!("+ {added} (instead of {instead})"),
+                        };
+                        seen.lines.push(format!("    {name:<10} {shown}"));
+                        before = entries;
+                    }
+                    // Any field of a layer, here of the innermost IPv6.
+                    let inner = stack.find_protocol(ipv6::IPV6);
+                    let source = inner.as_ref().and_then(StackLayer::as_packet);
+                    if let Some(source) = source.and_then(|layer| layer.value(ipv6::SRC)) {
+                        seen.lines
+                            .push(format!("    innermost IPv6 source {source}"));
+                    }
+                }
+                // The streams of each HTTP/2 connection: its layer, and the stream after it.
+                for pair in layers.windows(2) {
+                    let [(name, connection), (_, stream)] = pair else {
+                        continue;
                     };
-                    seen.lines.push(format!("    {name:<10} {shown}"));
-                    before = entries;
+                    let number = stream.as_stream().and_then(|stream| stream.stream());
+                    if let (true, Some(key), Some(number)) = (
+                        is(name.split(':').next().unwrap_or_default(), "http2"),
+                        connection.key(),
+                        number,
+                    ) {
+                        seen.streams.entry(key).or_default().insert(number);
+                    }
                 }
-                // Any field of a layer, here of the innermost IPv6.
-                let inner = stack.find_protocol(ipv6::IPV6);
-                let source = inner.as_ref().and_then(StackLayer::as_packet);
-                if let Some(source) = source.and_then(|layer| layer.value(ipv6::SRC)) {
-                    seen.lines
-                        .push(format!("    innermost IPv6 source {source}"));
-                }
-            }
-            // The streams of each HTTP/2 connection: its layer, and the stream after it.
-            for pair in layers.windows(2) {
-                let [(name, connection), (_, stream)] = pair else {
-                    continue;
-                };
-                let number = stream.as_stream().and_then(|stream| stream.stream());
-                if let (true, Some(key), Some(number)) = (
-                    is(name.split(':').next().unwrap_or_default(), "http2"),
-                    connection.key(),
-                    number,
-                ) {
-                    seen.streams.entry(key).or_default().insert(number);
-                }
-            }
-        });
+            });
     let (builder, seen) = Mola::new(registry()).tap(tap);
     let mut mola = builder.build()?;
     mola.run(&mut ChunkReader::open(file)?)?;

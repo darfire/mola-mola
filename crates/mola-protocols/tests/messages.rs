@@ -4,7 +4,7 @@ use mola_core::*;
 
 mod common;
 use common::{Pair, pair};
-use mola_protocols::{grpc, http, http2, registry, websocket};
+use mola_protocols::{grpc, http, http2, ipv4, registry, tcp, websocket};
 
 /// Whether the server sent it, and what.
 type Part = (bool, Vec<u8>);
@@ -113,12 +113,32 @@ fn opened(frames: &[Part]) -> Vec<Part> {
     parts
 }
 
+/// Reads WebSocket after HTTP upgrades.
+fn upgraded() -> Pair<Log> {
+    pair(registry(), Default::default()).graph(|g| {
+        g.start(ipv4::IPV4)
+            .then(tcp::TCP)
+            .then(http::Http::new().follow_upgrade())
+            .then(websocket::WebSocket::new());
+    })
+}
+
+/// Reads what HTTP/2 streams carry as this.
+fn in_streams(protocol: impl Protocol) -> Pair<Log> {
+    pair(registry(), Default::default()).graph(move |g| {
+        g.start(ipv4::IPV4)
+            .then(tcp::TCP)
+            .then(http2::Http2::new().open_streams())
+            .then(Raw::new())
+            .then(protocol);
+    })
+}
+
 fn messages() -> Pair<Log> {
-    pair(registry(), Default::default())
+    upgraded()
         .on(http::UPGRADE, |_, upgrade| {
             assert_eq!(upgrade.bytes, UPGRADE);
             assert_eq!(upgrade.value(http::TARGET), Some("/chat".into()));
-            upgrade.read_as(websocket::WEBSOCKET);
         })
         .on(websocket::TEXT, log)
         .on(websocket::BINARY, log)
@@ -130,11 +150,7 @@ fn messages() -> Pair<Log> {
 }
 
 fn frames() -> Pair<Log> {
-    pair(registry(), Default::default())
-        .on(http::UPGRADE, |_, upgrade| {
-            upgrade.read_as(websocket::WEBSOCKET)
-        })
-        .on(websocket::FRAME, log)
+    upgraded().on(websocket::FRAME, log)
 }
 
 #[test]
@@ -301,16 +317,10 @@ fn websocket_in_http2() {
         (true, h2(0, 0, 1, &frame(true, 0x81, b"hi").1)),
     ]);
     let builder = || {
-        pair(registry(), Default::default())
-            .on(http2::STREAM_START, |_, stream| {
-                if http::header(stream, ":protocol") == Some("websocket".into()) {
-                    stream.read_as(websocket::WEBSOCKET);
-                }
-            })
-            .on(websocket::TEXT, |found: &mut Log, text| {
-                found.push(text.stack().from_connection().to_string());
-                log(found, text);
-            })
+        in_streams(websocket::WebSocket::new()).on(websocket::TEXT, |found: &mut Log, text| {
+            found.push(text.stack().from_connection().to_string());
+            log(found, text);
+        })
     };
     let path = "tcp > http2 > http2[1] > websocket";
     let expected = [path, "< text hello", path, "> text hi"];
@@ -318,8 +328,7 @@ fn websocket_in_http2() {
 }
 
 fn calls() -> Pair<Log> {
-    pair(registry(), Default::default())
-        .on(http2::STREAM_START, |_, stream| stream.read_as(grpc::GRPC))
+    in_streams(grpc::Grpc::new())
         .on(grpc::MESSAGE, |_, message| {
             assert_eq!(message.value(grpc::METHOD), Some("/a.B/C".into()));
             assert_eq!(message.fields().len(), 1);

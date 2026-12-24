@@ -10,9 +10,9 @@ use std::time::Instant;
 use common::{Pair, distribution_keys, pair};
 use mola_core::{
     CONNECTION_PACKET, Capture, CaptureStats, Captured, Checksums, LinkType, Packet, PacketBlock,
-    Stats, Timestamp,
+    Raw, Stats, Timestamp,
 };
-use mola_protocols::{http, http2, registry, tcp};
+use mola_protocols::{http, http2, ipv4, registry, tcp, tls, udp};
 
 mod common;
 
@@ -299,15 +299,14 @@ fn with_secrets(registry: mola_core::Registry) -> Pair<()> {
 
 #[cfg(feature = "decrypt")]
 fn with_secrets(mut registry: mola_core::Registry) -> Pair<()> {
-    use mola_protocols::{keys::KeyLog, tls};
+    use mola_protocols::keys::KeyLog;
     let keys = KeyLog::new();
     for line in RECORDING.lines().filter(|l| !l.starts_with(['<', '>'])) {
         keys.add(line);
     }
     registry.register_stream(tls::Tls::with_keys(keys));
-    pair(registry, ()).on(tls::DECRYPTED, |(), inside| {
+    pair(registry, ()).on(tls::DECRYPTED, |(), _| {
         DECRYPTED.fetch_add(1, Ordering::Relaxed);
-        inside.read_as(http::HTTP);
     })
 }
 
@@ -321,13 +320,24 @@ fn builder(limit: usize) -> Pair<()> {
     let mut registry = registry();
     veil::register(&mut registry);
     with_secrets(registry)
-        .on(veil::OPENED, |_, opened| opened.read_as(http::HTTP))
+        // HTTP wherever it can be.
+        .graph(|g| {
+            let ip = g.start(ipv4::IPV4);
+            ip.branch().then(udp::UDP);
+            let tcp = ip.branch().then(tcp::TCP);
+            tcp.branch().then(http::HTTP);
+            tcp.branch().then(veil::VEIL).then(http::HTTP);
+            tcp.branch().then(tls::TLS).then(http::HTTP);
+            tcp.branch()
+                .then(http2::Http2::new().open_streams())
+                .then(Raw::new())
+                .then(http::HTTP);
+        })
         .on(CONNECTION_PACKET, |(), _| {})
         .on(tcp::STREAM_DATA, |_, _| {})
         .on(http2::REQUEST, |_, _| {
             HTTP2.fetch_add(1, Ordering::Relaxed);
         })
-        .on(http2::STREAM_START, |_, stream| stream.read_as(http::HTTP))
         .defragment()
         .memory(limit)
 }

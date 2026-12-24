@@ -5,8 +5,7 @@
 //! - Frames: [`FRAME`] for each one as it was sent, and [`SETTINGS`], [`RESET`] and
 //!   [`GOAWAY`] for what is in some of them.
 //! - Streams: [`STREAM_START`] and [`STREAM_END`], and [`STREAM_DATA`] for what they
-//!   carry. Callbacks for the first can say how to [read](mola_core::Notice::read_as)
-//!   it.
+//!   carry, which a graph reads with [`Http2::open_streams`].
 //! - Messages: [`REQUEST`], [`RESPONSE`], [`BODY`] and [`END`], like HTTP/1.1's, with
 //!   fields of their own. [`http::every_version`], [`http::value`] and [`http::header`]
 //!   work with those of every version.
@@ -54,18 +53,23 @@ pub const GOAWAY: EventId = EventId::new(HTTP2, "goaway");
 /// that say what is asked for, such as `:path`. [`http::header`] finds them too. They are
 /// empty if there was no room to keep them.
 ///
-/// A callback can say how to read what the stream carries, for example if it is a tunnel
-/// or a protocol of your own:
+/// What the stream carries is a [raw](mola_core::Raw) stream, which a tap's graph reads
+/// after [`Http2::open_streams`], or for a [tunnel](TUNNEL) after
+/// [`Http2::follow_connect`]:
 ///
 /// ```
-/// use mola_core::{Guess, Tap};
-/// use mola_protocols::{http, http2, tls};
+/// use mola_core::{Raw, Tap};
+/// use mola_protocols::http2::Http2;
+/// use mola_protocols::{ethernet, ipv4, tcp, tls};
 ///
 /// Tap::new(0)
-///     .on(http2::STREAM_START, |_, stream| {
-///         if http::header(stream, ":method") == Some("CONNECT".into()) {
-///             stream.read_as(Guess);
-///         }
+///     .graph(|g| {
+///         g.start(ethernet::ETHERNET)
+///             .then(ipv4::IPV4)
+///             .then(tcp::TCP)
+///             .then(Http2::new().follow_connect())
+///             .then(Raw::new())
+///             .then(tls::Tls::new());
 ///     })
 ///     .on(tls::CLIENT_HELLO, |tunneled: &mut usize, _| *tunneled += 1);
 /// ```
@@ -173,12 +177,36 @@ fn number(bytes: &[u8]) -> u32 {
 
 /// Dissects HTTP/2.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Http2;
+pub struct Http2 {
+    connect: bool,
+    streams: bool,
+}
 
 impl Http2 {
-    /// A node of a graph for it.
+    /// A node of a graph for it, that reads nothing that its streams carry.
     pub const fn new() -> Self {
-        Self
+        Self {
+            connect: false,
+            streams: false,
+        }
+    }
+
+    /// Reads what a `CONNECT` [tunnel](TUNNEL) carries, as the nodes after a
+    /// [`Raw`](mola_core::Raw) node after this one.
+    pub const fn follow_connect(self) -> Self {
+        Self {
+            connect: true,
+            ..self
+        }
+    }
+
+    /// Reads what each [stream](STREAM_START) carries, as the nodes after a
+    /// [`Raw`](mola_core::Raw) node after this one, such as gRPC or WebSocket.
+    pub const fn open_streams(self) -> Self {
+        Self {
+            streams: true,
+            ..self
+        }
     }
 }
 
@@ -206,7 +234,20 @@ impl StreamProtocol for Http2 {
     }
 
     fn opening_events(&self) -> &'static [EventId] {
-        &[TUNNEL]
+        &[TUNNEL, STREAM_START]
+    }
+
+    fn follows(&self) -> &'static [EventId] {
+        match (self.connect, self.streams) {
+            (true, true) => &[TUNNEL, STREAM_START],
+            (true, false) => &[TUNNEL],
+            (false, true) => &[STREAM_START],
+            (false, false) => &[],
+        }
+    }
+
+    fn raw_openings(&self) -> &'static [EventId] {
+        &[TUNNEL, STREAM_START]
     }
 
     fn probe(&self, data: &[u8]) -> Probe {

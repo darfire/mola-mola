@@ -9,7 +9,7 @@ use mola_core::*;
 mod common;
 use common::{Pair, pair};
 use mola_protocols::keys::KeyLog;
-use mola_protocols::{grpc, http, http3, quic, registry};
+use mola_protocols::{grpc, http, http3, ipv4, quic, registry, udp};
 
 /// Whether the server sent it, and what.
 type Part = (bool, Vec<u8>);
@@ -114,21 +114,29 @@ mod recorded {
             .collect()
     }
 
-    fn find(parts: &[Part], how: ReadAs) -> All {
+    /// What HTTP/3 finds, if QUIC is read as one of `after`, whichever it looks like.
+    fn find(parts: &[Part], after: &'static [ProtocolId]) -> All {
         let keys = KeyLog::new();
         keys.add(include_str!("data/http3_keys.txt"));
         let mut registry = registry();
         registry.register_stream(quic::Quic::with_keys(keys));
-        let mut builder =
-            pair(registry, Default::default()).on(quic::DECRYPTED, move |_: &mut All, inside| {
+        let graph = move |g: &GraphBuilder<All>| {
+            let quic = g.start(ipv4::IPV4).then(udp::UDP).then(quic::QUIC);
+            for protocol in after {
+                quic.branch().then(*protocol);
+            }
+        };
+        let mut builder = pair(registry, Default::default()).graph(graph).on(
+            quic::DECRYPTED,
+            move |_: &mut All, inside| {
                 assert_eq!(inside.stack().from_connection().to_string(), "udp > quic");
                 // If the server's answer is missing, it could also be the other one.
                 let chosen = inside.value(quic::ALPN);
-                assert!(chosen == Some("h3".into()) || chosen.is_none() && how != Guess);
+                assert!(chosen == Some("h3".into()) || chosen.is_none() && after.len() == 1);
                 let name = inside.value(quic::SERVER_NAME).unwrap().to_string();
                 assert_eq!(name, "host13.example.org");
-                inside.read_as(how);
-            });
+            },
+        );
         for event in [http3::REQUEST, http3::RESPONSE, http3::END] {
             builder = builder.on(event, move |all, notice| {
                 let id = notice.stream_id().unwrap();
@@ -166,24 +174,24 @@ mod recorded {
 
     #[test]
     fn as_sent() {
-        for how in [Guess, http3::HTTP3.into()] {
-            let all = find(&parts(), how);
+        for after in [&[http3::HTTP3, http::HTTP][..], &[http3::HTTP3]] {
+            let all = find(&parts(), after);
             for (key, sent) in said() {
                 let found = &all[&key];
                 assert_eq!((&found.lines, found.ended), (&sent.lines, sent.ended));
                 assert!(found.body == sent.body || !sent.ended, "{key:?}");
             }
         }
-        assert!(find(&parts(), http::HTTP.into()).is_empty());
+        assert!(find(&parts(), &[http::HTTP]).is_empty());
     }
 
     /// Whatever is missing, damaged or out of order, what is complete is right.
     #[test]
     fn lost_and_damaged() {
         let parts = parts();
-        let whole = find(&parts, Guess);
+        let whole = find(&parts, &[http3::HTTP3, http::HTTP]);
         let check = |parts: &[Part]| {
-            for (key, found) in find(parts, http3::HTTP3.into()) {
+            for (key, found) in find(parts, &[http3::HTTP3]) {
                 let sent = &whole[&key];
                 assert!(sent.lines.starts_with(&found.lines), "{key:?}: {found:?}");
                 assert!(!found.ended || found == *sent, "{key:?}: {found:?}");
@@ -249,6 +257,10 @@ impl StreamProtocol for Bundle {
         true
     }
 
+    fn opening_events(&self) -> &'static [EventId] {
+        &[OPENED]
+    }
+
     fn open(&self) -> Box<dyn StreamDissector> {
         Box::new(Bundled::default())
     }
@@ -276,10 +288,24 @@ impl StreamDissector for Bundled {
 }
 
 fn bundled() -> Pair<Log> {
+    bundled_then(http3::Http3::new())
+}
+
+/// HTTP/3 in bundles of streams, with this node.
+fn bundled_then(http3: http3::Http3) -> Pair<Log> {
+    bundled_with(move |http3_node| {
+        http3_node.then(http3);
+    })
+}
+
+/// HTTP/3 in bundles, then what `more` adds after the bundle node.
+fn bundled_with(more: impl FnOnce(Node<'_, Log>) + Clone + Send + 'static) -> Pair<Log> {
     let mut registry = registry();
     registry.register_stream(Bundle);
     registry.bind(mola_protocols::udp::service(PORT), BUNDLE);
-    pair(registry, Default::default()).on(OPENED, |_, opened| opened.read_as(http3::HTTP3))
+    pair(registry, Default::default()).graph(move |g| {
+        more(g.start(ipv4::IPV4).then(udp::UDP).then(BUNDLE));
+    })
 }
 
 fn name(event: EventId, notice: &Notice<'_, ProtocolEvent<'_>>) -> String {
@@ -545,19 +571,23 @@ fn inside() {
         client(0, OPEN, &frame(DATA, &message[..3])),
         client(0, END, &frame(DATA, &message[3..])),
     ];
-    let builder = bundled()
-        .on(http3::STREAM_START, |_, start| start.read_as(grpc::GRPC))
-        .on(http3::STREAM_DATA, |log: &mut Log, data| {
-            log.push(format!("{} at {}", data.bytes.len(), data.offset));
-        })
-        .on(grpc::MESSAGE, |log, message| {
-            let text = String::from_utf8_lossy(message.bytes);
-            let method = message.value(grpc::METHOD).unwrap();
-            log.push(format!(
-                "{} {method} {text}",
-                message.stack().from_connection()
-            ));
-        });
+    let builder = bundled_with(|bundle| {
+        bundle
+            .then(http3::Http3::new().open_streams())
+            .then(Raw::new())
+            .then(grpc::Grpc::new());
+    })
+    .on(http3::STREAM_DATA, |log: &mut Log, data| {
+        log.push(format!("{} at {}", data.bytes.len(), data.offset));
+    })
+    .on(grpc::MESSAGE, |log, message| {
+        let text = String::from_utf8_lossy(message.bytes);
+        let method = message.value(grpc::METHOD).unwrap();
+        log.push(format!(
+            "{} {method} {text}",
+            message.stack().from_connection()
+        ));
+    });
     let (log, _) = run(builder, PORT, &parts);
     let message = "udp > bundle > http3 > http3[0] > grpc /a.B/C hello";
     assert_eq!(log, ["3 at 0", "7 at 3", message]);

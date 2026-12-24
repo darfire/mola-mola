@@ -1,22 +1,23 @@
 //! HTTP/3 (RFC 9114), which spreads the requests of a connection over the streams of
 //! [QUIC](crate::quic).
 //!
-//! All of it is encrypted, so it takes the connection's secrets, and a callback for
-//! [`quic::DECRYPTED`](crate::quic::DECRYPTED) that asks for it:
+//! All of it is encrypted, so it takes the connection's secrets, and a graph with it after
+//! QUIC, which reads what [`quic::DECRYPTED`](crate::quic::DECRYPTED) opens:
 //!
 //! ```
-//! use std::sync::Arc;
-//!
-//! use mola_core::{Guess, Tap};
+//! use mola_core::Tap;
 //! use mola_protocols::keys::KeyLog;
-//! use mola_protocols::{http3, quic, registry, tls};
+//! use mola_protocols::{ethernet, http3, ipv4, quic, udp};
 //!
-//! let keys = Arc::new(KeyLog::new());
-//! let mut registry = registry();
-//! registry.register_stream(tls::Tls::with_keys(Arc::clone(&keys)));
-//! registry.register_stream(quic::Quic::with_keys(keys));
+//! let keys = KeyLog::new();
 //! Tap::new(Vec::new())
-//!     .on(quic::DECRYPTED, |_, inside| inside.read_as(Guess))
+//!     .graph(move |g| {
+//!         g.start(ethernet::ETHERNET)
+//!             .then(ipv4::IPV4)
+//!             .then(udp::UDP)
+//!             .then(quic::Quic::with_keys(keys))
+//!             .then(http3::Http3::new());
+//!     })
 //!     .on(http3::REQUEST, |paths: &mut Vec<String>, request| {
 //!         paths.extend(request.value(http3::TARGET).map(|path| path.to_string()));
 //!     });
@@ -27,7 +28,7 @@
 //! - Frames: [`FRAME`] for each one as it was sent, and [`SETTINGS`] and [`GOAWAY`] for what
 //!   is in some of them.
 //! - Streams: [`STREAM_START`] and [`STREAM_END`], and [`STREAM_DATA`] for what they carry.
-//!   Callbacks for the first can say how to [read](mola_core::Notice::read_as) it.
+//!   A graph reads it with [`Http3::open_streams`].
 //! - Messages: [`REQUEST`], [`RESPONSE`], [`BODY`] and [`END`], like HTTP/1.1's, with
 //!   fields of their own. [`http::every_version`], [`http::value`] and [`http::header`]
 //!   work with those of every version.
@@ -140,12 +141,20 @@ fields! {
 
 /// Dissects HTTP/3. See the [module](self) for how to ask for it.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Http3;
+pub struct Http3 {
+    streams: bool,
+}
 
 impl Http3 {
-    /// A node of a graph for it.
+    /// A node of a graph for it, that reads nothing that its streams carry.
     pub const fn new() -> Self {
-        Self
+        Self { streams: false }
+    }
+
+    /// Reads what each [stream](STREAM_START) carries, as the nodes after a
+    /// [`Raw`](mola_core::Raw) node after this one, such as gRPC.
+    pub const fn open_streams(self) -> Self {
+        Self { streams: true }
     }
 }
 
@@ -174,6 +183,21 @@ impl StreamProtocol for Http3 {
 
     fn has_inner(&self) -> bool {
         true
+    }
+
+    fn opening_events(&self) -> &'static [EventId] {
+        &[STREAM_START]
+    }
+
+    fn follows(&self) -> &'static [EventId] {
+        match self.streams {
+            true => &[STREAM_START],
+            false => &[],
+        }
+    }
+
+    fn raw_openings(&self) -> &'static [EventId] {
+        &[STREAM_START]
     }
 
     fn open(&self) -> Box<dyn StreamDissector> {

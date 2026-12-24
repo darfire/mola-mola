@@ -185,6 +185,14 @@ impl StreamProtocol for CaughtStream {
         self.0.opening_events()
     }
 
+    fn follows(&self) -> &'static [EventId] {
+        self.0.follows()
+    }
+
+    fn raw_openings(&self) -> &'static [EventId] {
+        self.0.raw_openings()
+    }
+
     fn probe(&self, data: &[u8]) -> Probe {
         guard(Some(self.protocol()), || self.0.probe(data)).unwrap_or(Probe::No)
     }

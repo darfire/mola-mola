@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mola_core::{
-    Builder, Checksums, ConnectionLimits, Guess, LinkType, Mola, Notice, Packet, Stats, Tap,
+    Builder, Checksums, ConnectionLimits, LinkType, Mola, Notice, Packet, Raw, Stats, Tap,
 };
 
 use super::keys::PacketKeys;
@@ -552,7 +552,15 @@ fn memory() {
         ..ConnectionLimits::default()
     };
     let (builder, tap) = events(FAKE.known(0));
-    let tap = tap.on(STREAM_START, |_, stream| stream.read_as(Guess));
+    // What each stream carries is read as whichever it looks like.
+    let tap = tap.graph(|g| {
+        let quic = g.start(crate::ipv4::IPV4).then(crate::udp::UDP);
+        let raw = quic
+            .then(Quic::with_keys(FAKE.known(0)).open_streams())
+            .then(Raw::new());
+        raw.branch().then(crate::http::HTTP);
+        raw.branch().then(crate::ssh::SSH);
+    });
     let (builder, log) = builder.connection_limits(limits).tap(tap);
     let mut mola = builder.build().unwrap();
     let big = [7; 800];

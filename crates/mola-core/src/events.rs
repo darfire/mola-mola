@@ -17,7 +17,7 @@ use crate::stack::Stack;
 use crate::stream_stack::StreamStack;
 use crate::{
     ConnectionEnd, ConnectionId, ConnectionInfo, Discard, EventId, FieldId, FlowKey, Layer, Origin,
-    PacketEvent, Panicked, ProtocolId, ReadAs, StreamConflict, StreamData, StreamEnd, StreamGap,
+    PacketEvent, Panicked, ProtocolId, StreamConflict, StreamData, StreamEnd, StreamGap,
     StreamOutOfOrder, StreamRetransmission, Timestamp, UndissectedReason, Value,
 };
 
@@ -37,7 +37,6 @@ pub struct Notice<'a, T> {
     pub what: T,
     pub(crate) connection: Link<'a>,
     pub(crate) path: StreamStack<'a>,
-    pub(crate) choice: Option<&'a Cell<Option<ReadAs>>>,
     pub(crate) marks: Marks<'a>,
     pub(crate) steps: Steps<'a>,
     pub(crate) nodes: Nodes<'a>,
@@ -162,43 +161,6 @@ impl<'a, T> Notice<'a, T> {
     /// [`stream_id`](Self::stream_id).
     pub fn stream(&self) -> Option<Stream<'_>> {
         Stream::new(self.connection()?, self.path)
-    }
-
-    /// Says how to read what comes next in this connection: as some protocol, or as
-    /// whatever its first bytes [look like](ReadAs::Guess).
-    ///
-    /// ```
-    /// # use mola_core::*;
-    /// # fn example(registry: Registry, ours: ProtocolId) -> Tap<()> {
-    /// Tap::new(Default::default()).on(CONNECTION_START, move |_, start| {
-    ///     let Some(to) = start.connection().map(|c| c.responder()) else {
-    ///         return;
-    ///     };
-    ///     if to.port() == Some(9000) {
-    ///         start.read_as(ours);
-    ///     } else {
-    ///         start.read_as(Guess);
-    ///     }
-    /// })
-    /// # }
-    /// ```
-    ///
-    /// Works in events that say so, and does nothing in others:
-    ///
-    /// - [`CONNECTION_START`], where it goes before the connection's port.
-    /// - Events of protocols that make way for another one, such as a proxy's tunnel.
-    ///   What comes next is left alone if no callback asks for it.
-    /// - Events of protocols that carry another one in a form of their own, such as
-    ///   encrypted. This is then about what is inside.
-    ///
-    /// The other protocol's events then happen as usual, for the same connection, if
-    /// they are registered. [`STREAM_UNRECOGNIZED`] happens if there is no
-    /// such protocol. If several callbacks ask, the last one counts. At most
-    /// [`MAX_LAYERS`](crate::MAX_LAYERS) protocols can follow each other.
-    pub fn read_as(&self, protocol: impl Into<ReadAs>) {
-        if let Some(choice) = self.choice {
-            choice.set(Some(protocol.into()));
-        }
     }
 }
 
@@ -801,8 +763,7 @@ of_protocol! {
     /// or one that makes a [stream of its own](crate::StreamProtocol::has_inner) from
     /// what it carries, for example by decrypting it. Offsets then count from the start
     /// of that stream, [`Notice::origin`] says so, [`Notice::stack`] says what it is
-    /// in, and [`Notice::stream_id`] which one it is if there are several. Nothing has to ask for those with
-    /// [`Notice::read_as`].
+    /// in, and [`Notice::stream_id`] which one it is if there are several.
     OnStreamData => Notice<'a, StreamData<'a>>, stream_data;
     /// Happens when bytes of a stream will never be seen. This and the events below
     /// are for protocols whose [connections carry streams](crate::Connections::streams),
@@ -875,16 +836,15 @@ pub mod global {
         /// Happens when a fragmented payload is given up on. The filter does not
         /// apply, since such a payload was never whole.
         DISCARDED = OnDiscarded => Notice<'a, Discard>, discarded;
-        /// Happens at the first packet of a connection. Its callbacks can say [how to
-        /// read](Notice::read_as) the stream.
+        /// Happens at the first packet of a connection.
         CONNECTION_START = OnConnectionStart => Notice<'a, ConnectionStart<'a>>, connection_start;
         /// Happens for each packet of a connection, the first included.
         CONNECTION_PACKET = OnConnectionPacket => Notice<'a, ConnectionInfo>, connection_packet;
         /// Happens when a connection is over, or the capture ended while it was
         /// open.
         CONNECTION_END = OnConnectionEnd => Notice<'a, ConnectionEnd>, connection_end;
-        /// Happens when a callback asked to [read a stream](Notice::read_as) as a
-        /// protocol that is not in the registry, or to guess and nothing fits. Has the
+        /// Happens when what a [graph](crate::GraphBuilder) [follows](crate::StreamProtocol::follows)
+        /// fits none of the nodes after the one that opened it. Has the
         /// first bytes that could not be read. Does not happen for other connections
         /// whose protocol is unknown.
         STREAM_UNRECOGNIZED = OnStreamUnrecognized => Notice<'a, StreamData<'a>>, stream_unrecognized;

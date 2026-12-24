@@ -61,27 +61,29 @@ pub const CHANGE_CIPHER_SPEC: EventId = EventId::new(TLS, "change_cipher_spec");
 /// QUIC has one like it, and its streams are then read together: see
 /// [`quic`](crate::quic).
 ///
-/// Its callbacks say how to read what is inside; see
-/// [`Notice::read_as`](mola_core::Notice::read_as):
+/// What is inside is read as the node after TLS's in a tap's graph, or of several, as the
+/// one it looks like:
 ///
 /// ```
-/// use mola_core::{Guess, Tap};
+/// use mola_core::Tap;
 /// use mola_protocols::keys::KeyLog;
-/// use mola_protocols::{http, registry, tls};
+/// use mola_protocols::{ethernet, http, http2, ipv4, tcp, tls};
 ///
 /// let keys = KeyLog::new();
-/// let mut registry = registry();
-/// registry.register_stream(tls::Tls::with_keys(keys));
 /// Tap::new(Vec::new())
-///     .on(tls::DECRYPTED, |_, inside| inside.read_as(Guess))
+///     .graph(move |g| {
+///         let tls = (g.start(ethernet::ETHERNET).then(ipv4::IPV4).then(tcp::TCP))
+///             .then(tls::Tls::with_keys(keys));
+///         tls.branch().then(http::Http::new());
+///         tls.branch().then(http2::Http2::new());
+///     })
 ///     .on(http::REQUEST, |paths: &mut Vec<String>, request| {
 ///         paths.extend(request.value(http::TARGET).map(|path| path.to_string()));
 ///     });
 /// ```
 #[cfg(feature = "decrypt")]
 pub const DECRYPTED: EventId = EventId::new(TLS, "decrypted");
-/// The next bytes that one side sent, decrypted. Nothing has to ask for them
-/// with [`read_as`](mola_core::Notice::read_as).
+/// The next bytes that one side sent, decrypted.
 #[cfg(feature = "decrypt")]
 pub const STREAM_DATA: mola_core::OnStreamData = mola_core::OnStreamData::new(TLS);
 /// What the server chose, such as the [`ALPN`], in a message that TLS 1.3 encrypts.

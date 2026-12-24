@@ -1,23 +1,21 @@
 //! WebSocket (RFC 6455): messages in both directions, most often between web pages and
 //! servers.
 //!
-//! A WebSocket starts as an HTTP request, so the application decides to read it, in
-//! HTTP/1.1 or in HTTP/2:
+//! A WebSocket starts as an HTTP request: a tap's graph reads it after an upgrade of
+//! HTTP/1.1, or in the [raw](mola_core::Raw) streams of HTTP/2:
 //!
 //! ```
-//! use mola_core::Tap;
-//! use mola_protocols::{http, http2, websocket};
+//! use mola_core::{Raw, Tap};
+//! use mola_protocols::{ethernet, http, http2, ipv4, tcp, websocket};
 //!
 //! Tap::new(Vec::new())
-//!     .on(http::UPGRADE, |_, upgrade| {
-//!         if http::header(upgrade, "upgrade").is_some_and(|to| to.to_string() == "websocket") {
-//!             upgrade.read_as(websocket::WEBSOCKET);
-//!         }
-//!     })
-//!     .on(http2::STREAM_START, |_, stream| {
-//!         if http::header(stream, ":protocol") == Some("websocket".into()) {
-//!             stream.read_as(websocket::WEBSOCKET);
-//!         }
+//!     .graph(|g| {
+//!         let tcp = g.start(ethernet::ETHERNET).then(ipv4::IPV4).then(tcp::TCP);
+//!         (tcp.branch().then(http::Http::new().follow_upgrade()))
+//!             .then(websocket::WebSocket::new());
+//!         (tcp.branch().then(http2::Http2::new().open_streams()))
+//!             .then(Raw::new())
+//!             .then(websocket::WebSocket::new());
 //!     })
 //!     .on(websocket::TEXT, |messages: &mut Vec<String>, text| {
 //!         messages.push(String::from_utf8_lossy(text.bytes).into_owned());
