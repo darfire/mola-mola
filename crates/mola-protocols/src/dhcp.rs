@@ -393,8 +393,15 @@ fn list_option(message: &[u8], code: u8, range: Range<usize>, list: &mut FieldLi
 }
 
 /// The DHCP dissector for IPv4. Bound to ports 67 and 68.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Dhcp;
+
+impl Dhcp {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Dhcp {
     fn protocol(&self) -> ProtocolId {

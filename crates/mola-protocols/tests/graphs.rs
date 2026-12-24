@@ -381,3 +381,130 @@ fn a_node_goes_on_one_way() {
         ip.branch().then(tcp::TCP);
     });
 }
+
+/// IPv4 as usual, counting the layers it parses.
+#[derive(Clone)]
+struct CountingIpv4(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl PacketDissector for CountingIpv4 {
+    fn protocol(&self) -> ProtocolId {
+        ipv4::IPV4
+    }
+    fn probes(&self) -> Probes {
+        ipv4::Ipv4.probes()
+    }
+    fn carries(&self) -> Option<&'static [Carries]> {
+        ipv4::Ipv4.carries()
+    }
+    fn probe(&self, data: &[u8], context: ProbeContext<'_>) -> Probe {
+        ipv4::Ipv4.probe(data, context)
+    }
+    fn fields(&self) -> &'static [FieldId] {
+        ipv4::Ipv4.fields()
+    }
+    fn keys(&self) -> &'static [FieldId] {
+        ipv4::Ipv4.keys()
+    }
+    fn zones(&self) -> &'static [FieldId] {
+        ipv4::Ipv4.zones()
+    }
+    fn events(&self) -> &'static [EventId] {
+        ipv4::Ipv4.events()
+    }
+    fn parse_frame(
+        &self,
+        data: &[u8],
+        context: &mut LayerContext<'_, '_>,
+    ) -> Result<Next, DissectError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ipv4::Ipv4.parse_frame(data, context)
+    }
+    fn parse_fields(&self, data: &[u8], list: &mut FieldList<'_>) {
+        ipv4::Ipv4.parse_fields(data, list);
+    }
+    fn fragment_timeout(&self) -> Option<std::time::Duration> {
+        ipv4::Ipv4.fragment_timeout()
+    }
+    fn endpoints(&self) -> &'static [(FieldId, FieldId)] {
+        ipv4::Ipv4.endpoints()
+    }
+    fn connection(&self) -> Option<Connections> {
+        ipv4::Ipv4.connection()
+    }
+    fn layout(&self) -> Option<Layout> {
+        ipv4::Ipv4.layout()
+    }
+}
+
+#[test]
+fn nodes_bring_their_own_dissectors() {
+    use mola_protocols::{dns::Dns, ethernet::Ethernet, udp::Udp};
+    let parsed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = CountingIpv4(std::sync::Arc::clone(&parsed));
+    let builder = pair(registry(), Default::default()).graph(move |g| {
+        g.start(Ethernet::new())
+            .then_with(counting, |n| {
+                n.on(ipv4::LAYER, |count: &mut usize, _| *count += 1)
+            })
+            .then(Udp::new())
+            .then(Dns::new());
+    });
+    let datas = [frame(None, &dns_query()), frame(None, &dns_query())];
+    assert_eq!(run(builder, &datas), 2);
+    // The node's dissector parsed them, not the registered one.
+    assert_eq!(parsed.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// IPv4 that declares no fields.
+#[derive(Clone, Copy)]
+struct Bare;
+
+impl PacketDissector for Bare {
+    fn protocol(&self) -> ProtocolId {
+        ipv4::IPV4
+    }
+    fn fields(&self) -> &'static [FieldId] {
+        &[]
+    }
+    fn parse_frame(&self, _: &[u8], _: &mut LayerContext<'_, '_>) -> Result<Next, DissectError> {
+        Err(DissectError::Invalid("bare"))
+    }
+}
+
+#[test]
+fn dissectors_of_nodes_are_checked() {
+    let build = |taps: Vec<Tap<usize, PerWorker>>| {
+        let mut builder = Mola::new(registry());
+        for tap in taps {
+            builder = builder.tap(tap).0;
+        }
+        builder.build().err()
+    };
+    let with = |node: fn(&GraphBuilder<usize>)| Tap::per_worker(|_| 0).graph(node);
+    // It declares what the registered one does.
+    let bare = with(|g| {
+        g.start(ethernet::Ethernet::new()).then(Bare);
+    });
+    assert_eq!(
+        build(vec![bare]),
+        Some(BuildError::UnlikeDissector(ipv4::IPV4))
+    );
+    // One kind for each protocol, whichever tap brings it.
+    let counting = Tap::per_worker(|_| 0).graph(|g| {
+        let parsed = std::sync::Arc::default();
+        g.start(ethernet::ETHERNET).then(CountingIpv4(parsed));
+    });
+    let plain = with(|g| {
+        g.start(ethernet::ETHERNET).then(ipv4::Ipv4::new());
+    });
+    assert_eq!(
+        build(vec![counting, plain]),
+        Some(BuildError::TwoDissectors(ipv4::IPV4))
+    );
+    // Of a registered protocol.
+    let unknown = Tap::new(0).graph(|g| {
+        g.start(ethernet::Ethernet::new());
+    });
+    let built = one(Mola::new(Registry::new()), unknown).err();
+    assert_eq!(built, Some(BuildError::UnknownProtocol(ethernet::ETHERNET)));
+}

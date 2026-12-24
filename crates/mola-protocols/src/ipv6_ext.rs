@@ -106,8 +106,15 @@ fn parse_frame(data: &[u8], context: &mut LayerContext<'_, '_>) -> Result<Next, 
 }
 
 /// The dissector for hop-by-hop and destination options headers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Ipv6Options;
+
+impl Ipv6Options {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 /// Whether the options give the sender's home address, which checksums inside cover in place
 /// of the source.
@@ -156,8 +163,15 @@ impl PacketDissector for Ipv6Options {
 }
 
 /// The dissector for routing headers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Ipv6Routing;
+
+impl Ipv6Routing {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Ipv6Routing {
     fn protocol(&self) -> ProtocolId {
@@ -192,8 +206,15 @@ impl PacketDissector for Ipv6Routing {
 }
 
 /// The dissector for fragment headers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Ipv6Fragment;
+
+impl Ipv6Fragment {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Ipv6Fragment {
     fn protocol(&self) -> ProtocolId {

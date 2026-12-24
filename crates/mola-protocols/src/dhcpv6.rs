@@ -365,8 +365,15 @@ fn list_option(message: &[u8], code: u16, range: Range<usize>, list: &mut FieldL
 }
 
 /// The DHCP dissector for IPv6. Bound to ports 546 and 547.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Dhcpv6;
+
+impl Dhcpv6 {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Dhcpv6 {
     fn protocol(&self) -> ProtocolId {

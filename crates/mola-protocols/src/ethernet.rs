@@ -42,8 +42,15 @@ pub fn ether_type(number: u16) -> Selector {
 }
 
 /// The Ethernet dissector. Expects frames without preamble.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Ethernet;
+
+impl Ethernet {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Ethernet {
     fn protocol(&self) -> ProtocolId {

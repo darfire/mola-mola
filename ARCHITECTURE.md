@@ -32,7 +32,8 @@ graph LR
 
 | Structure | In a phrase |
 |---|---|
-| `Registry` | The dissectors the engine can use, and how protocols find each other: ports, EtherTypes, probes. |
+| `Registry` | The protocols the engine knows: what each declares (fields, events, keys, connections), how protocols find each other (ports, EtherTypes, probes), and a default dissector for each. |
+| `IntoNode`, `NodeDissector` | What a graph node is of: a `ProtocolId`, or a dissector object such as `Tcp::new()`. Building puts each node's dissector in the engine's copy of the registry, after checking that it is of a registered protocol and declares the same fields, events, keys, endpoints and connections (`BuildError::UnlikeDissector`); one kind of dissector per protocol in an engine, for now (`BuildError::TwoDissectors`). |
 | `Builder<T>` | The engine's settings (registry, limits, memory, zones) and its taps; builds a `Mola`, or a `Parallel` when `T` is `PerWorker`. No state or callbacks of its own: every analysis is a tap. |
 | `Tap<C, K>`, `TapHandle<C>` | One analysis with its own state, graph (the traffic it wants; none = everything; ready-made `Graph`s join it with `GraphBuilder::include`, each matched on its own), and callbacks; the handle takes its state back (`Mola::state_of`, `Finished::take`, `Parallel::take`). `Tap::new(state)` (`K = OneThread`, state only `Send + 'static`) turns the builder into `Builder<OneThread>`, which has no `parallel`: a compile error. `Tap::per_worker(|worker| …)` (`K = PerWorker`) makes a state for each worker and each run. |
 | `Plan` (internal) | What the taps' graphs and callbacks together need parsed, worked out once when building. |

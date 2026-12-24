@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
 use crate::events::{Callback, Callbacks};
+use crate::graph_builder::{Finished, NodeDissector};
 use crate::{EventType, Graph};
 
 /// A tap's graph: the graphs of the traffic it wants, any of which may match, and the
@@ -49,6 +50,8 @@ pub struct Tap<C, K = OneThread> {
     kind: PhantomData<K>,
     graphs: Option<Vec<Graph>>,
     nodes: Option<Graph>,
+    /// The dissectors that its graph's nodes brought.
+    dissectors: Vec<NodeDissector>,
     callbacks: Callbacks<()>,
 }
 
@@ -116,6 +119,7 @@ impl<C: Send + 'static, K> Tap<C, K> {
             kind: PhantomData,
             graphs: None,
             nodes: None,
+            dissectors: Vec::new(),
             callbacks: Callbacks::default(),
         }
     }
@@ -135,8 +139,14 @@ impl<C: Send + 'static, K> Tap<C, K> {
     pub fn graph(mut self, build: impl FnOnce(&crate::GraphBuilder<C>)) -> Self {
         let builder = crate::GraphBuilder::new();
         build(&builder);
-        let (graph, callbacks, included) = builder.finish();
+        let Finished {
+            graph,
+            callbacks,
+            included,
+            dissectors,
+        } = builder.finish();
         self.callbacks.append(callbacks.into_tap());
+        self.dissectors = dissectors;
         // With nothing else, the graphs included are all that the tap wants.
         let built = (!graph.is_empty() || included.is_empty()).then(|| graph.clone());
         self.graphs = Some(built.into_iter().chain(included).collect());
@@ -157,7 +167,7 @@ impl<C: Send + 'static, K> Tap<C, K> {
     }
 
     /// Its parts, as the builder keeps them.
-    pub(crate) fn into_parts(self) -> (Source, Graphs, Callbacks<()>) {
+    pub(crate) fn into_parts(self) -> (Source, Graphs, Callbacks<()>, Vec<NodeDissector>) {
         let source = match self.state {
             Start::State(state) => Source::State(Mutex::new(Some(Box::new(state)))),
             Start::PerWorker(make) => Source::PerWorker(Box::new(move |worker| {
@@ -165,7 +175,8 @@ impl<C: Send + 'static, K> Tap<C, K> {
                 state
             })),
         };
-        (source, (self.graphs, self.nodes), self.callbacks)
+        let parts = (self.graphs, self.nodes);
+        (source, parts, self.callbacks, self.dissectors)
     }
 }
 

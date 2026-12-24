@@ -46,8 +46,15 @@ fn swapped(number: u32) -> u32 {
 }
 
 /// The loopback dissector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Loopback;
+
+impl Loopback {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Loopback {
     fn protocol(&self) -> ProtocolId {

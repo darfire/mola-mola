@@ -1,13 +1,54 @@
 //! Graphs that say, node by node, which events their tap waits for.
 
+use std::any::TypeId;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use crate::events::{At, Callback, Callbacks, UNPLACED};
 use crate::graph::Count;
-use crate::{EngineEvent, EventType, FieldId, Graph, NodeId, ProtocolId, Test, Value};
+use crate::{
+    EngineEvent, EventType, FieldId, Graph, NodeId, PacketDissector, ProtocolId, Test, Value,
+};
+
+/// What a node of a [`GraphBuilder`] is of: a protocol by its id, parsed by the
+/// registry's dissector, or a dissector of its own, such as `Tcp::new()`, for the
+/// protocol it is of. Several dissectors can be of one protocol; they declare the same
+/// fields, events and keys as the one registered.
+pub trait IntoNode {
+    /// The protocol, and the node's own dissector if it has one.
+    #[doc(hidden)]
+    fn into_node(self) -> (ProtocolId, Option<NodeDissector>);
+}
+
+/// A dissector that a node brought, and its type.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct NodeDissector {
+    pub(crate) kind: TypeId,
+    pub(crate) dissector: Arc<dyn PacketDissector>,
+}
+
+impl IntoNode for ProtocolId {
+    fn into_node(self) -> (ProtocolId, Option<NodeDissector>) {
+        (self, None)
+    }
+}
+
+impl<D: PacketDissector + 'static> IntoNode for D {
+    fn into_node(self) -> (ProtocolId, Option<NodeDissector>) {
+        let dissector = NodeDissector {
+            kind: TypeId::of::<D>(),
+            dissector: Arc::new(self),
+        };
+        (dissector.dissector.protocol(), Some(dissector))
+    }
+}
 
 /// Builds the graph of a [tap](crate::Tap::graph): which protocols may follow which, as a
 /// [`Graph`] does, and the events that its callbacks wait for, on its nodes.
+///
+/// A node is of a protocol by its id, such as `tcp::TCP`, or of a dissector, such as
+/// `Tcp::new()`, which then parses the layers that node takes; see [`IntoNode`].
 ///
 /// A callback on a node gets the events of the layers that node took, whether or not the
 /// packet goes further up the graph: on the inner IPv6 of a tunnel, only those of the
@@ -39,6 +80,16 @@ pub struct GraphBuilder<C> {
     goes_on: RefCell<Vec<GoesOn>>,
     /// Graphs made beforehand.
     included: RefCell<Vec<Graph>>,
+    /// The dissectors that nodes brought.
+    dissectors: RefCell<Vec<NodeDissector>>,
+}
+
+/// What a [`GraphBuilder`] made.
+pub(crate) struct Finished<C> {
+    pub graph: Graph,
+    pub callbacks: Callbacks<C>,
+    pub included: Vec<Graph>,
+    pub dissectors: Vec<NodeDissector>,
 }
 
 /// How a node goes on: with one node after it, or with alternatives.
@@ -137,17 +188,19 @@ impl<C> GraphBuilder<C> {
             callbacks: RefCell::new(Callbacks::default()),
             goes_on: RefCell::new(Vec::new()),
             included: RefCell::new(Vec::new()),
+            dissectors: RefCell::new(Vec::new()),
         }
     }
 
-    /// The graph, the callbacks of its nodes, and the graphs included.
-    pub(crate) fn finish(self) -> (Graph, Callbacks<C>, Vec<Graph>) {
-        let included = self.included.into_inner();
-        (
-            self.graph.into_inner(),
-            self.callbacks.into_inner(),
-            included,
-        )
+    /// The graph, the callbacks of its nodes, the graphs included, and the dissectors
+    /// that nodes brought.
+    pub(crate) fn finish(self) -> Finished<C> {
+        Finished {
+            graph: self.graph.into_inner(),
+            callbacks: self.callbacks.into_inner(),
+            included: self.included.into_inner(),
+            dissectors: self.dissectors.into_inner(),
+        }
     }
 
     /// Wants the traffic that a [`Graph`] made beforehand matches, too. It is matched
@@ -173,28 +226,28 @@ impl<C> GraphBuilder<C> {
     /// # Panics
     ///
     /// If the graph would have too many nodes.
-    pub fn start(&self, protocol: ProtocolId) -> Node<'_, C> {
+    pub fn start(&self, protocol: impl IntoNode) -> Node<'_, C> {
         self.start_with(protocol, |n| n)
     }
 
     /// The same, set up by `node`.
     pub fn start_with(
         &self,
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         node: impl FnOnce(Node<'_, C>) -> Node<'_, C>,
     ) -> Node<'_, C> {
         self.add(&[], protocol, Count::One, node)
     }
 
     /// The same, for a first layer that may not be there.
-    pub fn start_maybe(&self, protocol: ProtocolId) -> Node<'_, C> {
+    pub fn start_maybe(&self, protocol: impl IntoNode) -> Node<'_, C> {
         self.start_maybe_with(protocol, |n| n)
     }
 
     /// The same, set up by `node`.
     pub fn start_maybe_with(
         &self,
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         node: impl FnOnce(Node<'_, C>) -> Node<'_, C>,
     ) -> Node<'_, C> {
         self.add(&[], protocol, Count::Maybe, node)
@@ -248,10 +301,12 @@ impl<C> GraphBuilder<C> {
     fn add<'g>(
         &'g self,
         parents: &[NodeId],
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         count: Count,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {
+        let (protocol, dissector) = protocol.into_node();
+        self.dissectors.borrow_mut().extend(dissector);
         let id = {
             let mut graph = self.graph.borrow_mut();
             let id = graph.add(parents.first().copied(), protocol, count);
@@ -328,14 +383,14 @@ impl<'g, C> Node<'g, C> {
     /// # Panics
     ///
     /// If this node already goes on with [alternatives](Self::branch) or another node.
-    pub fn then(self, protocol: ProtocolId) -> Node<'g, C> {
+    pub fn then(self, protocol: impl IntoNode) -> Node<'g, C> {
         self.then_with(protocol, |n| n)
     }
 
     /// The same, set up by `node`.
     pub fn then_with(
         self,
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {
         self.builder.goes_on(self.id, GoesOn::Then);
@@ -343,14 +398,14 @@ impl<'g, C> Node<'g, C> {
     }
 
     /// The same, for a layer that may not be there.
-    pub fn maybe(self, protocol: ProtocolId) -> Node<'g, C> {
+    pub fn maybe(self, protocol: impl IntoNode) -> Node<'g, C> {
         self.maybe_with(protocol, |n| n)
     }
 
     /// The same, set up by `node`.
     pub fn maybe_with(
         self,
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {
         self.builder.goes_on(self.id, GoesOn::Then);
@@ -390,14 +445,14 @@ use crate::NodeMut;
 
 impl<'g, C> Branch<'g, C> {
     /// The alternative's first node.
-    pub fn then(self, protocol: ProtocolId) -> Node<'g, C> {
+    pub fn then(self, protocol: impl IntoNode) -> Node<'g, C> {
         self.then_with(protocol, |n| n)
     }
 
     /// The same, set up by `node`.
     pub fn then_with(
         self,
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {
         let at = self.node;
@@ -405,14 +460,14 @@ impl<'g, C> Branch<'g, C> {
     }
 
     /// The same, for a layer that may not be there.
-    pub fn maybe(self, protocol: ProtocolId) -> Node<'g, C> {
+    pub fn maybe(self, protocol: impl IntoNode) -> Node<'g, C> {
         self.maybe_with(protocol, |n| n)
     }
 
     /// The same, set up by `node`.
     pub fn maybe_with(
         self,
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {
         let at = self.node;
@@ -432,28 +487,28 @@ impl<'g, C> Ends<'g, C> {
     /// # Panics
     ///
     /// If one of them already goes on otherwise.
-    pub fn then(self, protocol: ProtocolId) -> Node<'g, C> {
+    pub fn then(self, protocol: impl IntoNode) -> Node<'g, C> {
         self.then_with(protocol, |n| n)
     }
 
     /// The same, set up by `node`.
     pub fn then_with(
         self,
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {
         self.go_on(protocol, Count::One, node)
     }
 
     /// The same, for a layer that may not be there.
-    pub fn maybe(self, protocol: ProtocolId) -> Node<'g, C> {
+    pub fn maybe(self, protocol: impl IntoNode) -> Node<'g, C> {
         self.maybe_with(protocol, |n| n)
     }
 
     /// The same, set up by `node`.
     pub fn maybe_with(
         self,
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {
         self.go_on(protocol, Count::Maybe, node)
@@ -461,7 +516,7 @@ impl<'g, C> Ends<'g, C> {
 
     fn go_on(
         self,
-        protocol: ProtocolId,
+        protocol: impl IntoNode,
         count: Count,
         node: impl FnOnce(Node<'g, C>) -> Node<'g, C>,
     ) -> Node<'g, C> {

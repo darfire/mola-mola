@@ -29,8 +29,15 @@ pub const PORT: u16 = 4789;
 const HEADER: usize = 8;
 
 /// The VXLAN dissector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Vxlan;
+
+impl Vxlan {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Vxlan {
     fn protocol(&self) -> ProtocolId {

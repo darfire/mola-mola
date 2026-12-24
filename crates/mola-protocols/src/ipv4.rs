@@ -62,8 +62,15 @@ fields! {
 const MIN_HEADER: usize = 20;
 
 /// The IPv4 dissector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Ipv4;
+
+impl Ipv4 {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Ipv4 {
     fn protocol(&self) -> ProtocolId {

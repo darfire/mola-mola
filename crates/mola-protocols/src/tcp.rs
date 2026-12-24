@@ -136,8 +136,15 @@ pub fn service(port: u16) -> Selector {
 }
 
 /// The TCP dissector. Treats each segment on its own.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Tcp;
+
+impl Tcp {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Tcp {
     fn protocol(&self) -> ProtocolId {

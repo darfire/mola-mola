@@ -272,8 +272,15 @@ fn uri(message: &[u8], range: Range<usize>) -> Value<'_> {
 }
 
 /// The ICMPv6 dissector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Icmpv6;
+
+impl Icmpv6 {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Icmpv6 {
     fn protocol(&self) -> ProtocolId {

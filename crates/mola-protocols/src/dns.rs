@@ -480,8 +480,15 @@ fn event_of(message: &[u8]) -> EventId {
 
 /// The DNS dissector, for UDP and for TCP. Bound to port 53. For another port,
 /// [bind](mola_core::Registry::bind) it to [`DNS`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Dns;
+
+impl Dns {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Dns {
     fn protocol(&self) -> ProtocolId {

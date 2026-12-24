@@ -118,25 +118,28 @@ the hellos need, and parses nothing else.
 ### Graphs, labels and dropping flows
 
 A tap's graph names the layers it wants; packets that leave it cause that tap nothing.
-A label names a node, so that callbacks can ask for
+Each node is a dissector, such as `Tcp::new()`, or a protocol by its id, parsed by the
+registered dissector. A label names a node, so that callbacks can ask for
 its layer, its values, or the key of the flow up to there, and drop that flow:
 
 ```rust
 use std::collections::HashMap;
 
 use mola_core::{FlowKey, Mola, PACKET, Tap};
-use mola_protocols::{ethernet, ipv4, registry, tcp, udp, vxlan};
+use mola_protocols::ethernet::Ethernet;
+use mola_protocols::udp::{self, Udp};
+use mola_protocols::{ipv4::Ipv4, registry, tcp::Tcp, vxlan::Vxlan};
 
 let flows = Tap::new(HashMap::new())
     // TCP inside VXLAN; only the inner layers make up the flow.
     .graph(|g| {
-        g.start(ethernet::ETHERNET).unkeyed()
-            .then(ipv4::IPV4).unkeyed()
-            .then(udp::UDP).with(udp::DST_PORT, 4789u16).unkeyed()
-            .then(vxlan::VXLAN).unkeyed()
-            .then(ethernet::ETHERNET).unkeyed()
-            .then(ipv4::IPV4)
-            .then(tcp::TCP).label("inner");
+        g.start(Ethernet::new()).unkeyed()
+            .then(Ipv4::new()).unkeyed()
+            .then(Udp::new()).with(udp::DST_PORT, 4789u16).unkeyed()
+            .then(Vxlan::new()).unkeyed()
+            .then(Ethernet::new()).unkeyed()
+            .then(Ipv4::new())
+            .then(Tcp::new()).label("inner");
     })
     .on(PACKET, |seen: &mut HashMap<FlowKey, u64>, packet| {
         let Some(key) = packet.key_at("inner") else { return };

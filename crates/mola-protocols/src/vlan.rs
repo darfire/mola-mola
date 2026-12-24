@@ -35,8 +35,15 @@ pub fn id(id: u16) -> Test {
 }
 
 /// The VLAN dissector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Vlan;
+
+impl Vlan {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Vlan {
     fn protocol(&self) -> ProtocolId {

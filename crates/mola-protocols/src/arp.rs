@@ -53,8 +53,15 @@ const IPV4: u16 = 0x0800;
 
 /// The ARP dissector. Addresses that the message does not declare as MAC or
 /// IPv4 addresses come out as bytes, in fields of their own.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Arp;
+
+impl Arp {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Arp {
     fn protocol(&self) -> ProtocolId {

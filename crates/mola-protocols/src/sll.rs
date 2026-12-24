@@ -61,8 +61,15 @@ pub mod v2 {
     }
 
     /// The dissector for version 2.
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, Default)]
     pub struct Sll2;
+
+    impl Sll2 {
+        /// The dissector, for a node of a graph.
+        pub const fn new() -> Self {
+            Self
+        }
+    }
 
     impl PacketDissector for Sll2 {
         fn protocol(&self) -> ProtocolId {
@@ -98,8 +105,15 @@ pub mod v2 {
 }
 
 /// The dissector for version 1.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Sll;
+
+impl Sll {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Sll {
     fn protocol(&self) -> ProtocolId {

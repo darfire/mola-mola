@@ -43,8 +43,15 @@ fields! {
 const HEADER: usize = 40;
 
 /// The IPv6 dissector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Ipv6;
+
+impl Ipv6 {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Ipv6 {
     fn protocol(&self) -> ProtocolId {

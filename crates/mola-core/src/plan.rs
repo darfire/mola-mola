@@ -52,6 +52,12 @@ pub enum BuildError {
     /// A node of this protocol never takes a layer where it could: an alternative
     /// before it, of the same protocol, takes all of those it would.
     Hidden(ProtocolId),
+    /// A node brought a dissector of this protocol that declares other fields, events,
+    /// keys, endpoints or connections than the registered one.
+    UnlikeDissector(ProtocolId),
+    /// Nodes brought dissectors of different kinds for this protocol. An engine parses
+    /// each protocol with one kind, for now.
+    TwoDissectors(ProtocolId),
 }
 
 impl fmt::Display for BuildError {
@@ -79,6 +85,13 @@ impl fmt::Display for BuildError {
             Self::NoDistributionKey => f.write_str("workers need a distribution key"),
             Self::TooManyTaps => write!(f, "more than {} taps", crate::MAX_TAPS),
             Self::Hidden(id) => write!(f, "an earlier `{id}` node always comes first"),
+            Self::UnlikeDissector(id) => write!(
+                f,
+                "a node's `{id}` dissector declares other fields, events or keys than the registered one"
+            ),
+            Self::TwoDissectors(id) => {
+                write!(f, "nodes bring dissectors of different kinds for `{id}`")
+            }
             Self::Cycle(id) => write!(f, "a filter comes back to `{id}`"),
             Self::SameLabel(label) => write!(f, "two nodes of a filter are labelled `{label}`"),
             Self::PacketInStream(id) => write!(

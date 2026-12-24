@@ -54,8 +54,15 @@ pub fn service(port: u16) -> Selector {
 }
 
 /// The UDP dissector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Udp;
+
+impl Udp {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Udp {
     fn protocol(&self) -> ProtocolId {

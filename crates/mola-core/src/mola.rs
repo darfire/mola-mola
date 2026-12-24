@@ -18,6 +18,7 @@ use crate::events::{
     UNPLACED as UNPLACED_GRAPH, bit,
 };
 use crate::graph::{Matching, OnPath};
+use crate::graph_builder::NodeDissector;
 use crate::keys::Key;
 use crate::keys::{FlowKey, KeyOrigin};
 use crate::keys::{StreamPick, StreamStep};
@@ -223,6 +224,8 @@ pub struct Builder<T = PerWorker> {
     zones: Vec<(Graph, Vec<&'static str>)>,
     /// The graphs of taps.
     tap_graphs: Vec<Option<Graph>>,
+    /// The dissectors that the nodes of taps' graphs brought.
+    dissectors: Vec<NodeDissector>,
     threads: PhantomData<T>,
 }
 
@@ -243,6 +246,7 @@ impl Mola {
             memory: None,
             zones: Vec::new(),
             tap_graphs: Vec::new(),
+            dissectors: Vec::new(),
             threads: PhantomData,
         }
     }
@@ -321,7 +325,8 @@ impl<T> Builder<T> {
         tap: Tap<C, K>,
     ) -> (Builder<K::With<T>>, TapHandle<C>) {
         let index = self.taps.len();
-        let (initial, (graphs, graph), callbacks) = tap.into_parts();
+        let (initial, (graphs, graph), callbacks, dissectors) = tap.into_parts();
+        self.dissectors.extend(dissectors);
         self.taps.push(initial);
         self.tap_filters.push(graphs);
         self.tap_graphs.push(graph);
@@ -339,6 +344,7 @@ impl<T> Builder<T> {
             memory: self.memory,
             zones: self.zones,
             tap_graphs: self.tap_graphs,
+            dissectors: self.dissectors,
             threads: PhantomData,
         };
         (builder, TapHandle::new(index))
@@ -427,6 +433,21 @@ impl<T> Builder<T> {
     fn setup(mut self) -> Result<Setup<()>, BuildError> {
         if self.taps.len() > crate::MAX_TAPS {
             return Err(BuildError::TooManyTaps);
+        }
+        // Nodes parse with their own dissectors: one kind for each protocol, for now.
+        let mut kinds: Vec<(ProtocolId, std::any::TypeId)> = Vec::new();
+        for node in &self.dissectors {
+            let protocol = node.dissector.protocol();
+            match kinds.iter().find(|(p, _)| *p == protocol) {
+                Some((_, kind)) if *kind != node.kind => {
+                    return Err(BuildError::TwoDissectors(protocol));
+                }
+                Some(_) => {}
+                None => {
+                    kinds.push((protocol, node.kind));
+                    self.registry.use_dissector(&node.dissector)?;
+                }
+            }
         }
         let mut callbacks = self.callbacks;
         let catches = !callbacks.panicked.is_empty();

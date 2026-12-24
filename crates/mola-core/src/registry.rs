@@ -8,7 +8,11 @@ use crate::{
     Selector, StreamProtocol,
 };
 
-/// The dissectors an engine can use, and how to choose between them.
+/// The protocols an engine knows: what each declares (fields, events, keys,
+/// connections), which numbers mean it ([bindings](Self::bind)), and a dissector
+/// for it. Nodes of a [tap's graph](crate::Tap::graph) can bring dissectors of their
+/// own for a registered protocol, such as `Tcp::new()`; the registered one parses
+/// where they do not.
 #[derive(Clone, Default)]
 pub struct Registry {
     packet: Vec<Entry>,
@@ -338,6 +342,27 @@ impl Registry {
                 .iter()
                 .position(|d| d.protocol() == *protocol && d.form() == form)
         })
+    }
+
+    /// Parses a registered protocol with this dissector instead.
+    pub(crate) fn use_dissector(
+        &mut self,
+        dissector: &Arc<dyn PacketDissector>,
+    ) -> Result<(), crate::BuildError> {
+        let protocol = dissector.protocol();
+        let entry = self.packet.iter_mut().find(|e| e.protocol == protocol);
+        let entry = entry.ok_or(crate::BuildError::UnknownProtocol(protocol))?;
+        let registered = &entry.dissector;
+        let alike = dissector.fields() == registered.fields()
+            && dissector.events() == registered.events()
+            && dissector.keys() == registered.keys()
+            && dissector.endpoints() == registered.endpoints()
+            && dissector.connection() == registered.connection();
+        if !alike {
+            return Err(crate::BuildError::UnlikeDissector(protocol));
+        }
+        entry.dissector = Arc::clone(dissector);
+        Ok(())
     }
 
     pub(crate) fn entries(&self) -> &[Entry] {

@@ -67,7 +67,7 @@ pub use events::{
     STREAM_UNRECOGNIZED, UNDISSECTED, Undissected, global,
 };
 pub use graph::{Graph, NodeId, NodeMut, Test};
-pub use graph_builder::{Branch, Ends, GraphBuilder, Node};
+pub use graph_builder::{Branch, Ends, GraphBuilder, IntoNode, Node, NodeDissector};
 pub use id::{EventId, FieldDef, FieldId, Names, ProtocolId};
 pub use keys::{FlowKey, KeyLayerOf, KeyPlace, Keys};
 pub use mola::{Builder, Finished, MAX_LAYERS, Mola, PacketEvent, PacketLayers};

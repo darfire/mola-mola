@@ -165,8 +165,15 @@ fn reason(message: &[u8], range: Range<usize>) -> Value<'_> {
 }
 
 /// The ICMP dissector.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Icmp;
+
+impl Icmp {
+    /// The dissector, for a node of a graph.
+    pub const fn new() -> Self {
+        Self
+    }
+}
 
 impl PacketDissector for Icmp {
     fn protocol(&self) -> ProtocolId {
